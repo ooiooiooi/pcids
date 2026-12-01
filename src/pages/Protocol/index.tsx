@@ -2474,7 +2474,22 @@ const extractPayloadDisplayText = (value: any) => {
   }
 
   const handleExportPdf = async (recordId: number) => {
-    await handleOpenReportHtml(recordId, true)
+    setReportLoading(true)
+    try {
+      const data: any = await protocolTestApi.getReportPdf(recordId)
+      const url = URL.createObjectURL(data instanceof Blob ? data : new Blob([data], { type: 'application/pdf' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `protocol_report_${recordId}.pdf`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (error: any) {
+      if (!consumeBackendServiceError(error)) message.error('PDF 报告下载失败')
+    } finally {
+      setReportLoading(false)
+    }
   }
 
   const handleSearch = () => {

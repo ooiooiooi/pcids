@@ -714,7 +714,8 @@ def _sync_job_to_dict(job: Optional[RepositorySyncJob], pending_change_count: Op
     }
 
 
-def repository_to_dict(r, allowed_roots: Optional[Sequence[str]] = None):
+def repository_to_dict(r, allowed_roots: Optional[Sequence[str]] = None, *, db: Optional[Session] = None):
+    owner = db.query(User).filter(User.username == str(r.tenant or "")).first() if db is not None and r.tenant else None
     file_detail = _safe_json_loads(getattr(r, "file_detail_json", None))
     location_state = _get_repository_location_state(
         r,
@@ -727,6 +728,7 @@ def repository_to_dict(r, allowed_roots: Optional[Sequence[str]] = None):
         "name": normalize_text(r.name),
         "repo_id": r.repo_id,
         "tenant": r.tenant,
+        "responsible_user": {"id": owner.id, "username": owner.username, "display_name": owner.display_name, "avatar_url": owner.avatar_url} if owner else None,
         "description": normalize_text(r.description),
         "version": normalize_text(r.version),
         "file_url": normalize_text(r.file_url),
@@ -8990,7 +8992,7 @@ def list_repositories(
     return {
         "code": 0,
         "message": "success",
-        "data": [repository_to_dict(r, allowed_roots=allowed_roots) for r in data],
+        "data": [repository_to_dict(r, allowed_roots=allowed_roots, db=db) for r in data],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -9022,7 +9024,7 @@ async def get_repository(
     if not repo:
         raise HTTPException(status_code=404, detail="项目不存在")
     _log_event("repository.get", **_current_user_log_context(current_user), repo_db_id=repo_id_db)
-    return repository_to_dict(repo)
+    return repository_to_dict(repo, db=db)
 
 
 @router.get("/{repo_id_db}/download")

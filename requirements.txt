@@ -21,3 +21,10 @@ paramiko==5.0.0
 PyYAML==6.0.3
 Pillow==11.3.0; python_version >= "3.9"
 Pillow==10.4.0; python_version < "3.9"
+
+reportlab==4.4.10; python_version >= "3.9"
+reportlab==4.2.5; python_version < "3.9"
+
+intelhex==2.3.0
+pyelftools==0.32; python_version >= "3.9"
+pyelftools==0.31; python_version < "3.9"

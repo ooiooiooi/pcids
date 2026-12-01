@@ -467,6 +467,7 @@ export const protocolTestApi = {
     request.get(`/protocol-tests/records/${recordId}`),
   deleteRecord: (recordId: number) =>
     request.delete(`/protocol-tests/records/${recordId}`),
+  getReportPdf: (recordId: number) => request.get(`/protocol-tests/${recordId}/report/pdf`, { responseType: 'blob' }),
   getReportHtml: (recordId: number, print = false) =>
     request.get(`/protocol-tests/${recordId}/report/html`, { params: { print: print ? 1 : 0 }, responseType: 'blob' as any }),
   getReportCsv: (recordId: number) =>

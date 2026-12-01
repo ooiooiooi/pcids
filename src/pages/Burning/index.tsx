@@ -1240,7 +1240,8 @@ const Burning: React.FC = () => {
     osFieldErrors[field] ? <div style={{ color: '#ff4d4f', fontSize: 12, marginTop: 4 }}>{osFieldErrors[field]}</div> : null
 
   const isSelectedScriptSystem = Number(selectedScript?.is_system || 0) === 1
-  const supportsWriteVerify = platform !== 'board' || !selectedScript?.id || isSelectedScriptSystem
+  const writeVerifyFixed = isSelectedScriptSystem && ['jlink_v4_arm_mcu_flash', 'hdsc_ccid_arm_mcu_flash'].includes(String(selectedScript?.name || ''))
+  const supportsWriteVerify = (platform !== 'board' || !selectedScript?.id || isSelectedScriptSystem) && !(selectedScript?.name === 'al321_fpga_mcu_flash' && !String(wizardData.executionOperation).includes('Flash'))
   const selectedScriptDefaultConfig = isSelectedScriptSystem ? parseJsonSafe(selectedScript?.default_config_json) : null
   const requiredScriptConfigFields = Array.isArray(selectedScriptDefaultConfig?.required_fields)
     ? selectedScriptDefaultConfig.required_fields.map((item: any) => String(item))
@@ -1347,10 +1348,11 @@ const Burning: React.FC = () => {
   )
   const effectiveWizardOptions = useMemo(() => {
     let options = filterExecutionOptionsForScript(wizardData.options, supportsWriteVerify)
+    if (writeVerifyFixed && !options.includes('writeVerify')) options.push('writeVerify')
     if (keepLocalDisabled) options = options.filter((item: string) => item !== 'local')
     if (versionCheckDisabled) options = options.filter((item: string) => item !== 'version')
     return options
-  }, [keepLocalDisabled, supportsWriteVerify, versionCheckDisabled, wizardData.options])
+  }, [keepLocalDisabled, supportsWriteVerify, writeVerifyFixed, versionCheckDisabled, wizardData.options])
   const getRepositoryVersionText = (repo?: any) =>
     firstFilledText(
       repo?.version,
@@ -2043,7 +2045,7 @@ const Burning: React.FC = () => {
     defaultConfig: selectedScriptDefaultConfig,
     currentValues: wizardData,
     enabled: Boolean(selectedScript?.id),
-  }).filter((item) => item.field !== 'qspiFlashModel' || !isAl321Script || isAl321FlashOperation)
+  }).filter((item) => (item.field !== 'qspiFlashModel' || !isAl321Script || isAl321FlashOperation) && (item.field !== 'eraseMode' || !['al321_fpga_mcu_flash', 'gowin_usb_cable_fpga_flash'].includes(String(selectedScript?.name)) || String(wizardData.executionOperation).includes('Flash')))
   const xds510plusFieldOrder = ['interfaceType', 'eraseMode', 'targetConfigFile', 'completionAction']
   const scriptParameterDescriptors = [
     ...scriptSelectParameterDescriptors.map((item) => ({ ...item, control: 'select' as const })),
@@ -2892,7 +2894,8 @@ const Burning: React.FC = () => {
         md5: firstFilledText(item.md5, item.file_detail?.md5, item.file_detail?.checksums?.md5) || '',
         sha256: firstFilledText(item.sha256, item.file_detail?.sha256, item.file_detail?.checksums?.sha256) || '',
         selectable: hasRepositoryVersion(item),
-        responsible: item.tenant || item.repo_id || '-',
+        responsible: item.responsible_user?.display_name || item.responsible_user?.username || item.tenant || item.repo_id || '-',
+        responsibleUser: item.responsible_user,
         publishTime: formatDateTime(item.updated_at),
         path: getArtifactCurrentPath(item),
         location: locationInfo.value,
@@ -2960,11 +2963,11 @@ const Burning: React.FC = () => {
       title: '项目责任人',
       dataIndex: 'responsible',
       width: 180,
-      render: (text: string) => {
+      render: (text: string, record: any) => {
         const name = text || '-'
         return (
           <div style={{ width: '100%', minWidth: 0, overflow: 'hidden' }}>
-            <UserIdentity fallbackName={name} avatarSize={23} />
+            <UserIdentity user={record.responsibleUser} fallbackName={name} avatarSize={23} />
           </div>
         )
       },
@@ -3863,10 +3866,10 @@ const Burning: React.FC = () => {
                               {item.control === 'select' ? (
                                 <Select
                                   style={{ width: '100%' }}
-                                  value={item.value}
+                                  value={isAl321Script && isAl321FlashOperation && item.field === 'completionAction' ? '不处理' : item.value}
                                   onChange={(value) => updateWizardField(item.field, value)}
                                   options={item.options}
-                                  disabled={item.disabled}
+                                  disabled={item.disabled || (item.control === 'select' && item.options.length === 1) || (isAl321Script && isAl321FlashOperation && item.field === 'completionAction')}
                                 />
                               ) : (
                                 <>
@@ -3898,7 +3901,7 @@ const Burning: React.FC = () => {
                     <Checkbox value="local" disabled={keepLocalDisabled}>{renderOptionWithTip('保留可执行文件', keepLocalTip)}</Checkbox>
                     <Checkbox value="version" disabled={versionCheckDisabled}>{renderOptionWithTip('版本校验', versionCheckTip)}</Checkbox>
                     <Checkbox value="integrity">完整性校验(MD5|SHA256)</Checkbox>
-                    {supportsWriteVerify ? <Checkbox value="writeVerify">写入后校验</Checkbox> : null}
+                    {supportsWriteVerify ? <Checkbox value="writeVerify" disabled={writeVerifyFixed}>写入后校验</Checkbox> : null}
                   </Checkbox.Group>
                 </div>
                 <div style={{ marginBottom: 24 }}>
@@ -4051,6 +4054,15 @@ const Burning: React.FC = () => {
                           text={getTaskStatusMeta(detailTask).text || '未知'}
                         />
                       </div>
+
+                      {String(detailTask.task_type || 'board') === 'board' ? (
+                        <Fragment>
+                          <div style={{ color: '#86909C' }}>写入后校验结果</div>
+                          <div>{typeof detailTask.write_verify_result === 'boolean'
+                            ? <Badge status={detailTask.write_verify_result ? 'success' : 'error'} text={detailTask.write_verify_result ? '通过' : '未通过'} />
+                            : '--'}</div>
+                        </Fragment>
+                      ) : null}
 
                       {detailTask.last_error ? (
                         <Fragment>

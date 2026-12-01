@@ -62,6 +62,7 @@ class SystemScriptParameterContractTests(unittest.TestCase):
                     "exit /b !ERRORLEVEL!" in content
                     or "exit /b !PCIDS_STREAM_EXIT!" in content
                     or "exit /b !GOWIN_EXIT!" in content
+                    or "exit /b !HDSC_EXIT!" in content
                 )
 
     def test_vendor_templates_use_streaming_helper(self):
@@ -183,7 +184,7 @@ class SystemScriptParameterContractTests(unittest.TestCase):
         self.assertIn("XDS510_PREFLIGHT_EXIT", content)
         self.assertIn('set "XDS510_UNIFLASH=%%~dpI..\\examples\\uniflash\\cmdLine\\uniflash.bat"', content)
         self.assertLess(content.index("XDS510_PREFLIGHT_EXIT"), content.index('call "%XDS510_UNIFLASH%"'))
-        self.assertIn('call "%XDS510_UNIFLASH%" -ccxml "%TARGET_CONFIG_FILE%" -operation Erase -program "%FIRMWARE_PATH%" -targetOp restart', content)
+        self.assertIn('call "%XDS510_UNIFLASH%" -ccxml "%TARGET_CONFIG_FILE%" -setOptions VerifyAfterProgramLoad="!XDS510_VERIFY!" -operation Erase -program "%FIRMWARE_PATH%" -targetOp restart', content)
         self.assertIn('findstr /I /C:"SEED-XDS510PLUS_Connection.xml"', content)
         self.assertIn('findstr /I /C:"seedxds510plusc28x.xml"', content)
         self.assertNotIn("UNIFLASH_CLI", content)

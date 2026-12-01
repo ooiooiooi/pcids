@@ -2422,7 +2422,7 @@ def _repository_baseline(db: Session, repository_id: Optional[int]) -> tuple[Opt
 
 def _override_binding(task: BurningTask, config: dict) -> str:
     transient = {
-        "_override_token", "history_checksum", "override_confirmed",
+        "_override_token", "_write_verify_result", "history_checksum", "override_confirmed",
         "source_task_id", "source_task_no", "execution_task_id", "execution_task_no", "auto_execute",
         "artifact_storage_mode", "retain_downloaded_artifact", "storage_location",
         "cleanup_local_artifact_after_execution", "cleanup_server_artifact_after_execution",
@@ -2531,6 +2531,7 @@ def _validate_submit_stage_consistency_override(task: BurningTask, config: dict,
                                                 user: User, token: Optional[str]) -> None:
     task.override_confirmed = 0
     config.pop("_override_token", None)
+    config.pop("_write_verify_result", None)
     if checks["version_mismatch"]:
         if not token:
             raise HTTPException(status_code=409, detail="版本一致性比对失败，请确认后再选择是否强制覆盖执行")
@@ -6650,6 +6651,7 @@ async def simulate_burning_process(
                 )
             if task.script_id != resolved_script.id:
                 task.script_id = resolved_script.id
+            write_verify = bool(config.get("write_verify"))
             config["script_id"] = resolved_script.id
             task.config_json = json.dumps(config, ensure_ascii=False)
             db.commit()
@@ -6969,6 +6971,8 @@ async def simulate_burning_process(
         for attempt in range(retries + 1):
             _ensure_task_not_terminated(db, task.id)
             task.attempt_count = attempt + 1
+            config["_write_verify_result"] = None
+            task.config_json = json.dumps(config, ensure_ascii=False)
             execution_plan.runtime_env["PCIDS_ATTEMPT_INDEX"] = str(task.attempt_count)
             execution_plan.runtime_env["PCIDS_FINAL_ATTEMPT"] = "1" if attempt >= retries else "0"
             task.status = int(TaskStatus.RUNNING)
@@ -7337,6 +7341,18 @@ async def simulate_burning_process(
                     script_failure_reason = "远程安装未执行"
                     script_execution_log = "安装任务未能执行，请检查远程安装链路配置。"
 
+            if is_burning_task:
+                verification = None
+                if write_verify and is_success and "[VERIFY_SETUP] FAIL" not in (script_execution_log or ""):
+                    if "[WRITE_VERIFY] FAIL" in (script_execution_log or "") or re.search(r"(?i)(verif(?:y|ication).*(?:fail|mismatch)|校验失败|读回.*不一致)", script_execution_log or ""):
+                        verification = False
+                    elif "[WRITE_VERIFY] PASS" in (script_execution_log or ""):
+                        verification = True
+                if verification is False:
+                    script_failure_reason = "写入后校验失败"
+                    script_execution_success = False
+                config["_write_verify_result"] = verification
+                task.config_json = json.dumps(config, ensure_ascii=False)
             _append_script_execution_log(task.attempt_count, script_execution_log)
 
             if not script_execution_success:
@@ -8008,6 +8024,7 @@ def task_to_dict(
         "config_json": _redact_task_config_json(t.config_json),
         "status": t.status,
         "status_text": _resolve_task_status_text(getattr(t, "status", None)),
+        "write_verify_result": _parse_json_object(t.config_json).get("_write_verify_result") if _get_task_type(t) == "board" else None,
         "progress_percent": getattr(t, "progress_percent", None),
         "started_at": _task_display_time(getattr(t, "started_at", None)),
         "finished_at": _task_display_time(getattr(t, "finished_at", None)),
@@ -8340,6 +8357,7 @@ def _prepare_submission_config(db: Session, task: BurningTask, current_user: Use
         _require_project_permission(db, str(selected_repo.project_key), current_user, "mark_flash_file")
     config = _parse_task_config(task)
     config.pop("_override_token", None)
+    config.pop("_write_verify_result", None)
     config["history_checksum"] = _repository_baseline(db, task.repository_id)[1]
     selected_burner = _resolve_missing_task_burner(db, task, config)
     if selected_burner and selected_burner.agent_url:
@@ -8358,6 +8376,8 @@ def _prepare_submission_config(db: Session, task: BurningTask, current_user: Use
             raise HTTPException(status_code=400, detail="未找到匹配的执行脚本")
         task.script_id = resolved_script.id
         config["script_id"] = resolved_script.id
+    if task.task_type == "board" and resolved_script:
+        config = validate_script_execution_config(config, resolved_script, artifact_name=task.software_name)
     _validate_task_creation_payload(db, task, config, selected_burner, resolved_script)
     return selected_repo, selected_burner, config
 
@@ -8720,6 +8740,7 @@ async def update_task(
     task.override_confirmed = 0
     config = _parse_task_config(task)
     config.pop("_override_token", None)
+    config.pop("_write_verify_result", None)
     task.config_json = json.dumps(config, ensure_ascii=False)
 
     db.commit()

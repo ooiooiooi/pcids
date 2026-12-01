@@ -67,7 +67,7 @@ $logDir = "$env:WORKSPACE\pcids-logs"
 | AL321 SRAM | `--burner-sn`、`.bit` 固件 | `execution_operation:"SRAM下载"`；其余字段因实际走 AMD 或 openFPGALoader 路径而不作为统一承诺。 |
 | AL321 Flash | `--burner-sn`、`.bin` 固件 | `execution_operation:"Flash固化"`、`qspi_flash_model`、`target_config_file`（Agent 本地 `.elf`）、`start_address` |
 | Altera FPGA | `--script altera_blaster_ii_fpga_flash` | `cable_index`、`write_verify` |
-| Altera CPLD | `--script altera_blaster_ii_cpld_flash` | `cable_index`、`write_verify`；当前脚本不读取 `pre_erase`、`tck_frequency`。 |
+| Altera CPLD | `--script altera_blaster_ii_cpld_flash` | `cable_index`、`write_verify`；编程前自动擦除，使用线缆当前频率，不提供 TCK 配置。 |
 | Gowin USB Cable | `--target-chip` | `execution_operation`、`cable_index`、`tck_frequency`、`write_verify`、`completion_action` |
 
 特别说明：GDLINK 的 `bichina_burn_mode`、Altera CPLD 的 `pre_erase` / `tck_frequency` 虽能通过适配器校验，但当前系统脚本不会使用，故不得写入示例。XDS510plus 也不接受通过 JSON 改变“擦除”和“复位运行”的实际行为。
@@ -99,7 +99,7 @@ $logDir = "$env:WORKSPACE\pcids-logs"
 | `write_speed_khz` | 调试时钟频率 | 单位通常为 kHz；HDSC CCID 例外，该字段保存 UART 波特率。 |
 | `start_address` | 无内嵌地址固件的写入起始地址 | ARM 内部 Flash 常见示例为 `0x08000000`，必须按芯片和链接文件确认，禁止盲目照抄。`.bin` 通常必填，`.hex` 通常从文件读取地址。 |
 | `completion_action` | 写入完成后的动作 | 通用候选为 `复位运行`、`仅复位`、`不处理`；以工作流支持范围为准。 |
-| `write_verify` | 写入后校验 | 只在总表明确列出的工作流中使用；ST-LINK 当前脚本固定执行写后校验，不从 JSON 读取该字段。 |
+| `write_verify` | 写入后校验 | 只在总表明确列出的工作流中使用；ST-LINK 根据该字段选择是否执行写后校验。 |
 
 PowerShell 调用 `.cmd` 包装器时，JSON 双引号必须保留反斜杠，例如 `'{\"interface_type\":\"SWD\"}'`。Git Bash 示例则使用普通单引号 JSON，不加这些反斜杠。
 
@@ -233,7 +233,7 @@ New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 exit $LASTEXITCODE
 ```
 
-`write_speed_khz` 在 HDSC 中实际是 UART 波特率。当前脚本会自动选择唯一连接的 CCID Writer，不传 `--burner-sn`；`--board` 仅用于日志追溯，所以示例不传占位板卡名。HDSC 脚本不读取 `write_verify`，不得把它加入 `--config-json`。
+`write_speed_khz` 在 HDSC 中实际是 UART 波特率。当前脚本会自动选择唯一连接的 CCID Writer，不传 `--burner-sn`；`--board` 仅用于日志追溯，所以示例不传占位板卡名。HDSC 原厂流程固定执行校验，界面固定勾选；“不处理”保持目标板供电。
 
 ### XDS510plus / TMS320F28335
 
@@ -249,7 +249,7 @@ New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 exit $LASTEXITCODE
 ```
 
-固件必须是 `.out`。`target_config_file` 为空时适配器会使用安装目录中内置的 SEED F28335 `.ccxml`；自定义板卡填写 Agent 上真实存在的 `.ccxml` 绝对路径。当前脚本固定执行擦除、编程、校验和重启，不要传 `erase_mode`、`completion_action` 或 `write_verify` 试图改变这些行为。
+固件必须是 `.out`。`target_config_file` 为空时适配器会使用安装目录中内置的 SEED F28335 `.ccxml`；自定义板卡填写 Agent 上真实存在的 `.ccxml` 绝对路径。当前脚本固定执行全片擦除和烧录后重启；`write_verify` 控制完整校验或关闭校验。
 
 ### MPLAB ICD 3
 
@@ -293,7 +293,7 @@ New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 exit $LASTEXITCODE
 ```
 
-Flash 固化必须使用 `.bin` 固件和 Agent 本地 `.elf`。不要传 `erase_mode`、`completion_action` 或 `write_verify`：当前 AMD `program_flash` 路径不使用它们。
+Flash 固化必须使用 `.bin` 固件和 Agent 本地 `.elf`。Flash 固化的擦除方式为默认自动擦除，完成动作为不处理；`write_verify` 开启时向 AMD `program_flash` 传入 `-verify`。SRAM 下载不提供 Flash 擦除和写后校验。
 
 ### Altera Blaster II FPGA
 

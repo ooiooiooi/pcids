@@ -64,7 +64,7 @@ const BURNER_CAPABILITY_MAP: Record<string, { supported_interfaces: string[]; su
   PWLINK2: { supported_interfaces: ['SWD', 'JTAG'], supported_chips: ['ARM'] },
   GDLINK: { supported_interfaces: ['SWD', 'JTAG'], supported_chips: ['ARM'] },
   AL321: { supported_interfaces: ['JTAG'], supported_chips: ['FPGA'] },
-  ST_LINK: { supported_interfaces: ['SWD', 'JTAG', 'CJTAG'], supported_chips: ['ARM'] },
+  ST_LINK: { supported_interfaces: ['SWD', 'JTAG'], supported_chips: ['ARM'] },
   HDSC_CCID: { supported_interfaces: ['UART'], supported_chips: ['ARM'] },
   XDS510PLUS: { supported_interfaces: ['JTAG'], supported_chips: ['TI DSP'] },
   MPLAB_ICD_3_DV164035: { supported_interfaces: ['ICSP'], supported_chips: ['PIC'] },

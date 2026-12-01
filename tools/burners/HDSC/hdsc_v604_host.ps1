@@ -296,8 +296,7 @@ try {
         }
       }
       else {
-        $null = $writerType.InvokeMember('PowerOff', $writerFlags, $null, $null, @())
-        $steps.power_off = 'executed'
+        $steps.power_off = 'skipped; keep target powered'
       }
       $operationSucceeded = $true
     }

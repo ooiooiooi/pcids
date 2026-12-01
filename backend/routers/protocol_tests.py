@@ -2157,6 +2157,25 @@ async def download_protocol_report_html(
     headers = {"Content-Disposition": f'attachment; filename="protocol_report_{session.id}.html"'}
     return HTMLResponse(content=html, headers=headers)
 
+@router.get("/{session_id}/report/pdf")
+async def download_protocol_report_pdf(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _: None = Depends(require_permission("protocol:view")),
+):
+    from backend.utils.report_pdf import render_report_pdf
+    ensure_schema()
+    session = db.query(ProtocolSession).filter(ProtocolSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="测试记录不存在")
+    logs = db.query(ProtocolLog).filter(ProtocolLog.session_id == session_id).order_by(ProtocolLog.timestamp.asc()).all()
+    content = render_report_pdf(_build_protocol_report_html(session, logs, False))
+    return FastAPIResponse(content=content, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="protocol_report_{session.id}.pdf"',
+    })
+
+
 @router.get("/{session_id}/report/csv")
 async def download_protocol_report_csv(
     session_id: int,

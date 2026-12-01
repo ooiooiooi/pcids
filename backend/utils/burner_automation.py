@@ -131,12 +131,8 @@ def stlink_config() -> dict:
             speed_options=STLINK_SPEED_OPTIONS,
             write_speed_khz=900,
         ),
-        "qspi_flash_model": "W25Q128",
-        "qspi_flash_model_label": "QSPI Flash",
-        "qspi_flash_model_options": ["W25Q64", "W25Q128", "W25Q256"],
-        "loader_type": "Internal Flash",
-        "loader_type_label": "Loader",
-        "loader_type_options": ["Internal Flash", "External Loader"],
+        "interface_type_options": ["SWD", "JTAG"],
+        "erase_mode_options": ["全片擦除", "不擦除"],
     }
 
 
@@ -146,9 +142,9 @@ SYSTEM_SCRIPT_CATALOG = [
         "name": "jlink_v4_arm_mcu_flash",
         "burner": "J-LINK",
         "type": "bat",
-        "default_config": arm_config("Keil uVision", speed_options=JLINK_SPEED_OPTIONS),
+        "default_config": {**arm_config("Keil uVision", speed_options=JLINK_SPEED_OPTIONS), "erase_mode_options": ["全片擦除", "自动擦除"], "write_verify_fixed": True},
     },
-    {"name": "pwlink_v2_arm_mcu_flash", "burner": "PWLINK2", "type": "bat", "default_config": arm_config("Keil uVision", ["SWD", "JTAG"])},
+    {"name": "pwlink_v2_arm_mcu_flash", "burner": "PWLINK2", "type": "bat", "default_config": {**arm_config("Keil uVision", ["SWD", "JTAG"]), "erase_mode_options": ["全片擦除", "扇区擦除"]}},
     {
         "name": "gdlink_arm_mcu_flash",
         "burner": "GDLINK",
@@ -159,9 +155,7 @@ SYSTEM_SCRIPT_CATALOG = [
                 ["SWD", "JTAG"],
                 speed_options=GDLINK_SPEED_OPTIONS,
             ),
-            "bichina_burn_mode": "单烧",
-            "bichina_burn_mode_label": "Bichina烧录参数",
-            "bichina_burn_mode_options": ["单烧", "量产烧录", "擦除后烧录"],
+            "erase_mode_options": ["全片擦除"],
         },
     },
     {
@@ -193,8 +187,8 @@ SYSTEM_SCRIPT_CATALOG = [
             "start_address_label": "Flash偏移地址",
             "erase_mode": "默认自动擦除",
             "erase_mode_label": "擦除方式",
-            "erase_mode_options": FPGA_ERASE_OPTIONS,
-            "completion_action": "复位运行",
+            "erase_mode_options": ["默认自动擦除"],
+            "completion_action": "不处理",
             "completion_action_label": "完成后动作",
             "completion_action_options": ["复位运行", "不处理"],
             "options": ["local", "integrity", "writeVerify"],
@@ -207,7 +201,10 @@ SYSTEM_SCRIPT_CATALOG = [
         "burner": "HDSC CCID",
         "type": "bat",
         "default_config": {
-            **arm_config("HDSC ISP", ["UART"], "UART"),
+            **{k: v for k, v in arm_config("HDSC ISP", ["UART"], "UART").items() if not k.startswith("start_address")},
+            "erase_mode_options": ["全片擦除", "不预擦除"],
+            "completion_action_options": ["复位运行", "不处理"],
+            "write_verify_fixed": True,
             # Keep the legacy storage key for task compatibility; HDSC uses
             # it as an actual UART baud value, not a frequency in kHz.
             "write_speed_khz": 115200,
@@ -231,9 +228,9 @@ SYSTEM_SCRIPT_CATALOG = [
             "erase_mode": "全片擦除",
             "erase_mode_label": "擦除方式",
             "erase_mode_options": ["全片擦除"],
-            "completion_action": "复位运行",
+            "completion_action": "烧录后重启",
             "completion_action_label": "完成后动作",
-            "completion_action_options": ["复位运行", "不处理"],
+            "completion_action_options": ["烧录后重启"],
             "options": ["local", "integrity", "writeVerify"],
             "retry_count": 1,
             "timeout_seconds": 600,
@@ -248,7 +245,7 @@ SYSTEM_SCRIPT_CATALOG = [
             "erase_mode": "全片擦除",
             "erase_mode_label": "擦除方式",
             "erase_mode_options": ["全片擦除", "不擦除直接编程"],
-            "eeprom_write": "否",
+            "eeprom_write": "是",
             "eeprom_write_label": "EEPROM是否写入",
             "eeprom_write_options": ["是", "否"],
             "blank_check": "否",
@@ -276,7 +273,7 @@ SYSTEM_SCRIPT_CATALOG = [
             "interface_type_options": ["JTAG"],
             "erase_mode": "默认自动擦除",
             "erase_mode_label": "擦除方式",
-            "erase_mode_options": FPGA_ERASE_OPTIONS,
+            "erase_mode_options": ["默认自动擦除"],
             "completion_action": "不处理",
             "completion_action_label": "完成后动作",
             "completion_action_options": ["不处理"],
@@ -297,15 +294,12 @@ SYSTEM_SCRIPT_CATALOG = [
             "interface_type": "JTAG",
             "interface_type_label": "接口类型",
             "interface_type_options": ["JTAG"],
-            "pre_erase": "默认是",
+            "pre_erase": "编程前自动擦除",
             "pre_erase_label": "擦除器件",
-            "pre_erase_options": ["默认是", "否"],
+            "pre_erase_options": ["编程前自动擦除"],
             "completion_action": "不处理",
             "completion_action_label": "完成后动作",
             "completion_action_options": ["不处理"],
-            "tck_frequency": "2.5MHz",
-            "tck_frequency_label": "TCK频率",
-            "tck_frequency_options": ["1MHz", "2.5MHz", "5MHz", "10MHz"],
             "options": ["local", "integrity", "writeVerify"],
             "retry_count": 1,
             "timeout_minutes": 120,
@@ -323,9 +317,9 @@ SYSTEM_SCRIPT_CATALOG = [
             "execution_operation": "SRAM下载",
             "execution_operation_label": "执行操作",
             "execution_operation_options": ["SRAM下载", "Flash固化"],
-            "erase_mode": "全片擦除",
+            "erase_mode": "擦除后烧录",
             "erase_mode_label": "擦除方式",
-            "erase_mode_options": ERASE_OPTIONS,
+            "erase_mode_options": ["擦除后烧录"],
             "completion_action": "\u4e0d\u5904\u7406",
             "completion_action_label": "完成后动作",
             "completion_action_options": ["\u4e0d\u5904\u7406", "\u590d\u4f4d"],
@@ -1164,10 +1158,14 @@ def _xds510plus_runner() -> str:
           echo [ERROR] CCS 5.5 Legacy UniFlash not found: %XDS510_UNIFLASH%
           exit /b 127
         )
+        set "XDS510_VERIFY=No verification"
+        if "%WRITE_VERIFY%"=="1" set "XDS510_VERIFY=Full verification"
         echo [INFO] XDS510plus runner: CCS 5.5 Legacy UniFlash (validated SEED/F28335 path)
-        echo [EXEC] "%XDS510_UNIFLASH%" -ccxml "%TARGET_CONFIG_FILE%" -operation Erase -program "%FIRMWARE_PATH%" -targetOp restart
-        call "%XDS510_UNIFLASH%" -ccxml "%TARGET_CONFIG_FILE%" -operation Erase -program "%FIRMWARE_PATH%" -targetOp restart
-        exit /b !ERRORLEVEL!
+        echo [EXEC] "%XDS510_UNIFLASH%" -ccxml "%TARGET_CONFIG_FILE%" -setOptions VerifyAfterProgramLoad="!XDS510_VERIFY!" -operation Erase -program "%FIRMWARE_PATH%" -targetOp restart
+        call "%XDS510_UNIFLASH%" -ccxml "%TARGET_CONFIG_FILE%" -setOptions VerifyAfterProgramLoad="!XDS510_VERIFY!" -operation Erase -program "%FIRMWARE_PATH%" -targetOp restart
+        set "XDS510_EXIT=!ERRORLEVEL!"
+        if "!XDS510_EXIT!"=="0" if "%WRITE_VERIFY%"=="1" echo [WRITE_VERIFY] PASS
+        exit /b !XDS510_EXIT!
         """
     )
 
@@ -1454,6 +1452,11 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         rem code 1 and no diagnostics on machines where the venv was copied or
         rem its base Python was installed after deployment.  The bundled Python
         rem module is the same pyOCD version and is stable in both cases.
+        if "%WRITE_VERIFY%"=="1" (
+            {_readback_setup("pyocd").strip()}
+            "%PYOCD_PYTHON%" "!PCIDS_VERIFY_HELPER!" --check
+            if errorlevel 1 exit /b 3
+        )
         call "%PYOCD_PYTHON%" -m pyocd flash -u "%BURNER_SN%" -t "%PYOCD_TARGET%" -f %PYOCD_FREQ% -M halt -e %PYOCD_ERASE% %PYOCD_OPTIONS% %PYOCD_STABILITY_OPTIONS% %PYOCD_FLASH_RESET_OPTION% %PYOCD_ADDRESS_ARG% "%FIRMWARE_PATH%"
         set "PYOCD_FLASH_EXIT=!ERRORLEVEL!"
         if not "!PYOCD_FLASH_EXIT!"=="0" (
@@ -1462,6 +1465,12 @@ def _strict_pyocd_runner(probe_label: str) -> str:
           set "PYOCD_FLASH_EXIT=!ERRORLEVEL!"
         )
         if not "!PYOCD_FLASH_EXIT!"=="0" exit /b !PYOCD_FLASH_EXIT!
+        if "%WRITE_VERIFY%"=="1" (
+            "%PYOCD_PYTHON%" "!PCIDS_VERIFY_HELPER!"
+            set "PCIDS_VERIFY_EXIT=!ERRORLEVEL!"
+            del "!PCIDS_VERIFY_HELPER!" >nul 2>nul
+            if not "!PCIDS_VERIFY_EXIT!"=="0" exit /b !PCIDS_VERIFY_EXIT!
+        )
         set "PYOCD_COMPLETE_EXIT=0"
         if "%COMPLETION_ACTION%"=="复位运行" (
           echo [INFO] Completion action: reset and run.
@@ -1673,6 +1682,17 @@ def _legacy_pyocd_runner(probe_label: str, require_probe: bool = True) -> str:
         """
     )
 
+
+
+def _readback_setup(backend: str) -> str:
+    from pathlib import Path
+    payload = base64.b64encode(Path(__file__).with_name("flash_readback.py").read_bytes()).decode("ascii")
+    return dedent(fr'''
+        set "PCIDS_VERIFY_BACKEND={backend}"
+        set "PCIDS_VERIFY_HELPER=%TEMP%\pcids_verify_%TASK_ID%.py"
+        powershell -NoProfile -Command "[IO.File]::WriteAllBytes($env:PCIDS_VERIFY_HELPER,[Convert]::FromBase64String('{payload}'))"
+        if errorlevel 1 exit /b 3
+    ''')
 
 def _pyocd_runner(probe_label: str, require_probe: bool = True, strict: bool = False) -> str:
     if strict:
@@ -1957,16 +1977,18 @@ def _al321_openfpgaloader_runner() -> str:
           echo [INFO] 已通过 program_flash 官方只读枚举精确选择 target_id: !AL321_PROGRAM_TARGET_ID!
           echo [INFO] 已验证目标为预期 ZynqMP Flash 访问目标: !AL321_MATCHED_DEVICE_NAME!
           echo [INFO] 使用 ZynqMP PSU/FSBL 路径烧写 QSPI Flash。
+          set "AL321_PROGRAM_VERIFY="
+          if "%WRITE_VERIFY%"=="1" set "AL321_PROGRAM_VERIFY=-verify"
           set "AL321_PROGRAM_FLASH_LOG=%TEMP%\pcids_al321_program_flash_%TASK_ID%.log"
           if "%TASK_ID%"=="" set "AL321_PROGRAM_FLASH_LOG=%TEMP%\pcids_al321_program_flash.log"
-          echo [EXEC] "%PROGRAM_FLASH_EXE%" -f "%FIRMWARE_PATH%" -offset "%START_ADDRESS%" -flash_type "!AL321_PROGRAM_FLASH_TYPE!" -fsbl "%TARGET_CONFIG_FILE%" -target_id "!AL321_PROGRAM_TARGET_ID!" -url TCP:127.0.0.1:3121
+          echo [EXEC] "%PROGRAM_FLASH_EXE%" !AL321_PROGRAM_VERIFY! -f "%FIRMWARE_PATH%" -offset "%START_ADDRESS%" -flash_type "!AL321_PROGRAM_FLASH_TYPE!" -fsbl "%TARGET_CONFIG_FILE%" -target_id "!AL321_PROGRAM_TARGET_ID!" -url TCP:127.0.0.1:3121
           powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" -ProgramFlashExe "%PROGRAM_FLASH_EXE%" -FirmwarePath "%FIRMWARE_PATH%" -StartAddress "%START_ADDRESS%" -FlashType "!AL321_PROGRAM_FLASH_TYPE!" -FsblPath "%TARGET_CONFIG_FILE%" -TargetId "!AL321_PROGRAM_TARGET_ID!" -Url "TCP:127.0.0.1:3121" -LogPath "!AL321_PROGRAM_FLASH_LOG!"
           set "AL321_PROGRAM_FLASH_EXIT=!ERRORLEVEL!"
           if not "!AL321_PROGRAM_FLASH_EXIT!"=="0" (
             findstr /I /C:"Given target do not exist" "!AL321_PROGRAM_FLASH_LOG!" >nul
             if not errorlevel 1 if not "!AL321_PROGRAM_TARGET_NAME!"=="" (
               echo [WARN] program_flash 拒绝了 target_id，正在回退为 target_name=!AL321_PROGRAM_TARGET_NAME! 重试一次。
-              echo [EXEC] "%PROGRAM_FLASH_EXE%" -f "%FIRMWARE_PATH%" -offset "%START_ADDRESS%" -flash_type "!AL321_PROGRAM_FLASH_TYPE!" -fsbl "%TARGET_CONFIG_FILE%" -target_name "!AL321_PROGRAM_TARGET_NAME!" -url TCP:127.0.0.1:3121
+              echo [EXEC] "%PROGRAM_FLASH_EXE%" !AL321_PROGRAM_VERIFY! -f "%FIRMWARE_PATH%" -offset "%START_ADDRESS%" -flash_type "!AL321_PROGRAM_FLASH_TYPE!" -fsbl "%TARGET_CONFIG_FILE%" -target_name "!AL321_PROGRAM_TARGET_NAME!" -url TCP:127.0.0.1:3121
               powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" -ProgramFlashExe "%PROGRAM_FLASH_EXE%" -FirmwarePath "%FIRMWARE_PATH%" -StartAddress "%START_ADDRESS%" -FlashType "!AL321_PROGRAM_FLASH_TYPE!" -FsblPath "%TARGET_CONFIG_FILE%" -TargetName "!AL321_PROGRAM_TARGET_NAME!" -Url "TCP:127.0.0.1:3121" -LogPath "!AL321_PROGRAM_FLASH_LOG!"
               set "AL321_PROGRAM_FLASH_EXIT=!ERRORLEVEL!"
             )
@@ -2010,6 +2032,7 @@ def _al321_openfpgaloader_runner() -> str:
             )
             echo [ERROR] ZynqMP QSPI Flash固化失败。请按上方具体错误类型处理；若没有额外错误类型，请保存完整日志给硬件/FPGA同事核对 FSBL、QSPI拓扑和启动拨码。
           ) else (
+            if "%WRITE_VERIFY%"=="1" echo [WRITE_VERIFY] PASS
             echo [INFO] ZynqMP QSPI Flash固化完成，请切换为 QSPI Boot 模式后重新上电。
           )
           exit /b !AL321_PROGRAM_FLASH_EXIT!
@@ -2318,19 +2341,26 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
                   set "STLINK_ERASE_EXIT=!ERRORLEVEL!"
                   if not "!STLINK_ERASE_EXIT!"=="0" exit /b !STLINK_ERASE_EXIT!
                 )
+                set "STLINK_SKIP_ERASE="
+                if "%ERASE_MODE%"=="不擦除" set "STLINK_SKIP_ERASE=ske"
+                set "STLINK_VERIFY="
+                if "%WRITE_VERIFY%"=="1" set "STLINK_VERIFY=-V after_programming"
                 if /I "!PCIDS_FIRMWARE_EXT!"==".bin" (
-                  echo [EXEC] "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! -P "%FIRMWARE_PATH%" %START_ADDRESS% -V after_programming
-                  "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! -P "%FIRMWARE_PATH%" %START_ADDRESS% -V after_programming
+                  echo [EXEC] "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! -P "%FIRMWARE_PATH%" %START_ADDRESS% !STLINK_SKIP_ERASE! !STLINK_VERIFY!
+                  "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! -P "%FIRMWARE_PATH%" %START_ADDRESS% !STLINK_SKIP_ERASE! !STLINK_VERIFY!
                   set "STLINK_FLASH_EXIT=!ERRORLEVEL!"
                 ) else (
-                  echo [EXEC] "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! -P "%FIRMWARE_PATH%" -V after_programming
-                  "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! -P "%FIRMWARE_PATH%" -V after_programming
+                  echo [EXEC] "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! -P "%FIRMWARE_PATH%" !STLINK_SKIP_ERASE! !STLINK_VERIFY!
+                  "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! -P "%FIRMWARE_PATH%" !STLINK_SKIP_ERASE! !STLINK_VERIFY!
                   set "STLINK_FLASH_EXIT=!ERRORLEVEL!"
                 )
                 if not "!STLINK_FLASH_EXIT!"=="0" exit /b !STLINK_FLASH_EXIT!
+                if "%WRITE_VERIFY%"=="1" echo [WRITE_VERIFY] PASS
+                set "STLINK_RESET=-Rst"
+                if "%COMPLETION_ACTION%"=="复位运行" set "STLINK_RESET=-Run"
                 if not "%COMPLETION_ACTION%"=="不处理" (
-                  echo [EXEC] "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! -Rst
-                  "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! -Rst
+                  echo [EXEC] "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! !STLINK_RESET!
+                  "%STLINK_UTILITY_CLI%" -c %CONNECT% !STLINK_CONNECT_MODE! !STLINK_RESET!
                   set "STLINK_RESET_EXIT=!ERRORLEVEL!"
                   exit /b !STLINK_RESET_EXIT!
                 )
@@ -2346,6 +2376,10 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             if not exist "%JLINK_EXE%" for /f "delims=" %%I in ('where JLink.exe 2^>nul') do if "%JLINK_EXE%"=="" set "JLINK_EXE=%%I"
             if not exist "%JLINK_EXE%" for /f "delims=" %%I in ('dir /b /s /a-d "%ProgramFiles%\SEGGER\JLink*\JLink.exe" 2^>nul') do if not exist "!JLINK_EXE!" set "JLINK_EXE=%%I"
             if exist "%JLINK_EXE%" goto PCIDS_JLINK_OFFICIAL
+            if /I "%INTERFACE_TYPE%"=="CJTAG" (
+              echo [ERROR] cJTAG requires the native J-Link Commander; SWD fallback is forbidden.
+              exit /b 2
+            )
             echo [INFO] SEGGER J-Link CLI not found, falling back to pyOCD.
             """
         ), _pyocd_runner("J-LINK", strict=True), dedent(
@@ -2371,8 +2405,9 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             set "JLINK_CMD=%TEMP%\pcids_jlink_%TASK_ID%.jlink"
             >"%JLINK_CMD%" echo ExitOnError 1
             >>"%JLINK_CMD%" echo SelectEmuBySN %BURNER_SN%
-            >>"%JLINK_CMD%" echo si SWD
-            if /I "%INTERFACE_TYPE%"=="JTAG" >>"%JLINK_CMD%" echo si JTAG
+            set "JLINK_INTERFACE=SWD"
+            if /I "%INTERFACE_TYPE%"=="JTAG" set "JLINK_INTERFACE=JTAG"
+            if /I "%INTERFACE_TYPE%"=="CJTAG" set "JLINK_INTERFACE=cJTAG"
             >>"%JLINK_CMD%" echo speed %WRITE_SPEED_KHZ%
             >>"%JLINK_CMD%" echo device %JLINK_DEVICE%
             >>"%JLINK_CMD%" echo connect
@@ -2393,9 +2428,10 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             if "%COMPLETION_ACTION%"=="reset-run" >>"%JLINK_CMD%" echo g
             if /I "%COMPLETION_ACTION%"=="run" >>"%JLINK_CMD%" echo g
             >>"%JLINK_CMD%" echo q
-            "%JLINK_EXE%" -ExitOnError 1 -CommanderScript "%JLINK_CMD%"
+            "%JLINK_EXE%" -If !JLINK_INTERFACE! -ExitOnError 1 -CommanderScript "%JLINK_CMD%"
             set "EXIT_CODE=!ERRORLEVEL!"
             del "%JLINK_CMD%" >nul 2>nul
+            if "!EXIT_CODE!"=="0" if "%WRITE_VERIFY%"=="1" echo [WRITE_VERIFY] PASS
             exit /b !EXIT_CODE!
             """
         ))
@@ -2422,6 +2458,13 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             if not "%GDLINK_CLI%"=="" if exist "%GDLINK_CLI%" if /I "%TARGET_CHIP:~0,4%"=="GD32" (
               if "%WRITE_SPEED_KHZ%"=="" set "WRITE_SPEED_KHZ=1000"
               set "GDLINK_CMD=%TEMP%\pcids_gdlink_%TASK_ID%.gdlink"
+              if "%WRITE_VERIFY%"=="1" (
+                __PCIDS_GDLINK_READBACK__
+                if "!PYOCD_PYTHON!"=="" if exist "%PCIDS_BUNDLED_TOOLS_DIR%\SWD_Downloader\pyocd-runtime\python.exe" set "PYOCD_PYTHON=%PCIDS_BUNDLED_TOOLS_DIR%\SWD_Downloader\pyocd-runtime\python.exe"
+                if "!PYOCD_PYTHON!"=="" set "PYOCD_PYTHON=python"
+                "!PYOCD_PYTHON!" "!PCIDS_VERIFY_HELPER!" --check
+                if errorlevel 1 exit /b 3
+              )
               if "%BURNER_SN%"=="" (
                 echo [ERROR] GDLINK official CLI requires BURNER_SN.
                 exit /b 2
@@ -2443,6 +2486,21 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
               ) else (
                 >>"!GDLINK_CMD!" echo load "%FIRMWARE_PATH%", %START_ADDRESS%
               )
+              >>"!GDLINK_CMD!" echo q
+              echo [INFO] Using official GigaDevice GDLink_CLI for %TARGET_CHIP%.
+              "%GDLINK_CLI%" -speed %WRITE_SPEED_KHZ% -commandfile -e "!GDLINK_CMD!"
+              set "GDLINK_EXIT=!ERRORLEVEL!"
+              del "!GDLINK_CMD!" >nul 2>nul
+              if not "!GDLINK_EXIT!"=="0" exit /b !GDLINK_EXIT!
+              if "%WRITE_VERIFY%"=="1" (
+                "!PYOCD_PYTHON!" "!PCIDS_VERIFY_HELPER!"
+                set "PCIDS_VERIFY_EXIT=!ERRORLEVEL!"
+                del "!PCIDS_VERIFY_HELPER!" >nul 2>nul
+                if not "!PCIDS_VERIFY_EXIT!"=="0" exit /b !PCIDS_VERIFY_EXIT!
+              )
+              >"!GDLINK_CMD!" echo c %BURNER_SN%
+              >>"!GDLINK_CMD!" echo sd %TARGET_CHIP%
+              >>"!GDLINK_CMD!" echo Connect
               set "GDLINK_DO_RESET=1"
               if /I "%COMPLETION_ACTION%"=="none" set "GDLINK_DO_RESET=0"
               if /I "%COMPLETION_ACTION%"=="off" set "GDLINK_DO_RESET=0"
@@ -2452,7 +2510,6 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
               if /I "%COMPLETION_ACTION%"=="run" >>"!GDLINK_CMD!" echo g
               if "%COMPLETION_ACTION%"=="复位运行" >>"!GDLINK_CMD!" echo g
               >>"!GDLINK_CMD!" echo q
-              echo [INFO] Using official GigaDevice GDLink_CLI for %TARGET_CHIP%.
               "%GDLINK_CLI%" -speed %WRITE_SPEED_KHZ% -commandfile -e "!GDLINK_CMD!"
               set "GDLINK_EXIT=!ERRORLEVEL!"
               del "!GDLINK_CMD!" >nul 2>nul
@@ -2460,7 +2517,7 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             )
             echo [INFO] Official GDLink_CLI is unavailable or target is not GD32; falling back to pyOCD CMSIS-DAP.
             """
-        ) + _pyocd_runner("GDLINK", strict=True)
+        ).replace("__PCIDS_GDLINK_READBACK__", _readback_setup("gdlink").strip()) + _pyocd_runner("GDLINK", strict=True)
     if script_name == "gdlink_arm_mcu_flash":
         return header + _template_runner("GDLINK_CMD_TEMPLATE", "GDLINK_CLI", "请按已安装的 GigaDevice/GD-Link Programmer 版本配置 GDLINK_CMD_TEMPLATE。") + dedent(
             r"""
@@ -2504,6 +2561,7 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             set "HDSC_ERASE_MODE_KEY=%HDSC_ERASE_MODE_KEY%"
             if "%HDSC_ERASE_MODE_KEY%"=="" set "HDSC_ERASE_MODE_KEY=%ERASE_MODE%"
             set "HDSC_ERASE_MODE=chip"
+            if "%HDSC_ERASE_MODE_KEY%"=="不预擦除" set "HDSC_ERASE_MODE=none"
             if /I "%HDSC_ERASE_MODE_KEY%"=="none" set "HDSC_ERASE_MODE=none"
             if /I "%HDSC_ERASE_MODE_KEY%"=="no-erase" set "HDSC_ERASE_MODE=none"
             set "HDSC_COMPLETION_ACTION_KEY=%HDSC_COMPLETION_ACTION_KEY%"
@@ -2513,7 +2571,9 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             if /I "%HDSC_COMPLETION_ACTION_KEY%"=="off" set "HDSC_COMPLETION_ACTION=none"
             echo [EXEC] "%HDSC_CCID_PYTHON%" "%HDSC_CCID_AGENT%" flash --target-chip "%TARGET_CHIP%" --firmware "%FIRMWARE_PATH%" --erase-mode !HDSC_ERASE_MODE! --completion-action !HDSC_COMPLETION_ACTION! !HDSC_BAUD_ARGS!
             "%HDSC_CCID_PYTHON%" "%HDSC_CCID_AGENT%" flash --target-chip "%TARGET_CHIP%" --firmware "%FIRMWARE_PATH%" --erase-mode !HDSC_ERASE_MODE! --completion-action !HDSC_COMPLETION_ACTION! !HDSC_BAUD_ARGS!
-            exit /b !ERRORLEVEL!
+            set "HDSC_EXIT=!ERRORLEVEL!"
+            if "!HDSC_EXIT!"=="0" echo [WRITE_VERIFY] PASS
+            exit /b !HDSC_EXIT!
             """
         )
     if script_name == "xds510plus_dsp_flash":
@@ -2610,6 +2670,8 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             set "IPECMD_DO_BLANK=0"
             if /I "%MPLAB_BLANK_CHECK_KEY%"=="yes" set "IPECMD_DO_BLANK=1"
 
+            set "IPECMD_PROGRAM_ARG=-M"
+            if /I "%MPLAB_EEPROM_WRITE_KEY%"=="no" set "IPECMD_PROGRAM_ARG=-MP -MC"
             set "IPECMD_DO_PROGRAM=1"
             if /I "%MPLAB_EXECUTE_PROGRAM_KEY%"=="no" set "IPECMD_DO_PROGRAM=0"
 
@@ -2627,14 +2689,15 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             if "!IPECMD_DO_PROGRAM!"=="1" (
               set "IPECMD_PROGRAM_RUN_ARG=!IPECMD_RUN_ARG!"
               if not "!IPECMD_VERIFY_ARG!"=="" set "IPECMD_PROGRAM_RUN_ARG="
-              echo [EXEC] "%IPECMD_EXE%" -TPICD3 -P%TARGET_CHIP% -F"%FIRMWARE_PATH%" -M !IPECMD_NO_ERASE_ARG! !IPECMD_PRESERVE_EE_ARG! !IPECMD_PROGRAM_RUN_ARG!
-              "%IPECMD_EXE%" -TPICD3 -P%TARGET_CHIP% -F"%FIRMWARE_PATH%" -M !IPECMD_NO_ERASE_ARG! !IPECMD_PRESERVE_EE_ARG! !IPECMD_PROGRAM_RUN_ARG! >>"%IPECMD_LOG%" 2>&1
+              echo [EXEC] "%IPECMD_EXE%" -TPICD3 -P%TARGET_CHIP% -F"%FIRMWARE_PATH%" !IPECMD_PROGRAM_ARG! !IPECMD_NO_ERASE_ARG! !IPECMD_PRESERVE_EE_ARG! !IPECMD_PROGRAM_RUN_ARG!
+              "%IPECMD_EXE%" -TPICD3 -P%TARGET_CHIP% -F"%FIRMWARE_PATH%" !IPECMD_PROGRAM_ARG! !IPECMD_NO_ERASE_ARG! !IPECMD_PRESERVE_EE_ARG! !IPECMD_PROGRAM_RUN_ARG! >>"%IPECMD_LOG%" 2>&1
               set "IPECMD_EXIT=!ERRORLEVEL!"
               if not "!IPECMD_EXIT!"=="0" goto PCIDS_IPECMD_DONE
               if not "!IPECMD_VERIFY_ARG!"=="" (
                 echo [EXEC] "%IPECMD_EXE%" -TPICD3 -P%TARGET_CHIP% -F"%FIRMWARE_PATH%" !IPECMD_VERIFY_ARG! !IPECMD_RUN_ARG!
                 "%IPECMD_EXE%" -TPICD3 -P%TARGET_CHIP% -F"%FIRMWARE_PATH%" !IPECMD_VERIFY_ARG! !IPECMD_RUN_ARG! >>"%IPECMD_LOG%" 2>&1
                 set "IPECMD_EXIT=!ERRORLEVEL!"
+                if "!IPECMD_EXIT!"=="0" (echo [WRITE_VERIFY] PASS) else (echo [WRITE_VERIFY] FAIL)
               )
             ) else (
               echo [INFO] 已按配置跳过编程步骤。
@@ -2679,17 +2742,23 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             if "%WRITE_VERIFY%"=="1" (
               echo [EXEC] "%QUARTUS_PGM%" -m jtag -c "%CABLE_NAME%" -o "v;%FIRMWARE_PATH%"
               "%QUARTUS_PGM%" -m jtag -c "%CABLE_NAME%" -o "v;%FIRMWARE_PATH%"
-              exit /b !ERRORLEVEL!
+              set "QUARTUS_VERIFY_EXIT=!ERRORLEVEL!"
+              if "!QUARTUS_VERIFY_EXIT!"=="0" (echo [WRITE_VERIFY] PASS) else (echo [WRITE_VERIFY] FAIL)
+              exit /b !QUARTUS_VERIFY_EXIT!
             )
             if /I "%WRITE_VERIFY%"=="true" (
               echo [EXEC] "%QUARTUS_PGM%" -m jtag -c "%CABLE_NAME%" -o "v;%FIRMWARE_PATH%"
               "%QUARTUS_PGM%" -m jtag -c "%CABLE_NAME%" -o "v;%FIRMWARE_PATH%"
-              exit /b !ERRORLEVEL!
+              set "QUARTUS_VERIFY_EXIT=!ERRORLEVEL!"
+              if "!QUARTUS_VERIFY_EXIT!"=="0" (echo [WRITE_VERIFY] PASS) else (echo [WRITE_VERIFY] FAIL)
+              exit /b !QUARTUS_VERIFY_EXIT!
             )
             if /I "%WRITE_VERIFY%"=="yes" (
               echo [EXEC] "%QUARTUS_PGM%" -m jtag -c "%CABLE_NAME%" -o "v;%FIRMWARE_PATH%"
               "%QUARTUS_PGM%" -m jtag -c "%CABLE_NAME%" -o "v;%FIRMWARE_PATH%"
-              exit /b !ERRORLEVEL!
+              set "QUARTUS_VERIFY_EXIT=!ERRORLEVEL!"
+              if "!QUARTUS_VERIFY_EXIT!"=="0" (echo [WRITE_VERIFY] PASS) else (echo [WRITE_VERIFY] FAIL)
+              exit /b !QUARTUS_VERIFY_EXIT!
             )
             echo [INFO] WRITE_VERIFY is off; Quartus verify step skipped.
             exit /b 0
@@ -2807,6 +2876,7 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             )
             del /f /q "!GOWIN_RUN_LOG!" >nul 2>nul
             if not "!GOWIN_EXIT!"=="0" exit /b !GOWIN_EXIT!
+            if "%WRITE_VERIFY%"=="1" echo [WRITE_VERIFY] PASS
             if /I not "%GOWIN_COMPLETION_ACTION_MODE%"=="reset" exit /b 0
             echo [INFO] Gowin completion action: reset/reprogram.
             echo [EXEC] "%GOWIN_PROGRAMMER_CLI%" --device "!GOWIN_DEVICE!" --operation_index 1 --cable "!GOWIN_CABLE_NAME!" --cable-index !GOWIN_CABLE_INDEX! --frequency "!GOWIN_FREQUENCY!"

@@ -547,6 +547,19 @@ def validate_script_execution_config(
 
     script_name = str(getattr(resolved_script, "name", None) or "").strip()
     _validate_strict_swd_script_config(normalized, script_name, artifact_name)
+    if getattr(resolved_script, "is_system", 0):
+        if default_config.get("write_verify_fixed"):
+            normalized["write_verify"] = True
+        if script_name == "al321_fpga_mcu_flash":
+            if _is_al321_flash_operation(normalized.get("execution_operation")):
+                normalized["completion_action"] = "不处理"
+            else:
+                normalized["write_verify"] = False
+        for field in ("erase_mode", "interface_type", "completion_action"):
+            options = default_config.get(field + "_options")
+            value = (config or {}).get(field)
+            if options and value and value not in options:
+                raise HTTPException(status_code=400, detail=f"{field} 的旧配置已停用，请重新选择：{', '.join(options)}")
 
     if script_name == "xds510plus_dsp_flash":
         artifact_extension = _extract_artifact_extension(artifact_name)
@@ -683,7 +696,7 @@ def build_runtime_env(
         ("" if raw_burner_location == "-" else raw_burner_location)
         or _derive_al321_location_from_binding(burner, config, script)
     )
-    hdsc_erase_mode_key = "none" if erase_mode in {"不擦除", "不擦除直接编程"} else ""
+    hdsc_erase_mode_key = "none" if erase_mode in {"不擦除", "不擦除直接编程", "不预擦除"} else ""
     if not hdsc_erase_mode_key and erase_mode:
         normalized_erase = erase_mode.strip().lower()
         if normalized_erase in {"none", "no-erase"}:
