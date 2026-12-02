@@ -14,3 +14,11 @@ def parse_write_verification_result(log: str) -> Optional[bool]:
         elif re.match(r"^\s*(?:ERROR:\s*|\[ERROR\]\s*)?(?:Verification|Verify)\s+(?:failed|failure|mismatch)\b(?:[.!:]|\s|$)", line, re.I):
             return False
     return True if passed else None
+
+
+def execution_success_message(task_type: str, write_verification: Optional[bool] = None) -> str:
+    if task_type == "board":
+        return "数据写入完成，写入后校验通过。" if write_verification is True else "数据写入完成。"
+    if task_type == "hybrid":
+        return "混合协同任务完成。"
+    return "安装完成。"

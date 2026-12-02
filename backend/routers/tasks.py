@@ -103,7 +103,7 @@ from backend.utils.datetime_utils import database_time_to_local
 from backend.utils.permission import require_permission
 from backend.utils.task_scope import apply_task_scope as _apply_task_scope
 from backend.utils.ssh_client import SSHClientSession, SSHCommandResult, remote_shell_command
-from backend.utils.verification_result import parse_write_verification_result
+from backend.utils.verification_result import parse_write_verification_result, execution_success_message
 from backend.utils.task_execution import (
     ExecutionMonitor,
     build_execution_plan,
@@ -2301,14 +2301,14 @@ async def _start_task_execution(
             resolved_script,
             artifact_name=str(getattr(task, "software_name", None) or ""),
         )
-        _ensure_burner_ready_for_execution(db, task)
+        await asyncio.to_thread(_ensure_burner_ready_for_execution, db, task)
 
     # 异常退出可能很正常：上一次烧录若中断，AL321 可能停留在
     # switch-al321-driver.ps1 的中间态。这里在任务入口自动恢复一次，
     # 不会强制切驱动，仅在存在遗留状态文件时调用 recover-pending。
     if is_burning_task:
         try:
-            recover_pending_al321_driver_state()
+            await asyncio.to_thread(recover_pending_al321_driver_state)
         except Exception as exc:
             logger.warning("al321.driver_recovery.exception | task_id=%s err=%s", getattr(task, "id", None), exc)
 
@@ -2327,7 +2327,8 @@ async def _start_task_execution(
     )
 
     # 原子抢占执行权，避免多个任务并发抢同一个烧录器
-    _claim_task_execution_start(
+    await asyncio.to_thread(
+        _claim_task_execution_start,
         db,
         task,
         is_burning_task=is_burning_task,
@@ -5516,7 +5517,7 @@ async def _execute_hybrid_task(
         return True, "\n".join(log_parts), ""
     return False, "\n".join(log_parts), reason or "混合协同串口脚本执行失败"
 
-def _http_post_json(url: str, payload: dict, timeout_seconds: int = 10):
+def _http_post_json(url: str, payload: dict, timeout_seconds: Optional[int] = 10):
     import urllib.request
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -6009,7 +6010,8 @@ async def _execute_script_via_agent(
     if artifact_path:
         if not os.path.isfile(artifact_path):
             raise RuntimeError(f"待发送到下位机的制品不存在：{artifact_path}")
-        stage_response = _http_upload_file(
+        stage_response = await asyncio.to_thread(
+            _http_upload_file,
             _build_agent_endpoint(agent_url, "/tasks/agent/stage-artifact"),
             artifact_path,
             timeout_seconds=max(300, (timeout_seconds or 0) + 30),
@@ -6020,7 +6022,8 @@ async def _execute_script_via_agent(
         remote_env["FIRMWARE_PATH"] = staged_artifact_path
         remote_env["REPOSITORY_FILE_URL"] = staged_artifact_path
 
-    resp = _http_post_json(
+    resp = await asyncio.to_thread(
+        _http_post_json,
         _build_agent_endpoint(agent_url, "/tasks/agent/run-script"),
         {
             "script_name": script_name,
@@ -6030,7 +6033,7 @@ async def _execute_script_via_agent(
             "timeout_seconds": timeout_seconds,
             "cleanup_artifact_path": staged_artifact_path or None,
         },
-        timeout_seconds=(timeout_seconds or 10) + 10,
+        timeout_seconds=timeout_seconds + 10 if timeout_seconds and timeout_seconds > 0 else None,
     )
     success = bool(resp.get("data", {}).get("success"))
     log_text = str(resp.get("data", {}).get("log") or "")
@@ -7206,7 +7209,7 @@ async def simulate_burning_process(
                     try:
                         if is_burning_task:
                             burner = db.query(Burner).filter(Burner.id == task.burner_id).first() if getattr(task, "burner_id", None) else None
-                            burner_issue = _get_burner_runtime_issue(db, burner, current_task_id=task.id)
+                            burner_issue = await asyncio.to_thread(_get_burner_runtime_issue, db, burner, current_task_id=task.id)
                             if burner_issue:
                                 script_execution_success = False
                                 script_failure_reason = "烧录器复检失败"
@@ -7364,7 +7367,7 @@ async def simulate_burning_process(
                 task.progress_percent = 100
                 task.finished_at = datetime.utcnow()
                 task.last_error = None
-                success_prefix = "数据写入完成，校验通过。" if is_burning_task else ("混合协同任务完成，校验通过。" if is_hybrid_task else "安装完成，校验通过。")
+                success_prefix = execution_success_message(task_type, config.get("_write_verify_result"))
                 execution_monitor.record("task", "success", "任务执行完成", attempt=task.attempt_count)
                 task.result = _compose_execution_result(f"{success_prefix}总耗时 {_task_duration_seconds(task)} 秒。", "\n\n".join(script_execution_logs))
                 db.commit()
@@ -7762,8 +7765,8 @@ async def agent_run_script(request: Request, run_request: Optional[dict] = Body(
     cleanup_artifact_path = str(payload.get("cleanup_artifact_path") or "").strip()
 
     try:
-        _hydrate_agent_jlink_serial(env)
-        env.update(configure_bundled_tools())
+        await asyncio.to_thread(_hydrate_agent_jlink_serial, env)
+        env.update(await asyncio.to_thread(configure_bundled_tools))
         success, log_text, failure_reason = await _execute_script_content_locally(
             script_content,
             script_type,
@@ -8540,6 +8543,13 @@ async def terminate_task(
     task = _get_scoped_task_or_404(db, current_user, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+    if _is_task_active_status(task.status):
+        burner = db.get(Burner, task.burner_id) if getattr(task, "burner_id", None) else None
+        if _build_task_agent_url(task, burner):
+            raise HTTPException(
+                status_code=409,
+                detail="当前 Agent 不支持可靠的远程进程终止，请在 Agent 工作站停止任务并等待执行结束；为避免重复烧录，设备占用暂不释放",
+            )
     if int(task.status or 0) in {int(TaskStatus.TERMINATING), int(TaskStatus.TERMINATED)}:
         cleanup_result = await _terminate_task_runtime_processes(task_id, task, db)
         if int(task.status or 0) == int(TaskStatus.TERMINATING):

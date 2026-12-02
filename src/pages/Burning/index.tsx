@@ -1956,7 +1956,7 @@ const Burning: React.FC = () => {
           {renderParamField('可执行文件留存', Boolean(taskConfig?.keep_local ?? task?.keep_local) ? '已开启' : '未开启')}
           {renderParamField('版本一致性校验', Boolean(taskConfig?.version_check ?? task?.version_check) ? '已开启' : '未开启')}
           {renderParamField('完整性校验(MD5|SHA256)', Boolean(taskConfig?.integrity ?? task?.integrity) ? '已开启' : '未开启')}
-          {renderParamField('写入后校验', Boolean(taskConfig?.write_verify ?? task?.write_verify) ? '已开启' : '未开启')}
+          {renderParamField(task?.script_name === 'jlink_v4_arm_mcu_flash' ? 'pyOCD 回退写后校验' : '写入后校验', Boolean(taskConfig?.write_verify ?? task?.write_verify) ? '已开启' : '未开启')}
           {renderParamField('烧录失败重试次数', `${taskConfig?.retries ?? 1}`)}
           {renderParamField('任务超时时间', `${resolveTaskTimeoutSeconds(taskConfig)} 秒`)}
           {renderParamBlockField('备注', taskConfig?.remark)}

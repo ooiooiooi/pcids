@@ -4,6 +4,7 @@ param(
   [Parameter(Mandatory = $true)][string]$FsblPath,
   [Parameter(Mandatory = $true)][string]$FlashType,
   [string]$StartAddress = "0x0",
+  [ValidateSet("0", "1")][string]$WriteVerify = "0",
   [string]$TargetId,
   [string]$TargetName,
   [string]$Url = "TCP:127.0.0.1:3121",
@@ -40,6 +41,7 @@ try {
   $logWriter.WriteLine($workingMessage)
   $programArgs = @("-f", $FirmwarePath, "-offset", $StartAddress,
     "-flash_type", $FlashType, "-fsbl", $FsblPath, "-url", $Url)
+  if ($WriteVerify -eq "1") { $programArgs += "-verify" }
   if ($TargetId) { $programArgs += @("-target_id", $TargetId) }
   else { $programArgs += @("-target_name", $TargetName) }
   # Windows PowerShell treats redirected native stderr as ErrorRecord objects.

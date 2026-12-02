@@ -1982,14 +1982,14 @@ def _al321_openfpgaloader_runner() -> str:
           set "AL321_PROGRAM_FLASH_LOG=%TEMP%\pcids_al321_program_flash_%TASK_ID%.log"
           if "%TASK_ID%"=="" set "AL321_PROGRAM_FLASH_LOG=%TEMP%\pcids_al321_program_flash.log"
           echo [EXEC] "%PROGRAM_FLASH_EXE%" !AL321_PROGRAM_VERIFY! -f "%FIRMWARE_PATH%" -offset "%START_ADDRESS%" -flash_type "!AL321_PROGRAM_FLASH_TYPE!" -fsbl "%TARGET_CONFIG_FILE%" -target_id "!AL321_PROGRAM_TARGET_ID!" -url TCP:127.0.0.1:3121
-          powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" -ProgramFlashExe "%PROGRAM_FLASH_EXE%" -FirmwarePath "%FIRMWARE_PATH%" -StartAddress "%START_ADDRESS%" -FlashType "!AL321_PROGRAM_FLASH_TYPE!" -FsblPath "%TARGET_CONFIG_FILE%" -TargetId "!AL321_PROGRAM_TARGET_ID!" -Url "TCP:127.0.0.1:3121" -LogPath "!AL321_PROGRAM_FLASH_LOG!"
+          powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" -ProgramFlashExe "%PROGRAM_FLASH_EXE%" -WriteVerify "%WRITE_VERIFY%" -FirmwarePath "%FIRMWARE_PATH%" -StartAddress "%START_ADDRESS%" -FlashType "!AL321_PROGRAM_FLASH_TYPE!" -FsblPath "%TARGET_CONFIG_FILE%" -TargetId "!AL321_PROGRAM_TARGET_ID!" -Url "TCP:127.0.0.1:3121" -LogPath "!AL321_PROGRAM_FLASH_LOG!"
           set "AL321_PROGRAM_FLASH_EXIT=!ERRORLEVEL!"
           if not "!AL321_PROGRAM_FLASH_EXIT!"=="0" (
             findstr /I /C:"Given target do not exist" "!AL321_PROGRAM_FLASH_LOG!" >nul
             if not errorlevel 1 if not "!AL321_PROGRAM_TARGET_NAME!"=="" (
               echo [WARN] program_flash 拒绝了 target_id，正在回退为 target_name=!AL321_PROGRAM_TARGET_NAME! 重试一次。
               echo [EXEC] "%PROGRAM_FLASH_EXE%" !AL321_PROGRAM_VERIFY! -f "%FIRMWARE_PATH%" -offset "%START_ADDRESS%" -flash_type "!AL321_PROGRAM_FLASH_TYPE!" -fsbl "%TARGET_CONFIG_FILE%" -target_name "!AL321_PROGRAM_TARGET_NAME!" -url TCP:127.0.0.1:3121
-              powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" -ProgramFlashExe "%PROGRAM_FLASH_EXE%" -FirmwarePath "%FIRMWARE_PATH%" -StartAddress "%START_ADDRESS%" -FlashType "!AL321_PROGRAM_FLASH_TYPE!" -FsblPath "%TARGET_CONFIG_FILE%" -TargetName "!AL321_PROGRAM_TARGET_NAME!" -Url "TCP:127.0.0.1:3121" -LogPath "!AL321_PROGRAM_FLASH_LOG!"
+              powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" -ProgramFlashExe "%PROGRAM_FLASH_EXE%" -WriteVerify "%WRITE_VERIFY%" -FirmwarePath "%FIRMWARE_PATH%" -StartAddress "%START_ADDRESS%" -FlashType "!AL321_PROGRAM_FLASH_TYPE!" -FsblPath "%TARGET_CONFIG_FILE%" -TargetName "!AL321_PROGRAM_TARGET_NAME!" -Url "TCP:127.0.0.1:3121" -LogPath "!AL321_PROGRAM_FLASH_LOG!"
               set "AL321_PROGRAM_FLASH_EXIT=!ERRORLEVEL!"
             )
           )
