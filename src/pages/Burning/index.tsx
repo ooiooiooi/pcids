@@ -1,3 +1,4 @@
+import { repositoryFromSubmitResponse } from './submission'
 import { Table, Button, Space, Modal, App as AntdApp, Tag, Select, Input, InputNumber, Row, Col, Typography, Checkbox, Drawer, Badge, Tabs, Tooltip } from 'antd'
 import { PlusOutlined, SearchOutlined, DesktopOutlined, AppstoreOutlined, MinusOutlined, SyncOutlined, LinkOutlined, QuestionCircleOutlined, CopyOutlined } from '@ant-design/icons'
 import { Fragment, useState, useEffect, useMemo, useRef } from 'react'
@@ -1433,13 +1434,10 @@ const Burning: React.FC = () => {
     if (!selectedRepository?.id) return selectedRepository
     try {
       const res: any = await repositoryApi.getById(Number(selectedRepository.id))
-      if (res?.code === 0 && res?.data) {
-        return res.data
-      }
+      return repositoryFromSubmitResponse(res, Number(selectedRepository.id))
     } catch (error) {
       throw new Error('无法重新确认制品文件状态，请刷新后重试')
     }
-    throw new Error('无法重新确认制品文件状态，请刷新后重试')
   }
 
   const confirmVersionMismatchBeforeSubmit = async (historyChecksum: string, currentChecksum: string, repositoryName?: string, integrityFailed = false) => {
@@ -2483,6 +2481,7 @@ const Burning: React.FC = () => {
                 ? Number(wizardData.serverPort || 69)
               : undefined,
         product_id: platform === 'board' || platform === 'hybrid' ? wizardData.boardId : undefined,
+        serial_number: platform === 'board' || platform === 'hybrid' ? boards.find(b => b.id === wizardData.boardId)?.serial_number : undefined,
         burner_id: platform === 'board' ? wizardData.burnerId : undefined,
         script_id: platform === 'board' || platform === 'hybrid' ? wizardData.scriptId : undefined,
         keep_local: configPayload.keep_local ? 1 : 0,
@@ -3066,6 +3065,26 @@ const Burning: React.FC = () => {
   const fieldLabelStyle: React.CSSProperties = { marginBottom: 8, fontSize: 14, fontWeight: 500, color: '#1d2129' }
   const helperTextStyle: React.CSSProperties = { marginTop: 6, fontSize: 12, color: '#86909c' }
 
+  const versionMismatchConfirmation = (
+      <ActionConfirmDialog
+        open={!!versionMismatchDialog}
+        title="强制覆盖确认"
+        okText={versionMismatchDialog?.integrityFailed ? '确认并记录失败' : '覆盖并继续'}
+        cancelText="取消"
+        onConfirm={() => closeVersionMismatchDialog(true)}
+        onCancel={() => closeVersionMismatchDialog(false)}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, overflowWrap: 'anywhere' }}>
+          <div>{versionMismatchDialog?.integrityFailed
+            ? '版本不一致且完整性校验失败。确认后仅记录失败任务和完整校验码，不会执行烧录或安装。'
+            : '当前制品与上次成功烧录的版本不一致，确认强制覆盖并继续？'}</div>
+          <div>制品：{versionMismatchDialog?.repositoryName}</div>
+          <div>当前校验码：{versionMismatchDialog?.currentChecksum}</div>
+          <div>历史基线：{versionMismatchDialog?.historyChecksum}</div>
+        </div>
+      </ActionConfirmDialog>
+  )
+
   // Wizard UI
   if (isWizardOpen) {
     const totalSteps = platform === 'os' ? 2 : 3
@@ -3104,7 +3123,7 @@ const Burning: React.FC = () => {
             <Title level={4}>烧录安装管理</Title>
             <p className="client-page-subtitle">按向导创建烧录、安装与一致性验证任务</p>
           </div>
-          <ActionLinkButton className="ui-action-link-muted" onClick={() => setIsWizardOpen(false)}>&lt;返回</ActionLinkButton>
+          <ActionLinkButton className="ui-action-link-muted" onClick={() => { closeVersionMismatchDialog(false); setIsWizardOpen(false) }}>&lt;返回</ActionLinkButton>
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 24 }}>
@@ -3925,6 +3944,7 @@ const Burning: React.FC = () => {
             </div>
           </div>
         )}
+        {versionMismatchConfirmation}
       </div>
     )
   }
@@ -4269,23 +4289,7 @@ const Burning: React.FC = () => {
         {!consistencyTask && !reportLoading && <div>暂无数据</div>}
       </Modal>
 
-      <ActionConfirmDialog
-        open={!!versionMismatchDialog}
-        title="强制覆盖确认"
-        okText={versionMismatchDialog?.integrityFailed ? '确认并记录失败' : '覆盖并继续'}
-        cancelText="取消"
-        onConfirm={() => closeVersionMismatchDialog(true)}
-        onCancel={() => closeVersionMismatchDialog(false)}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, overflowWrap: 'anywhere' }}>
-          <div>{versionMismatchDialog?.integrityFailed
-            ? '版本不一致且完整性校验失败。确认后仅记录失败任务和完整校验码，不会执行烧录或安装。'
-            : '当前制品与上次成功烧录的版本不一致，确认强制覆盖并继续？'}</div>
-          <div>制品：{versionMismatchDialog?.repositoryName}</div>
-          <div>当前校验码：{versionMismatchDialog?.currentChecksum}</div>
-          <div>历史基线：{versionMismatchDialog?.historyChecksum}</div>
-        </div>
-      </ActionConfirmDialog>
+      {versionMismatchConfirmation}
 
       <ActionConfirmDialog
         open={!!terminateDialogTask}

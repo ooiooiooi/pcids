@@ -1,0 +1,76 @@
+import { test, expect } from '@playwright/test'
+
+test.use({ video: 'off' })
+test.setTimeout(30_000)
+
+const repo = { id: 1, project_key: 'proj_test', name: '回归固件.hex', version: '1.0', local_exists: true, local_path: 'C:/firmware.hex', file_url: 'C:/firmware.hex', sha256: 'b'.repeat(64) }
+const board = { id: 1, name: '回归板卡', chip_type: 'ARM', chip_model: 'STM32F103RC', burn_interface: '["SWD"]', serial_number: 'BOARD-123' }
+const burner = { id: 1, name: '回归设备', type: 'ST-LINK', status: 0, is_enabled: true, sn: 'PROBE123', config_json: '{"device_category":"burner","supported_chips":["ARM"],"supported_interfaces":["SWD"]}' }
+const script = { id: 1, name: '回归脚本', type: 'shell', is_system: 0, task_type: 'board', associated_board: '回归板卡', associated_burner: 'ST-LINK', content: 'echo test' }
+
+for (const mismatch of [false, true]) {
+  test(`wizard submits direct repository responses, mismatch=${mismatch}`, async ({ page }) => {
+    const submissions: any[] = []
+    const pageErrors: string[] = []
+    page.on('pageerror', error => pageErrors.push(error.message))
+    await page.route('**/api/**', async route => {
+      const request = route.request()
+      const pathname = new URL(request.url()).pathname
+      let data: any = { code: 0, data: [], total: 0 }
+      if (pathname === '/api/repositories/1') data = repo
+      else if (pathname === '/api/repositories') data = { code: 0, data: [repo], total: 1 }
+      else if (pathname === '/api/products') data = { code: 0, data: [board], total: 1 }
+      else if (pathname === '/api/burners') data = { code: 0, data: [burner], total: 1 }
+      else if (pathname === '/api/scripts') data = { code: 0, data: [script], total: 1 }
+      else if (pathname === '/api/scripts/1') data = { code: 0, data: script }
+      else if (pathname.includes('baseline')) data = { code: 0, data: { has_baseline: true, history_checksum: 'a'.repeat(64) } }
+      else if (pathname === '/api/tasks/wizard/context') data = { code: 0, data: {} }
+      else if (pathname === '/api/tasks/preflight') data = { code: 0, data: { version_mismatch: mismatch, can_override: true, override_token: 'confirmation-token', baseline: 'a'.repeat(64), sha256: repo.sha256, integrity_passed: true } }
+      else if (pathname === '/api/tasks' && request.method() === 'POST') {
+        submissions.push(request.postDataJSON())
+        data = { code: 0, data: { id: 9, task_no: 'TEST9', auto_executed: false } }
+      }
+      await route.fulfill({ json: data })
+    })
+    await page.goto('/e2e/fixtures/burning-regression.html')
+    await page.getByRole('button', { name: '创建任务' }).click()
+    await expect(page.getByRole('cell', { name: repo.name, exact: true })).toBeVisible()
+    await page.getByRole('button', { name: /下一步/ }).click()
+    await page.getByRole('row').filter({ hasText: board.name }).getByRole('radio').check()
+    await page.getByRole('button', { name: /下一步/ }).click()
+    await expect(page.getByText('回归脚本', { exact: true })).toBeVisible()
+    const finish = page.getByRole('button', { name: /^完\s*成$/ })
+    if (mismatch) await page.getByRole('checkbox', { name: /版本校验/ }).check()
+    await finish.click()
+    if (mismatch) {
+      const dialog = page.getByRole('dialog', { name: '强制覆盖确认' })
+      await expect(dialog).toBeVisible()
+      expect(submissions).toHaveLength(0)
+      await dialog.getByRole('button', { name: /^取\s*消$/ }).click()
+      await expect(dialog).toBeHidden()
+      await expect(finish).not.toHaveClass(/ant-btn-loading/)
+      expect(submissions).toHaveLength(0)
+      await finish.click()
+      await expect(dialog).toBeVisible()
+      await dialog.getByRole('button', { name: '覆盖并继续' }).click()
+    }
+    await expect.poll(() => submissions.length).toBe(1)
+    expect(submissions[0].serial_number).toBe(board.serial_number)
+    expect(submissions[0].product_id).toBe(board.id)
+    if (mismatch) expect(submissions[0].override_token).toBe('confirmation-token')
+    await expect(page.getByText('无法重新确认制品文件状态，请刷新后重试')).toBeHidden()
+    await expect(page.getByRole('button', { name: '创建任务' })).toBeVisible()
+    expect(pageErrors).toEqual([])
+  })
+}
+
+test('device page removes the type filter and new SD reader option', async ({ page }) => {
+  await page.route('**/api/**', route => route.fulfill({ json: { code: 0, data: [], total: 0 } }))
+  await page.goto('/e2e/fixtures/burning-regression.html?device')
+  await expect(page.getByRole('columnheader', { name: '设备类型', exact: true })).toBeVisible()
+  await expect(page.getByRole('columnheader', { name: '设备类型', exact: true }).locator('.ant-table-filter-trigger')).toHaveCount(0)
+  await page.getByRole('button', { name: '新增设备' }).click()
+  await page.getByLabel('选择设备类型', { exact: true }).press('ArrowDown')
+  await expect(page.locator('.ant-select-item-option-content').getByText('烧录器', { exact: true })).toBeVisible()
+  await expect(page.locator('.ant-select-item-option-content').getByText('SD读卡器', { exact: true })).toHaveCount(0)
+})

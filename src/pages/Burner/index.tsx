@@ -12,9 +12,8 @@ import ActionConfirm from '../../components/ActionConfirm'
 import EllipsisText from '../../components/EllipsisText'
 import { buildBurnerNodeMetadataReset } from './formState'
 
-const DEVICE_CATEGORY_OPTIONS = [
+const DEVICE_CATEGORY_OPTIONS: Array<{ value: string; label: string; disabled?: boolean }> = [
   { value: 'burner', label: '烧录器' },
-  { value: 'sd_reader', label: 'SD读卡器' },
 ]
 
 const BURNER_MODEL_OPTIONS = [
@@ -39,15 +38,6 @@ const INTERFACE_OPTIONS = [
 ]
 const CHIP_OPTIONS = ['ARM', 'TI DSP', 'FPGA', 'PIC', 'CPLD'].map((item) => ({ value: item, label: item }))
 const CARD_TYPE_OPTIONS = ['SD', 'MicroSD', 'SDHC', 'SDXC'].map((item) => ({ value: item, label: item }))
-const DEVICE_TYPE_FILTER_OPTIONS = [
-  { text: '烧录器', value: 'burner' },
-  { text: 'SD读卡器', value: 'sd_reader' },
-]
-type DeviceTypeFilterMode = 'single' | 'multiple'
-const DEVICE_TYPE_FILTER_MODE_OPTIONS = [
-  { label: '单选', value: 'single' },
-  { label: '多选', value: 'multiple' },
-] as const
 const LEGACY_BURNER_NAME_MAP: Record<string, string> = {
   'J-LINK V11': 'J-LINK',
   'J_LINK V11': 'J-LINK',
@@ -72,9 +62,6 @@ const BURNER_CAPABILITY_MAP: Record<string, { supported_interfaces: string[]; su
   ALTERA_BLASTER_Ⅱ: { supported_interfaces: ['JTAG'], supported_chips: ['FPGA', 'CPLD'] },
   GOWIN_USB_CABLE: { supported_interfaces: ['JTAG'], supported_chips: ['FPGA'] },
 }
-
-const normalizeDeviceCategoryValues = (values?: Array<string | number | boolean | null | undefined>) =>
-  Array.from(new Set((values || []).map((item) => String(item || '').trim()).filter(Boolean)))
 
 const normalizeBurnerModelKey = (value?: string) =>
   String(LEGACY_BURNER_NAME_MAP[String(value || '').trim()] || value || '')
@@ -351,7 +338,6 @@ const Burner: React.FC = () => {
   const [dataSource, setDataSource] = useState<any[]>([])
   const [total, setTotal] = useState(0)
   const [listError, setListError] = useState('')
-  const [deviceTypeFilterMode, setDeviceTypeFilterMode] = useState<DeviceTypeFilterMode>('multiple')
   const [params, setParams] = useState({
     page: 1,
     page_size: 10,
@@ -580,6 +566,10 @@ const Burner: React.FC = () => {
   }
 
   const openCreateModal = (candidate?: any) => {
+    if (candidate?.device_category === 'sd_reader') {
+      message.warning('当前不再支持新增 SD 读卡器')
+      return
+    }
     createForm.resetFields()
     createForm.setFieldsValue(candidate ? buildDiscoveryCreateValues(candidate) : buildFormValues())
     setCreateStrategy(candidate ? (candidate?.device_category === 'sd_reader' ? 1 : (candidate?.sn ? 1 : 2)) : 1)
@@ -841,105 +831,12 @@ const Burner: React.FC = () => {
     )
   }
 
-  const currentDeviceTypeFilters = normalizeDeviceCategoryValues((params.device_categories || '').split(','))
-  const applyDeviceCategoryFilter = (values: string[]) => {
-    const normalized = normalizeDeviceCategoryValues(values)
-    setParams({
-      ...params,
-      page: 1,
-      device_categories: normalized.length ? normalized.join(',') : undefined,
-    })
-  }
-
   const columns = [
     { title: '设备名称', dataIndex: 'name', key: 'name', width: 170 },
     {
       title: '设备类型',
       key: 'device_type',
       width: 110,
-      filteredValue: currentDeviceTypeFilters.length ? currentDeviceTypeFilters : null,
-      filterDropdown: ({ selectedKeys, setSelectedKeys, confirm }: any) => {
-        const normalizedSelectedKeys = normalizeDeviceCategoryValues(selectedKeys as string[])
-        const nextSelectedKeys = (values: string[]) => {
-          const normalized = normalizeDeviceCategoryValues(values)
-          setSelectedKeys(normalized)
-        }
-        const handleModeChange = (mode: DeviceTypeFilterMode) => {
-          setDeviceTypeFilterMode(mode)
-          if (mode === 'single' && normalizedSelectedKeys.length > 1) {
-            nextSelectedKeys([normalizedSelectedKeys[0]])
-          }
-        }
-        const handleOptionToggle = (value: string) => {
-          if (deviceTypeFilterMode === 'single') {
-            nextSelectedKeys([value])
-            return
-          }
-          const nextValues = normalizedSelectedKeys.includes(value)
-            ? normalizedSelectedKeys.filter((item) => item !== value)
-            : [...normalizedSelectedKeys, value]
-          nextSelectedKeys(nextValues)
-        }
-        const handleApply = () => {
-          applyDeviceCategoryFilter(normalizedSelectedKeys)
-          confirm()
-        }
-        const handleClear = () => {
-          nextSelectedKeys([])
-        }
-        const handleReset = () => {
-          setDeviceTypeFilterMode('multiple')
-          nextSelectedKeys([])
-          applyDeviceCategoryFilter([])
-          confirm()
-        }
-        return (
-          <div style={{ width: 'min(280px, calc(100vw - 32px))', padding: 12 }}>
-            <div style={{ marginBottom: 12 }}>
-              <div style={{ marginBottom: 8, fontSize: 12, color: '#8c8c8c' }}>筛选模式</div>
-              <Radio.Group
-                size="small"
-                optionType="button"
-                buttonStyle="solid"
-                value={deviceTypeFilterMode}
-                options={DEVICE_TYPE_FILTER_MODE_OPTIONS as any}
-                onChange={(event) => handleModeChange(event.target.value)}
-              />
-            </div>
-            <div style={{ display: 'grid', gap: 8, marginBottom: 12 }}>
-              {DEVICE_TYPE_FILTER_OPTIONS.map((item) => (
-                <label
-                  key={item.value}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    padding: '8px 10px',
-                    borderRadius: 8,
-                    border: normalizedSelectedKeys.includes(item.value) ? '1px solid #4f6ef7' : '1px solid #f0f0f0',
-                    background: normalizedSelectedKeys.includes(item.value) ? '#f5f8ff' : '#fff',
-                    cursor: 'pointer',
-                  }}
-                >
-                  {deviceTypeFilterMode === 'single' ? (
-                    <Radio checked={normalizedSelectedKeys.includes(item.value)} onChange={() => handleOptionToggle(item.value)} />
-                  ) : (
-                    <Checkbox checked={normalizedSelectedKeys.includes(item.value)} onChange={() => handleOptionToggle(item.value)} />
-                  )}
-                  <span style={{ fontSize: 14, color: '#1f1f1f' }}>{item.text}</span>
-                </label>
-              ))}
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-              <Button size="small" onClick={handleClear}>清空</Button>
-              <Space size={8} wrap>
-                <Button size="small" onClick={handleReset}>重置</Button>
-                <Button size="small" type="primary" onClick={handleApply}>确定</Button>
-              </Space>
-            </div>
-          </div>
-        )
-      },
       render: (_: any, record: any) => {
         const info = getDeviceTypeInfo(record)
         return <Tag color={info.color} style={{ borderRadius: 10, paddingInline: 8 }}>{info.label}</Tag>
@@ -1059,7 +956,7 @@ const Burner: React.FC = () => {
           <div className="device-form-section__title">基础信息</div>
           <div className="device-form-grid">
             <Form.Item label="选择设备类型" name="device_category" rules={[{ required: true, message: '请选择设备类型' }]} required>
-              <Select placeholder="请选择设备类型" options={DEVICE_CATEGORY_OPTIONS} />
+              <Select placeholder="请选择设备类型" options={deviceCategory === 'sd_reader' ? [{ value: 'sd_reader', label: 'SD读卡器（历史设备）', disabled: true }] : DEVICE_CATEGORY_OPTIONS} disabled={deviceCategory === 'sd_reader'} />
             </Form.Item>
 
             {deviceCategory === 'burner' ? (
@@ -1360,15 +1257,11 @@ const Burner: React.FC = () => {
           rowKey="id" 
           loading={loading}
           scroll={{ x: 'max-content' }}
-          onChange={(pagination, filters, sorter: any) => {
-            const selectedDeviceCategories = Array.isArray(filters?.device_type)
-              ? filters.device_type.map((item) => String(item)).filter(Boolean)
-              : []
+          onChange={(pagination, _filters, sorter: any) => {
             setParams({
               ...params,
               page: pagination.current || 1,
               page_size: pagination.pageSize || 10,
-              device_categories: selectedDeviceCategories.length ? selectedDeviceCategories.join(',') : undefined,
               sort_field: sorter.field || 'updated_at',
               sort_order: sorter.order === 'ascend' ? 'asc' : 'desc'
             })
@@ -1559,7 +1452,7 @@ const Burner: React.FC = () => {
 
         <div>
           <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>发现未登记设备</div>
-          {[...(discoveryResult?.unregistered_devices || []), ...(discoveryResult?.probe_only_devices || [])].length ? (
+          {[...(discoveryResult?.unregistered_devices || []), ...(discoveryResult?.probe_only_devices || [])].filter((item: any) => item.device_category !== 'sd_reader').length ? (
             <Table
               className="device-discovery-table"
               size="small"
@@ -1607,7 +1500,7 @@ const Burner: React.FC = () => {
                   ),
                 },
               ]}
-              dataSource={[...(discoveryResult?.unregistered_devices || []), ...(discoveryResult?.probe_only_devices || [])]}
+              dataSource={[...(discoveryResult?.unregistered_devices || []), ...(discoveryResult?.probe_only_devices || [])].filter((item: any) => item.device_category !== 'sd_reader')}
               tableLayout="fixed"
               scroll={{ x: 'max-content' }}
             />

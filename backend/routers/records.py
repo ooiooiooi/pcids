@@ -83,6 +83,26 @@ def _resolve_record_task_no(db: Session, log: dict) -> Optional[str]:
     return str(getattr(task, "task_no", None) or "").strip() or None
 
 
+def _record_serial_number_expression():
+    """Use the same snapshot and legacy fallbacks for searching and display."""
+    from sqlalchemy import case, func, select
+    valid_log = case((func.json_valid(Record.log_data) == 1, Record.log_data), else_="{}")
+    def present(value):
+        return func.nullif(func.trim(value), "")
+    task_serial = (
+        select(func.coalesce(present(BurningTask.serial_number), present(Product.serial_number)))
+        .select_from(BurningTask).outerjoin(Product, Product.id == BurningTask.product_id)
+        .where(BurningTask.id == func.json_extract(valid_log, "$.task_id"))
+        .correlate(Record).limit(1).scalar_subquery()
+    )
+    board_serial = (
+        select(present(Product.serial_number))
+        .where(Product.name == func.json_extract(valid_log, "$.board_name"))
+        .correlate(Record).limit(1).scalar_subquery()
+    )
+    return func.coalesce(present(Record.serial_number), present(func.json_extract(valid_log, "$.serial_number")), task_serial, board_serial)
+
+
 def _resolve_record_serial_number(db: Session, r: Record, log: dict) -> Optional[str]:
     direct_serial = str(getattr(r, "serial_number", None) or "").strip()
     if direct_serial:
@@ -99,7 +119,10 @@ def _resolve_record_serial_number(db: Session, r: Record, log: dict) -> Optional
         except Exception:
             task_id = None
         if task_id is not None:
-            task = db.query(BurningTask.product_id).filter(BurningTask.id == task_id).first()
+            task = db.query(BurningTask.product_id, BurningTask.serial_number).filter(BurningTask.id == task_id).first()
+            task_serial = str(getattr(task, "serial_number", None) or "").strip() if task else ""
+            if task_serial:
+                return task_serial
             product_id = getattr(task, "product_id", None) if task else None
             if product_id:
                 product = db.query(Product.serial_number).filter(Product.id == product_id).first()
@@ -311,7 +334,7 @@ async def get_records(
         from sqlalchemy import or_
         query = query.filter(
             or_(
-                Record.serial_number.contains(combined_keyword),
+                _record_serial_number_expression().contains(combined_keyword),
                 Record.ip_address.contains(combined_keyword),
                 Record.software_name.contains(combined_keyword),
                 Record.operator.contains(combined_keyword),

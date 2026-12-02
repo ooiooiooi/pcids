@@ -2232,6 +2232,7 @@ async def execute_task(
 
     cloned_task = _clone_task_for_execution(db, source_task, current_user, task_config)
     cloned_task.override_confirmed = verification_task.override_confirmed
+    cloned_task.serial_number = verification_task.serial_number
     cloned_task.expected_checksum = verification_task.expected_checksum
     cloned_task.history_checksum = verification_task.history_checksum
     cloned_task.burner_id = verification_task.burner_id
@@ -7506,7 +7507,12 @@ async def simulate_burning_process(
                 execution_result = "失败"
             detail_content = _trim_notice_text(getattr(task, "last_error", None) or getattr(task, "result", None))
 
+            if record_type == "burn" and not str(task.serial_number or "").strip() and task.product_id:
+                history_product = db.get(Product, task.product_id)
+                if history_product:
+                    task.serial_number = str(history_product.serial_number or "").strip() or None
             log_data = {
+                "serial_number": task.serial_number,
                 "task_id": task.id,
                 "task_no": getattr(task, "task_no", None),
                 "board_name": task.board_name,
@@ -8370,6 +8376,8 @@ def _prepare_submission_config(db: Session, task: BurningTask, current_user: Use
         product = db.query(Product).filter(Product.id == task.product_id).first()
         if product and not str(config.get("target_chip") or "").strip():
             config["target_chip"] = product.chip_model or ""
+        if product and _get_task_type(task, config) in {"board", "hybrid"}:
+            task.serial_number = str(product.serial_number or "").strip() or None
     task.task_type = _get_task_type(task, config)
     if task.task_type in {"board", "hybrid"}:
         _ensure_requested_script_matches_resolved_script(requested_script_id, resolved_script)
