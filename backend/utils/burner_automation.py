@@ -142,7 +142,7 @@ SYSTEM_SCRIPT_CATALOG = [
         "name": "jlink_v4_arm_mcu_flash",
         "burner": "J-LINK",
         "type": "bat",
-        "default_config": {**arm_config("Keil uVision", speed_options=JLINK_SPEED_OPTIONS), "erase_mode_options": ["全片擦除", "自动擦除"], "write_verify_fixed": True},
+        "default_config": {**arm_config("Keil uVision", speed_options=JLINK_SPEED_OPTIONS), "erase_mode_options": ["全片擦除", "自动擦除"]},
     },
     {"name": "pwlink_v2_arm_mcu_flash", "burner": "PWLINK2", "type": "bat", "default_config": {**arm_config("Keil uVision", ["SWD", "JTAG"]), "erase_mode_options": ["全片擦除", "扇区擦除"]}},
     {
@@ -2386,6 +2386,8 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             r"""
             exit /b !ERRORLEVEL!
             :PCIDS_JLINK_OFFICIAL
+            rem LoadFile always verifies in the native Commander path.
+            set "WRITE_VERIFY=1"
             set "JLINK_DEVICE=%TARGET_CHIP%"
             if "%JLINK_DEVICE%"=="" set "JLINK_DEVICE=%BOARD_NAME%"
             echo %JLINK_DEVICE%| findstr /R /I "^STM32[A-Z][0-9][0-9][0-9][A-Z][0-9A-Z][A-Z][0-9]$" >nul
@@ -2441,6 +2443,10 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
         return header + dedent(
             r"""
             if not "%GDLINK_CMD_TEMPLATE%"=="" (
+              if "%WRITE_VERIFY%"=="1" (
+                echo [VERIFY_SETUP] FAIL: GDLINK custom command templates cannot guarantee readback verification. Use the native CLI or disable write verification.
+                exit /b 2
+              )
               set "PCIDS_CMD=%GDLINK_CMD_TEMPLATE%"
               set "PCIDS_CMD=!PCIDS_CMD:{firmware}=%FIRMWARE_PATH%!"
               set "PCIDS_CMD=!PCIDS_CMD:{target}=%TARGET_CHIP%!"

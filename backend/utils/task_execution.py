@@ -548,7 +548,7 @@ def validate_script_execution_config(
     script_name = str(getattr(resolved_script, "name", None) or "").strip()
     _validate_strict_swd_script_config(normalized, script_name, artifact_name)
     if getattr(resolved_script, "is_system", 0):
-        if default_config.get("write_verify_fixed"):
+        if default_config.get("write_verify_fixed") and script_name != "jlink_v4_arm_mcu_flash":
             normalized["write_verify"] = True
         if script_name == "al321_fpga_mcu_flash":
             if _is_al321_flash_operation(normalized.get("execution_operation")):

@@ -103,6 +103,7 @@ from backend.utils.datetime_utils import database_time_to_local
 from backend.utils.permission import require_permission
 from backend.utils.task_scope import apply_task_scope as _apply_task_scope
 from backend.utils.ssh_client import SSHClientSession, SSHCommandResult, remote_shell_command
+from backend.utils.verification_result import parse_write_verification_result
 from backend.utils.task_execution import (
     ExecutionMonitor,
     build_execution_plan,
@@ -7343,11 +7344,8 @@ async def simulate_burning_process(
 
             if is_burning_task:
                 verification = None
-                if write_verify and is_success and "[VERIFY_SETUP] FAIL" not in (script_execution_log or ""):
-                    if "[WRITE_VERIFY] FAIL" in (script_execution_log or "") or re.search(r"(?i)(verif(?:y|ication).*(?:fail|mismatch)|校验失败|读回.*不一致)", script_execution_log or ""):
-                        verification = False
-                    elif "[WRITE_VERIFY] PASS" in (script_execution_log or ""):
-                        verification = True
+                if is_success:
+                    verification = parse_write_verification_result(script_execution_log)
                 if verification is False:
                     script_failure_reason = "写入后校验失败"
                     script_execution_success = False

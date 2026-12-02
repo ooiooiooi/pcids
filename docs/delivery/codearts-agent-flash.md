@@ -561,3 +561,13 @@ exit $LASTEXITCODE
 ```
 
 鸿蒙和翼辉自定义脚本在 CodeArts Windows Agent 本机执行，支持 `.ps1`、`.cmd`、`.bat`、`.py`。脚本必须在成功时返回 `0`，失败时返回非零值；不得把密码打印到标准输出。
+
+### 写入后校验的路径约束
+
+J-LINK 原厂 Commander 的 LoadFile 固定执行校验。界面的写入后校验开关仅控制 pyOCD 回退路径；该路径保留调用方的开启或关闭选择。
+
+配置 GDLINK_CMD_TEMPLATE 时，系统无法保证自定义命令具备读回比对能力。开启写入后校验的任务会在执行模板前被拒绝；需要校验时使用原厂 GDLink CLI 或 pyOCD 路径。
+
+任务校验结果识别独立的 `[WRITE_VERIFY] PASS` 或 `[WRITE_VERIFY] FAIL` 输出行。命令、固件文件名和路径中的 fail 或 mismatch 字样不参与判定；未进入校验阶段时显示 --。
+
+PDF 导出在工作线程生成，每个后端进程最多同时生成两份；超出时返回 429 和 Retry-After，客户端可稍后重试。

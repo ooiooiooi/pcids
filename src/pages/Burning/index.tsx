@@ -1240,7 +1240,7 @@ const Burning: React.FC = () => {
     osFieldErrors[field] ? <div style={{ color: '#ff4d4f', fontSize: 12, marginTop: 4 }}>{osFieldErrors[field]}</div> : null
 
   const isSelectedScriptSystem = Number(selectedScript?.is_system || 0) === 1
-  const writeVerifyFixed = isSelectedScriptSystem && ['jlink_v4_arm_mcu_flash', 'hdsc_ccid_arm_mcu_flash'].includes(String(selectedScript?.name || ''))
+  const writeVerifyFixed = isSelectedScriptSystem && selectedScript?.name === 'hdsc_ccid_arm_mcu_flash'
   const supportsWriteVerify = (platform !== 'board' || !selectedScript?.id || isSelectedScriptSystem) && !(selectedScript?.name === 'al321_fpga_mcu_flash' && !String(wizardData.executionOperation).includes('Flash'))
   const selectedScriptDefaultConfig = isSelectedScriptSystem ? parseJsonSafe(selectedScript?.default_config_json) : null
   const requiredScriptConfigFields = Array.isArray(selectedScriptDefaultConfig?.required_fields)
@@ -3901,7 +3901,7 @@ const Burning: React.FC = () => {
                     <Checkbox value="local" disabled={keepLocalDisabled}>{renderOptionWithTip('保留可执行文件', keepLocalTip)}</Checkbox>
                     <Checkbox value="version" disabled={versionCheckDisabled}>{renderOptionWithTip('版本校验', versionCheckTip)}</Checkbox>
                     <Checkbox value="integrity">完整性校验(MD5|SHA256)</Checkbox>
-                    {supportsWriteVerify ? <Checkbox value="writeVerify" disabled={writeVerifyFixed}>写入后校验</Checkbox> : null}
+                    {supportsWriteVerify ? <Checkbox value="writeVerify" disabled={writeVerifyFixed}>{selectedScript?.name === 'jlink_v4_arm_mcu_flash' ? renderOptionWithTip('写入后校验', '原厂 J-LINK 固定执行校验；此选项控制 pyOCD 回退路径') : '写入后校验'}</Checkbox> : null}
                   </Checkbox.Group>
                 </div>
                 <div style={{ marginBottom: 24 }}>

@@ -105,6 +105,48 @@ def test_pdf_endpoint_downloads_without_print_window(tmp_path, monkeypatch):
         assert response.headers['content-type'] == 'application/pdf'
         assert 'attachment;' in response.headers['content-disposition']
         assert client.get('/api/protocol-tests/999/report/pdf').status_code == 404
+        # Both PDF slots may be busy without blocking the async application.
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from backend.utils import report_pdf
+        entered = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+        count = [0]
+        def slow_pdf(html):
+            with lock:
+                count[0] += 1
+                if count[0] == 2:
+                    entered.set()
+            assert release.wait(10)
+            return b'%PDF-stub'
+        async def health():
+            return {'ok': True}
+        app.add_api_route('/health', health)
+        monkeypatch.setattr(report_pdf, 'render_report_pdf', slow_pdf)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first = pool.submit(client.get, '/api/protocol-tests/10/report/pdf')
+            second = pool.submit(client.get, '/api/protocol-tests/10/report/pdf')
+            try:
+                assert entered.wait(3), 'PDF generation must run outside the event loop'
+                assert pool.submit(client.get, '/health').result(timeout=2).status_code == 200
+                busy = pool.submit(client.get, '/api/protocol-tests/10/report/pdf').result(timeout=2)
+                assert busy.status_code == 429
+                assert busy.headers['retry-after'] == '2'
+            finally:
+                release.set()
+            assert first.result(timeout=3).status_code == 200
+            assert second.result(timeout=3).status_code == 200
+        # The slots are released even when rendering fails.
+        def broken_pdf(html):
+            raise ValueError('renderer failed')
+        monkeypatch.setattr(report_pdf, 'render_report_pdf', broken_pdf)
+        with pytest.raises(ValueError, match='renderer failed'):
+            client.get('/api/protocol-tests/10/report/pdf')
+        assert protocol_tests.PDF_EXPORT_SLOTS.acquire(blocking=False)
+        assert protocol_tests.PDF_EXPORT_SLOTS.acquire(blocking=False)
+        protocol_tests.PDF_EXPORT_SLOTS.release()
+        protocol_tests.PDF_EXPORT_SLOTS.release()
         user.get_permissions = lambda: []
         assert client.get('/api/protocol-tests/10/report/pdf').status_code == 403
     engine.dispose()
