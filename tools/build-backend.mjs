@@ -13,6 +13,7 @@ const backendSourcePath = path.join(projectRoot, 'backend')
 const backendEntryPath = path.join(backendSourcePath, 'run_backend.py')
 const agentConfigPath = path.join(backendSourcePath, 'config', 'agent.json')
 const licensePublicKeyPath = path.join(backendSourcePath, 'config', 'license_public_key.pem')
+const projectIssuerPublicKey = path.join(projectRoot, '.pcids-license-issuer', 'license_public_key.pem')
 const isWindows = process.platform === 'win32'
 const execName = isWindows ? 'pcids_backend.exe' : 'pcids_backend'
 const venvPython = isWindows
@@ -84,6 +85,9 @@ function main() {
   const backendDataDirs = process.env.PCIDS_WIN7_WEB_BUILD === '1'
     ? ['config']
     : ['assets', 'config', 'scripts']
+  const projectIssuerData = fs.existsSync(projectIssuerPublicKey)
+    ? ['--add-data', `${projectIssuerPublicKey}${addDataSeparator}${path.join('backend', 'config', 'project-issuer')}`]
+    : []
   const pyinstallerArgs = [
     '-m',
     'PyInstaller',
@@ -114,6 +118,7 @@ function main() {
       '--add-data',
       `${path.join(backendSourcePath, name)}${addDataSeparator}${path.join('backend', name)}`,
     ]),
+    ...projectIssuerData,
     backendEntryPath,
   ]
   if (process.env.PCIDS_WIN7_WEB_BUILD === '1') {

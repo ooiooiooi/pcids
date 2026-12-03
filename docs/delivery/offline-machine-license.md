@@ -32,6 +32,17 @@ PCIDS 使用 Ed25519 数字签名的离线 License。每个 License 绑定一台
 
 仓库当前公钥已完成初始化。对应私钥资料保存在开发机的 `~/.pcids-license-issuer`，该目录不会被提交。
 
+## 使用项目内的签发资料打包 Windows 安装版
+
+将现有签发资料和对应的 `license_public_key.pem` 保存在项目根目录下的 `.pcids-license-issuer`。该目录已加入 Git 忽略规则。主程序打包时只读取其中的公钥，并继续验证已有的正式公钥。
+
+- `npm run package:win` 生成主程序安装包。
+- `npm run build:license-tool` 生成独立的签发程序，并将 `PCIDS-License-Issuer.exe` 放到项目内的签发资料目录。
+
+在目标电脑先安装并启动 PCIDS，再从受控介质打开签发工具。工具默认读取 EXE 同目录的签发资料，并尝试识别 PCIDS 安装目录下的 `data`。在机器码与 PCIDS 授权页面一致后，填写客户资料并生成 License。每次签发都使用同一份 `issuer_ledger.db`，现场签发后将更新后的台账随工具带回。
+
+也可以在目标电脑的 PCIDS 授权页点击「复制完整机器码」，再将复制的内容粘贴到签发工具的「目标机器码」。工具可为匹配的本机安装直接写入授权，也可将其他电脑的授权保存为 `.lic` 文件，供目标电脑从授权页导入。旧版授权页复制的短机器码可用于匹配同一台电脑上的安装。
+
 ## 构建独立签发工具
 
 Windows x64 原生签发工具使用 Go 构建，可在 macOS、Linux 或 Windows 开发机执行：

@@ -348,6 +348,32 @@ def _public_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _verify_with_trusted_issuers(
+    document: Dict[str, Any],
+    fingerprint: str,
+    public_key_path: Optional[Path],
+    now: Optional[datetime],
+) -> Dict[str, Any]:
+    public_key = load_license_public_key(public_key_path)
+    try:
+        return verify_license_document(document, fingerprint, public_key, now=now)
+    except LicenseError as exc:
+        if not isinstance(exc.__cause__, InvalidSignature) or public_key_path is not None:
+            raise
+        backend_dir = Path(__file__).resolve().parents[1]
+        if getattr(sys, "frozen", False):
+            issuer_dir = backend_dir / "config" / "project-issuer"
+        else:
+            if str(os.environ.get("PCIDS_LICENSE_PUBLIC_KEY_FILE") or "").strip():
+                raise
+            issuer_dir = backend_dir.parent / ".pcids-license-issuer"
+        project_key_path = issuer_dir / LICENSE_PUBLIC_KEY_FILE_NAME
+        if not project_key_path.is_file():
+            raise
+        project_key = load_license_public_key(project_key_path)
+        return verify_license_document(document, fingerprint, project_key, now=now)
+
+
 def get_license_status(
     data_root: Optional[Path] = None,
     license_path: Optional[Path] = None,
@@ -376,8 +402,7 @@ def get_license_status(
         return base
     try:
         document = load_license_document(resolved_license_path)
-        public_key = load_license_public_key(public_key_path)
-        payload = verify_license_document(document, identity["fingerprint"], public_key, now=now)
+        payload = _verify_with_trusted_issuers(document, identity["fingerprint"], public_key_path, now)
         return {
             **base,
             "valid": True,
@@ -404,11 +429,11 @@ def validate_license_file(
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     identity = get_machine_identity(data_root)
-    payload = verify_license_document(
+    payload = _verify_with_trusted_issuers(
         load_license_document(path),
         identity["fingerprint"],
-        load_license_public_key(public_key_path),
-        now=now,
+        public_key_path,
+        now,
     )
     return {
         "valid": True,

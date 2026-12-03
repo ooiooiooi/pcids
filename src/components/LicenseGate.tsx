@@ -79,9 +79,13 @@ const LicenseGate = ({ children }: { children: ReactNode }) => {
   if (!showGate) return <>{children}</>
 
   const copyMachineCode = async () => {
-    if (!status?.machine_code) return
-    await navigator.clipboard.writeText(status.machine_code)
-    message.success('机器码已复制')
+    if (!status?.machine_fingerprint) return
+    try {
+      await navigator.clipboard.writeText(status.machine_fingerprint)
+      message.success('已复制完整机器码，可粘贴到签发工具')
+    } catch {
+      message.error('复制失败，请重试')
+    }
   }
 
   const importLicense = async (file?: File) => {
@@ -161,7 +165,7 @@ const LicenseGate = ({ children }: { children: ReactNode }) => {
               <div className="license-gate__machine">
                 <span>本机机器码</span>
                 <strong>{status?.machine_code}</strong>
-                <Button type="text" icon={<CopyOutlined />} title="复制机器码" aria-label="复制机器码" onClick={() => void copyMachineCode()} />
+                <Button type="text" icon={<CopyOutlined />} title="复制完整机器码" aria-label="复制完整机器码" onClick={() => void copyMachineCode()} />
               </div>
 
               <dl className="license-gate__details">

@@ -566,11 +566,8 @@ function startPythonBackend(port: number): childProcess.ChildProcess {
     PCIDS_ARTIFACT_MASTER_KEY_AUTO_REPAIR: app.isPackaged
       ? '1'
       : (process.env.PCIDS_ARTIFACT_MASTER_KEY_AUTO_REPAIR || '0'),
-    // Temporary packaged-build switch for intranet validation.
-    // Keep license logic intact, but boot this packaged desktop build
-    // with enforcement disabled so repository flows can be verified first.
-    PCIDS_PACKAGED_LICENSE_BYPASS: app.isPackaged ? '1' : (process.env.PCIDS_PACKAGED_LICENSE_BYPASS || '0'),
-    PCIDS_LICENSE_ENFORCEMENT: app.isPackaged ? '0' : (process.env.PCIDS_LICENSE_ENFORCEMENT || '1'),
+    PCIDS_PACKAGED_LICENSE_BYPASS: app.isPackaged ? '0' : (process.env.PCIDS_PACKAGED_LICENSE_BYPASS || '0'),
+    PCIDS_LICENSE_ENFORCEMENT: app.isPackaged ? '1' : (process.env.PCIDS_LICENSE_ENFORCEMENT || '1'),
     DB_PATH: path.join(dataRoot, 'app_data.db'),
     PCIDS_LOG_DIR: logRoot,
     ELECTRON_RUN_AS_NODE: '1',

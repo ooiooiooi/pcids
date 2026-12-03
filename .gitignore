@@ -76,6 +76,7 @@ release-test*/
 license-tool-dist/
 license-tool-delivery/
 .license-tool-build/
+/.pcids-license-issuer/
 license-tool/windows/cmd/pcids-license-issuer/*.syso
 .package-*.pid
 .rebuild-*.pid
