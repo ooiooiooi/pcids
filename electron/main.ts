@@ -22,6 +22,14 @@ const LOGIN_WINDOW_MIN_HEIGHT = 560
 const MAIN_WINDOW_MIN_WIDTH = 1280
 const MAIN_WINDOW_MIN_HEIGHT = 800
 
+if (process.platform === 'win32') {
+  const metadata = require(path.join(app.getAppPath(), 'package.json')) as {
+    pcidsWindowsAppId?: string
+    build?: { appId?: string }
+  }
+  app.setAppUserModelId(metadata.pcidsWindowsAppId || metadata.build?.appId || 'com.pcids.app')
+}
+
 const legacyUserDataRoot = app.getPath('userData')
 
 function configureSingleDatabaseRoot(): string {
@@ -741,6 +749,7 @@ async function createWindow() {
     minHeight: LOGIN_WINDOW_MIN_HEIGHT,
     show: false,
     frame: false,
+    icon: path.join(app.isPackaged ? process.resourcesPath : path.join(getRuntimeRoot(), 'assets'), 'app-icon.png'),
     autoHideMenuBar: true,
     maximizable: true,
     minimizable: true,

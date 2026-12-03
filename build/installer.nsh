@@ -84,6 +84,15 @@
   CreateDirectory "$0"
   DetailPrint "Runtime logs: $0"
 
+  ; Refresh existing Explorer icons when an upgrade preserves the shortcut paths.
+  System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$appExe", p 0)'
+  ${If} ${FileExists} "$newDesktopLink"
+    System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$newDesktopLink", p 0)'
+  ${EndIf}
+  ${If} ${FileExists} "$newStartMenuLink"
+    System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$newStartMenuLink", p 0)'
+  ${EndIf}
+
   DetailPrint "Burner drivers are installed separately with install-burner-drivers.ps1."
 !macroend
 

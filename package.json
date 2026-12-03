@@ -54,6 +54,9 @@
   },
   "build": {
     "appId": "com.pcids.app",
+    "extraMetadata": {
+      "pcidsWindowsAppId": "com.pcids.app"
+    },
     "productName": "嵌入式软件安装性测试工具",
     "directories": {
       "output": "release"
@@ -63,6 +66,10 @@
       "dist-electron/**/*"
     ],
     "extraResources": [
+      {
+        "from": "assets/app-icon.png",
+        "to": "app-icon.png"
+      },
       {
         "from": "backend/dist",
         "to": "backend",
@@ -118,7 +125,7 @@
       "icon": "assets/app-icon.png"
     },
     "win": {
-      "signAndEditExecutable": false,
+      "signAndEditExecutable": true,
       "target": [
         "nsis"
       ],
