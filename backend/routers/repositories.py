@@ -2717,7 +2717,10 @@ def _get_project_codearts_sync_config(
         raise HTTPException(status_code=400, detail="当前项目未配置 CodeArts 区域")
     _validate_codearts_region(configured_region)
 
-    return _build_effective_codearts_config(stored)
+    config = _build_effective_codearts_config(stored)
+    # A project ID is a display fallback, not a user-supplied name.
+    config["project_name"] = str(normalize_text(stored.get("project_name") or "")).strip()
+    return config
 
 
 def _normalize_relative_path(path_value: Optional[str], fallback_name: Optional[str] = None) -> str:
@@ -3662,8 +3665,10 @@ def _list_codearts_private_repository_files(
     project_id: str,
     repo_id: str,
     max_files: int = 10000,
+    repository_info: Optional[dict] = None,
 ) -> list[dict]:
-    repository_info = _get_codearts_private_repository_info(base_url, token, repo_id)
+    if repository_info is None:
+        repository_info = _get_codearts_private_repository_info(base_url, token, repo_id)
     repository_project_id = str(repository_info.get("projectId") or "").strip()
     if not repository_project_id:
         raise RuntimeError("私有库仓库信息接口未返回 CodeArts 项目 ID(projectId)")
@@ -6460,7 +6465,9 @@ async def get_codearts_config(
     normalized_project_key = _normalize_project_sync_key(project_key) if project_key else None
     if normalized_project_key:
         _require_project_membership(db, normalized_project_key, current_user)
-    cfg = _get_project_codearts_config(db, normalized_project_key, current_user)
+    stored = _get_project_codearts_config_raw(db, normalized_project_key, current_user)
+    cfg = _build_effective_codearts_config(stored)
+    cfg["project_name"] = str(normalize_text(stored.get("project_name") or "")).strip()
     cfg.pop("download_username", None)
     cfg.pop("download_password", None)
     cfg.pop("devops_url", None)
@@ -7173,6 +7180,7 @@ async def sync_codearts_project(
             )
         elif repository_mode == _CODEARTS_REPOSITORY_MODE_PRIVATE:
             repo_id = private_repo_id
+            repository_info = await asyncio.to_thread(_get_codearts_private_repository_info, base_url, token, repo_id)
             codearts_files = await asyncio.to_thread(
                 _list_codearts_private_repository_files,
                 base_url=base_url,
@@ -7181,11 +7189,14 @@ async def sync_codearts_project(
                 tenant_id=tenant_id,
                 project_id=project_id,
                 repo_id=repo_id,
+                repository_info=repository_info,
             )
-            project_info = dict((codearts_files[0].get("repo_detail") or {}) if codearts_files else {})
-            project_info.setdefault("project_id", project_id)
-            project_info.setdefault("repo_name", repo_id)
-            project_info.setdefault("name", project_info.get("repositoryName") or repo_id)
+            project_info = {
+                "project_id": project_id,
+                "repo_name": repo_id,
+                "name": repository_info.get("repositoryName") or repository_info.get("displayName") or repository_info.get("name"),
+                "project_name": repository_info.get("projectName") or repository_info.get("project_name"),
+            }
         else:
             project_list = await asyncio.to_thread(
                 _get_codearts_project_list,
@@ -7212,13 +7223,15 @@ async def sync_codearts_project(
                 project_info,
             )
         configured_project_name = str(normalize_text(merged.get("project_name") or "")).strip()
-        if not configured_project_name:
-            remote_project_name = str(
-                normalize_text(project_info.get("project_name") or project_info.get("name") or "")
-            ).strip()
-            if remote_project_name:
-                merged["project_name"] = remote_project_name
-                _save_project_codearts_config(db, project_key, merged, current_user)
+        remote_project_name = str(
+            normalize_text(project_info.get("project_name") or project_info.get("name") or "")
+        ).strip()
+        if not configured_project_name and remote_project_name:
+            stored = _get_project_codearts_config_raw(db, project_key, current_user)
+            stored_name = str(normalize_text(stored.get("project_name") or "")).strip()
+            merged["project_name"] = stored_name or remote_project_name
+            if not stored_name:
+                _save_project_codearts_config(db, project_key, {**stored, "project_name": remote_project_name}, current_user)
         _log_event(
             "repository.codearts_sync.remote_snapshot",
             **_current_user_log_context(current_user),
@@ -7465,7 +7478,8 @@ async def sync_codearts_project(
             repo_detail["private_source"] = _CODEARTS_PRIVATE_SOURCE_WEB
         else:
             repo_detail["project_name"] = (
-                item.get("project_name")
+                merged.get("project_name")
+                or item.get("project_name")
                 or repo_detail.get("project_name")
                 or repo_detail.get("name")
             )
@@ -7635,7 +7649,7 @@ async def sync_codearts_project(
         {
             "trace_id": trace_id,
             "project_key": project_key,
-            "project_name": str(project_info.get("name") or merged.get("project_name") or project_id),
+            "project_name": str(merged.get("project_name") or project_info.get("project_name") or project_info.get("name") or project_id),
             "synced_count": synced_count,
             "skipped_count": skipped_count,
             "repo_count": len(active_repo_ids),
@@ -7649,8 +7663,9 @@ async def sync_codearts_project(
         "data": {
             "project_key": project_key,
             "project_name": str(
-                project_info.get("name")
-                or merged.get("project_name")
+                merged.get("project_name")
+                or project_info.get("project_name")
+                or project_info.get("name")
                 or project_id
             ),
             "synced_count": synced_count,

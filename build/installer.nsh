@@ -86,7 +86,11 @@
 
   ; Refresh existing Explorer icons when an upgrade preserves the shortcut paths.
   System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$appExe", p 0)'
-  ${If} ${FileExists} "$newDesktopLink"
+  ${IfNot} ${isNoDesktopShortcut}
+  ${AndIf} ${FileExists} "$newDesktopLink"
+    SetOutPath "$INSTDIR"
+    CreateShortCut "$newDesktopLink" "$appExe" "" "$INSTDIR\resources\pcids-desktop.ico" 0 "" "" "${APP_DESCRIPTION}"
+    WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
     System::Call 'shell32::SHChangeNotify(i 0x00002000, i 0x0005, w "$newDesktopLink", p 0)'
   ${EndIf}
   ${If} ${FileExists} "$newStartMenuLink"

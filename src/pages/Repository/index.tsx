@@ -706,7 +706,7 @@ const Repository: React.FC = () => {
           password: '',
           region: codeartsCfg?.region || inferredRegion || '',
           project_id: codeartsCfg?.project_id || '',
-          project_name: codeartsCfg?.project_name || codeartsCfg?.project_id || '',
+          project_name: codeartsCfg?.project_name || '',
           repo_id_0: repoId0,
         }
       : configurationMode === 'web'
@@ -1462,8 +1462,8 @@ const Repository: React.FC = () => {
         <Input name="project_id" autoComplete="off" placeholder="请输入项目ID" disabled={projectConfigIntent === 'edit'} />
       </RepoFormField>
       {configurationMode !== 'web' ? (
-        <RepoFormField label="项目名称" name="project_name" form={createProjectForm} rules={[{ required: true, message: '请输入项目名称' }]}>
-          <Input name="project_name" autoComplete="off" placeholder="请输入页面中要展示的项目名称" />
+        <RepoFormField label="项目名称" name="project_name" form={createProjectForm}>
+          <Input name="project_name" autoComplete="off" placeholder="可选；留空时使用 CodeArts 项目名称" />
         </RepoFormField>
       ) : null}
       {configurationMode === 'private' ? (

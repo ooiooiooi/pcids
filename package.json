@@ -71,6 +71,10 @@
         "to": "app-icon.png"
       },
       {
+        "from": "assets/pcids-desktop.ico",
+        "to": "pcids-desktop.ico"
+      },
+      {
         "from": "backend/dist",
         "to": "backend",
         "filter": [

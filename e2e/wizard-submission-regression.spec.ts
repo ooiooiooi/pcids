@@ -112,3 +112,44 @@ test('incorrect CodeArts credentials show a sync error without leaving the repos
   expect(await page.evaluate(() => localStorage.getItem('token'))).toBe('pcids-test-session')
   expect(page.url()).toContain('?repository')
 })
+
+test('editing a project accepts an empty name and displays the synced name', async ({ page }) => {
+  const saved: Array<Record<string, string>> = []
+  let projectName = '原项目名称'
+  await page.route('**/api/**', async (route) => {
+    const request = route.request()
+    const pathname = new URL(request.url()).pathname
+    let data: unknown = {}
+    if (pathname === '/api/repositories/tree') data = [
+      { key: repo.project_key, title: projectName, node_type: 'project', project_id: 'test', children: [] },
+    ]
+    if (pathname === '/api/repositories/codearts/config') {
+      if (request.method() === 'POST') {
+        saved.push(request.postDataJSON())
+      } else {
+        data = {
+          enabled: true, repository_mode: 'release', project_id: 'test', project_name: projectName,
+          username: 'tester', domain_name: 'tenant', region: 'cn-cq-1', password_present: true,
+        }
+      }
+    }
+    if (pathname === '/api/repositories/codearts/sync') {
+      projectName = 'CodeArts 项目名称'
+      data = { project_name: projectName, synced_count: 0 }
+    }
+    await route.fulfill({ json: { code: 0, data } })
+  })
+  await page.goto('/e2e/fixtures/burning-regression.html?repository')
+  await expect(page.getByText('原项目名称', { exact: true }).first()).toBeVisible()
+  await page.getByRole('button', { name: '更多项目操作' }).click()
+  await page.getByRole('menuitem', { name: '修改当前项目' }).click()
+  const dialog = page.getByRole('dialog', { name: '修改项目' })
+  const projectNameField = dialog.locator('input[name="project_name"]')
+  await expect(projectNameField).toHaveValue('原项目名称')
+  await projectNameField.clear()
+  await dialog.getByRole('button', { name: /^确\s*定$/ }).click()
+  await expect(dialog).toBeHidden()
+  expect(saved).toHaveLength(1)
+  expect(saved[0]).toMatchObject({ operation: 'edit', project_name: '' })
+  await expect(page.getByText('CodeArts 项目名称', { exact: true }).first()).toBeVisible()
+})

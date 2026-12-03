@@ -65,7 +65,7 @@ class RepositoryCodeartsStatusTests(unittest.TestCase):
     def test_config_response_does_not_expose_backend_devops_url(self):
         user = SimpleNamespace(id=1, username="admin")
         with patch(
-            "backend.routers.repositories._get_project_codearts_config",
+            "backend.routers.repositories._get_project_codearts_config_raw",
             return_value={
                 "enabled": True,
                 "devops_url": "https://trusted-devops.example.com",

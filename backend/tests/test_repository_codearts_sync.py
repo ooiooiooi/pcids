@@ -821,6 +821,54 @@ class RepositoryCodeartsSyncTests(unittest.TestCase):
         self.assertEqual(renamed_detail["name"], "旧项目名称")
         self.assertEqual(renamed_detail["project_name"], "旧项目名称")
 
+    def test_optional_project_name_uses_remote_name_and_preserves_explicit_names(self):
+        for mode in ("release", "private"):
+            for operation, submitted, expected in (
+                ("create", "", "CodeArts 项目名称"),
+                ("edit", "   ", "CodeArts 项目名称"),
+                ("edit", " 自定义名称 ", "自定义名称"),
+            ):
+                with self.subTest(mode=mode, operation=operation, submitted=submitted):
+                    project_id = f"{mode}-{operation}-project"
+                    project_key = f"proj_{project_id}"
+                    payload = {
+                        "operation": operation,
+                        "enabled": True,
+                        "repository_mode": mode,
+                        "domain_name": "tenant",
+                        "username": "test",
+                        "password": "test",
+                        "region": "cn-cq-1",
+                        "project_id": project_id,
+                        "project_name": submitted,
+                    }
+                    if mode == "private":
+                        payload["private_repo_id"] = "private-repo"
+                    if not self.db.query(RepositoryProjectSetting).filter_by(project_key=project_key).first() and operation == "edit":
+                        asyncio.run(set_codearts_config(
+                            {**payload, "operation": "create", "project_name": "旧名称"},
+                            self.db, self.user,
+                        ))
+                    asyncio.run(set_codearts_config(payload, self.db, self.user))
+                    with (
+                        patch("backend.routers.repositories.ensure_schema"),
+                        patch("backend.routers.repositories._get_iam_token", return_value="token"),
+                        patch("backend.routers.repositories._get_private_iam_token_context", return_value=("token", "tenant-id")),
+                        patch("backend.routers.repositories._get_codearts_project_list", return_value=[
+                            {"project_id": project_id, "name": "CodeArts 项目名称"},
+                        ]),
+                        patch("backend.routers.repositories._list_codearts_project_files", return_value=[]),
+                        patch("backend.routers.repositories._get_codearts_private_repository_info", return_value={
+                            "projectId": project_id, "projectName": "CodeArts 项目名称", "repositoryName": "私有仓库名",
+                        }),
+                        patch("backend.routers.repositories._list_codearts_private_repository_files", return_value=[]),
+                    ):
+                        result = asyncio.run(sync_codearts_project(
+                            {"project_id": project_id, "full_refresh": True}, self.db, self.user,
+                        ))
+                    setting = self.db.query(RepositoryProjectSetting).filter_by(project_key=project_key).one()
+                    assert result["data"]["project_name"] == expected
+                    assert json.loads(setting.codearts_config_json)["project_name"].strip() == expected
 
 class RepositoryCodeartsTreeApiMappingTests(unittest.TestCase):
     def test_list_project_files_recursively_uses_tree_api(self):
