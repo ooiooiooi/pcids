@@ -77,7 +77,12 @@ license-tool-dist/
 license-tool-delivery/
 .license-tool-build/
 /.pcids-license-issuer/
-license-tool/windows/cmd/pcids-license-issuer/*.syso
+/license_tool/local/
+/license_tool/build/
+/license_tool/dist/
+/license_tool/delivery/
+/license_tool/windows/cmd/pcids-license-issuer/*.syso
+!/license_tool/windows/cmd/pcids-license-issuer/app.manifest
 .package-*.pid
 .rebuild-*.pid
 .package-smoke/

@@ -1,5 +1,11 @@
 # PCIDS 离线机器授权交付
 
+## 目录内容
+
+- `license_issuer.py` 和 `build-license-issuer.mjs` 提供桌面签发工具及构建入口。
+- `windows/`、`build-windows-license-issuer.mjs` 和 `package_windows_license_tool.py` 提供 Windows 原生工具及独立交付包。
+- `local/` 保存本机签发资料和可运行的签发工具，`build/`、`dist/` 和 `delivery/` 保存构建产物。这些目录均由 Git 忽略。
+
 ## 授权模型
 
 PCIDS 使用 Ed25519 数字签名的离线 License。每个 License 绑定一台计算机，不限制该计算机上的活跃用户数。可授权机器数量由签发台账中的客户机器总数控制，不采用“最多五个活跃用户”规则。
@@ -19,9 +25,9 @@ PCIDS 使用 Ed25519 数字签名的离线 License。每个 License 绑定一台
 此操作只执行一次。生成的私钥必须离线备份；如果私钥丢失，已有安装包的公钥无法验证新密钥签发的 License。
 
 ```powershell
-.venv\Scripts\python.exe scripts\license_issuer.py init `
-  --issuer-dir D:\PCIDS-License-Issuer `
-  --public-key backend\config\license_public_key.pem
+.venv\Scripts\python.exe -m license_tool.license_issuer init `
+  --issuer-dir license_tool\local `
+  --public-key license_tool\local\license_public_key.pem
 ```
 
 签发资料目录包含：
@@ -30,11 +36,11 @@ PCIDS 使用 Ed25519 数字签名的离线 License。每个 License 绑定一台
 - `issuer_password.txt`：私钥随机密码，建议与私钥分开保管
 - `issuer_ledger.db`：按客户记录已授权的唯一机器
 
-仓库当前公钥已完成初始化。对应私钥资料保存在开发机的 `~/.pcids-license-issuer`，该目录不会被提交。
+已有签发资料时，将原目录中的密钥和台账迁入 `license_tool/local`。继续使用原密钥和台账可以保留已签发授权和机器数量记录。
 
 ## 使用项目内的签发资料打包 Windows 安装版
 
-将现有签发资料和对应的 `license_public_key.pem` 保存在项目根目录下的 `.pcids-license-issuer`。该目录已加入 Git 忽略规则。主程序打包时只读取其中的公钥，并继续验证已有的正式公钥。
+将现有签发资料和对应的 `license_public_key.pem` 保存在 `license_tool/local`。主程序打包时只读取其中的公钥，并继续验证已有的正式公钥。
 
 - `npm run package:win` 生成主程序安装包。
 - `npm run build:license-tool` 生成独立的签发程序，并将 `PCIDS-License-Issuer.exe` 放到项目内的签发资料目录。
@@ -53,8 +59,8 @@ npm run build:license-tool:win
 
 构建脚本会执行 Go/Python 签名兼容测试、生成 Windows GUI EXE，并把运行所需文件打成完整交付包：
 
-- 目录：`license-tool-delivery\windows\PCIDS-Windows-License-Issuer`
-- 压缩包：`license-tool-delivery\windows\PCIDS-Windows-License-Issuer-Complete.zip`
+- 目录 `license_tool\delivery\windows\PCIDS-Windows-License-Issuer`
+- 压缩包 `license_tool\delivery\windows\PCIDS-Windows-License-Issuer-Complete.zip`
 
 目标 Windows 电脑无需安装 Python、Node、Go 或其他运行环境，也不需要联网。签发工具是独立交付程序，不进入 PCIDS 主软件安装包。
 
@@ -88,8 +94,8 @@ npm run build:license-tool:win
 ## 命令行签发
 
 ```powershell
-.venv\Scripts\python.exe scripts\license_issuer.py issue `
-  --issuer-dir D:\PCIDS-License-Issuer `
+.venv\Scripts\python.exe -m license_tool.license_issuer issue `
+  --issuer-dir license_tool\local `
   --data-dir "C:\Program Files\嵌入式软件安装性测试工具\data" `
   --customer-id CUSTOMER-001 `
   --customer-name 示例客户 `

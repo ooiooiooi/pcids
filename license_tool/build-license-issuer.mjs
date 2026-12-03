@@ -2,16 +2,18 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import { fileURLToPath } from 'node:url'
 
-const root = process.cwd()
+const toolDir = path.dirname(fileURLToPath(import.meta.url))
+const root = path.dirname(toolDir)
 const isWindows = process.platform === 'win32'
 const venvPython = isWindows
   ? path.join(root, '.venv', 'Scripts', 'python.exe')
   : path.join(root, '.venv', 'bin', 'python')
 const python = process.env.PCIDS_PYTHON_BIN || (fs.existsSync(venvPython) ? venvPython : (isWindows ? 'python' : 'python3'))
-const output = path.join(root, 'license-tool-dist')
-const work = path.join(root, '.license-tool-build')
-const projectIssuerDir = path.join(root, '.pcids-license-issuer')
+const output = path.join(toolDir, 'dist')
+const work = path.join(toolDir, 'build', 'python')
+const projectIssuerDir = path.join(toolDir, 'local')
 
 if (spawnSync(python, ['-c', 'import PyInstaller'], { stdio: 'ignore' }).status !== 0) {
   const install = spawnSync(python, ['-m', 'pip', 'install', 'pyinstaller'], { cwd: root, stdio: 'inherit' })
@@ -32,7 +34,7 @@ const result = spawnSync(
     '--workpath', work,
     '--specpath', work,
     '--paths', root,
-    path.join(root, 'scripts', 'license_issuer.py'),
+    path.join(toolDir, 'license_issuer.py'),
   ],
   { cwd: root, stdio: 'inherit' },
 )

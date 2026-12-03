@@ -19,7 +19,7 @@ from backend.utils.license_manager import (
     install_license_bytes,
     is_license_enforcement_enabled,
 )
-from scripts.license_issuer import initialize_issuer, issue_license
+from license_tool.license_issuer import initialize_issuer, issue_license
 
 
 def _write_public_key(private_key: Ed25519PrivateKey, path: Path) -> None:

@@ -366,7 +366,7 @@ def _verify_with_trusted_issuers(
         else:
             if str(os.environ.get("PCIDS_LICENSE_PUBLIC_KEY_FILE") or "").strip():
                 raise
-            issuer_dir = backend_dir.parent / ".pcids-license-issuer"
+            issuer_dir = backend_dir.parent / "license_tool" / "local"
         project_key_path = issuer_dir / LICENSE_PUBLIC_KEY_FILE_NAME
         if not project_key_path.is_file():
             raise

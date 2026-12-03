@@ -1,21 +1,24 @@
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const moduleRoot = path.join(root, 'license-tool', 'windows')
+const toolDir = path.dirname(fileURLToPath(import.meta.url))
+const root = path.dirname(toolDir)
+const moduleRoot = path.join(toolDir, 'windows')
 const commandRoot = path.join(moduleRoot, 'cmd', 'pcids-license-issuer')
-const buildRoot = path.join(root, '.license-tool-build', 'windows-amd64')
+const buildRoot = path.join(toolDir, 'build', 'windows-amd64')
 const executable = path.join(buildRoot, 'PCIDS-License-Issuer.exe')
 const resourceFile = path.join(commandRoot, 'rsrc_windows_amd64.syso')
 const issuerDir = path.resolve(
-  process.env.PCIDS_ISSUER_DIR || path.join(os.homedir(), '.pcids-license-issuer'),
+  process.env.PCIDS_ISSUER_DIR || path.join(toolDir, 'local'),
 )
-const publicKey = path.join(root, 'backend', 'config', 'license_public_key.pem')
-const outputRoot = path.join(root, 'license-tool-delivery', 'windows')
-const python = process.env.PYTHON || 'python3'
+const localPublicKey = path.join(issuerDir, 'license_public_key.pem')
+const publicKey = fs.existsSync(localPublicKey) ? localPublicKey : path.join(root, 'backend', 'config', 'license_public_key.pem')
+const outputRoot = path.join(toolDir, 'delivery', 'windows')
+const isWindows = process.platform === 'win32'
+const venvPython = path.join(root, '.venv', isWindows ? 'Scripts' : 'bin', isWindows ? 'python.exe' : 'python')
+const python = process.env.PYTHON || (fs.existsSync(venvPython) ? venvPython : (isWindows ? 'python' : 'python3'))
 
 function run(command, args, options = {}) {
   console.log(`> ${command} ${args.join(' ')}`)
@@ -37,7 +40,7 @@ fs.mkdirSync(buildRoot, { recursive: true })
 fs.mkdirSync(outputRoot, { recursive: true })
 
 run(python, [
-  path.join(root, 'scripts', 'license_issuer.py'),
+  path.join(toolDir, 'license_issuer.py'),
   'export-windows-key',
   '--issuer-dir', issuerDir,
 ])
@@ -82,7 +85,7 @@ try {
 }
 
 run(python, [
-  path.join(root, 'scripts', 'package_windows_license_tool.py'),
+  path.join(toolDir, 'package_windows_license_tool.py'),
   '--exe', executable,
   '--issuer-dir', issuerDir,
   '--public-key', publicKey,

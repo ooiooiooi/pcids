@@ -4,6 +4,7 @@
 
 ## 交付资料
 
+- [PCIDS 离线授权签发工具](../license_tool/README.md) 包含签发资料目录、工具构建和现场使用说明。
 - `delivery/burner-environment-delivery.md`：新工作站一次性部署、全部烧录/通信环境、故障预防与现场验收手册。
 - `delivery/burner-tool-os-support.xlsx`：烧录工具与系统支持表。
 - `delivery/codearts-agent-flash.md`：CodeArts Agent 烧录与操作系统应用安装入口说明。

@@ -13,7 +13,7 @@ const backendSourcePath = path.join(projectRoot, 'backend')
 const backendEntryPath = path.join(backendSourcePath, 'run_backend.py')
 const agentConfigPath = path.join(backendSourcePath, 'config', 'agent.json')
 const licensePublicKeyPath = path.join(backendSourcePath, 'config', 'license_public_key.pem')
-const projectIssuerPublicKey = path.join(projectRoot, '.pcids-license-issuer', 'license_public_key.pem')
+const projectIssuerPublicKey = path.join(projectRoot, 'license_tool', 'local', 'license_public_key.pem')
 const isWindows = process.platform === 'win32'
 const execName = isWindows ? 'pcids_backend.exe' : 'pcids_backend'
 const venvPython = isWindows
