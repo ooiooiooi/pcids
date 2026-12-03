@@ -23,7 +23,7 @@ test('artifact source display and submission use current repository state', () =
   assert.match(source, /install_source: currentInstallSource/)
   assert.match(source, /effectiveInstallSource === 'server'/)
   assert.match(source, /effectiveInstallSource === 'codearts'/)
-  assert.match(source, /repositoryApi\.getList\(\{ page: 1, page_size: 500, _ts: Date\.now\(\) \}\)/)
+  assert.match(source, /repositoryApi\.getList\(\{\s*project_key: projectKey,\s*page: artifactPage,\s*page_size: artifactPageSize,/)
   assert.match(source, /repositoryApi\.getById\(Number\(selectedRepository\.id\)\)/)
   assert.match(source, /currentInstallSource === 'local' && !freshLocationState\.localExists/)
   assert.match(source, /currentInstallSource === 'server' && !freshLocationState\.serverExists/)

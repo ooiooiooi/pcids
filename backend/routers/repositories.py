@@ -28,9 +28,9 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from sqlalchemy import text
+from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.orm import Session
-from typing import Optional, Sequence
+from typing import Literal, Optional, Sequence
 from starlette.background import BackgroundTask
 from starlette.responses import FileResponse, StreamingResponse
 from backend.utils.db import SessionLocal, get_db, ensure_schema
@@ -1977,7 +1977,7 @@ def _codearts_auth_error(exc: Exception, region: str) -> tuple[int, str]:
 
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code == 401:
-            return 401, "IAM认证失败：租户名、IAM用户名或密码错误"
+            return 400, "CodeArts IAM 认证失败：请检查租户名、IAM 用户名和密码"
         if exc.code == 403:
             return 403, "IAM认证成功，但当前用户没有访问该区域或项目的权限"
         return 502, f"IAM服务返回 HTTP {exc.code}，请检查区域和认证信息"
@@ -4307,7 +4307,6 @@ def _apply_repository_scope(query, db: Session, current_user: User):
         .filter(RepositoryProjectMember.user_id == current_user.id).all()
     ]
     
-    from sqlalchemy import or_
     return query.filter(
         or_(
             Repository.project_key.in_(member_project_keys),
@@ -7735,7 +7734,8 @@ async def import_codearts_artifact(
                 default=str,
             ),
         )
-        raise HTTPException(status_code=401, detail=f"获取IAM Token失败: {str(e)}")
+        status_code, detail = _codearts_auth_error(e, region)
+        raise HTTPException(status_code=status_code, detail=detail) from e
 
     base_url = base_url.replace("{region}", region)
     download_auth = await asyncio.to_thread(
@@ -8956,38 +8956,70 @@ async def set_project_permissions(
 
 @router.get("", response_model=dict)
 def list_repositories(
-    page: int = 1,
-    page_size: int = 10,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=1000),
     keyword: Optional[str] = None,
+    project_key: Optional[str] = None,
+    artifact_location: Optional[Literal["local", "server", "codearts"]] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("repository:view")),
 ):
     ensure_schema()
     query = _apply_repository_scope(db.query(Repository), db, current_user)
+    if project_key:
+        query = query.filter(Repository.project_key == project_key)
 
-    if keyword:
-        query = query.filter(
-            Repository.name.like(f"%{keyword}%") | Repository.repo_id.like(f"%{keyword}%")
-        )
+    search = str(keyword or "").strip()
+    if search:
+        query = query.filter(or_(*(
+            field.contains(search, autoescape=True)
+            for field in (
+                Repository.name, Repository.version, Repository.repo_id, Repository.tenant,
+                Repository.project_key, Repository.display_path, Repository.file_url, Repository.download_uri,
+            )
+        )))
 
-    visible_rows = _filter_repositories_for_active_codearts_mode(
-        query.order_by(Repository.created_at.desc()).all(),
-        db,
-        current_user,
+    # Keep the same CodeArts mode rules as the tree, including older rows without mode metadata.
+    detail = case((func.json_valid(Repository.repo_detail_json) == 1, Repository.repo_detail_json))
+    row_mode = func.lower(func.trim(func.coalesce(func.json_extract(detail, "$.repository_mode"), "")))
+    row_source = func.lower(func.trim(func.coalesce(func.json_extract(detail, "$.private_source"), "")))
+    visible_modes = []
+    sync_project_keys = (
+        query.filter(Repository.source_type == "codearts_sync")
+        .with_entities(Repository.project_key).distinct()
     )
-    total = len(visible_rows)
-    start = max(page - 1, 0) * page_size
-    data = visible_rows[start:start + page_size]
+    for (key,) in sync_project_keys:
+        config = _get_project_codearts_config(db, key, current_user) if key else {}
+        mode = _normalize_codearts_repository_mode(config.get("repository_mode"))
+        visible = [Repository.project_key == key, row_mode == mode]
+        if mode == _CODEARTS_REPOSITORY_MODE_PRIVATE:
+            is_web = row_source == _CODEARTS_PRIVATE_SOURCE_WEB
+            visible.append(is_web if _is_codearts_web_private_config(config) else ~is_web)
+        visible_modes.append(and_(*visible))
+    query = query.filter(or_(
+        Repository.source_type.is_(None),
+        Repository.source_type != "codearts_sync",
+        row_mode.not_in((_CODEARTS_REPOSITORY_MODE_RELEASE, _CODEARTS_REPOSITORY_MODE_PRIVATE)),
+        *visible_modes,
+    ))
+    ordered = query.order_by(Repository.created_at.desc(), Repository.id.desc())
+    start = (page - 1) * page_size
     allowed_roots = _repository_allowed_roots()
-    _log_event(
-        "repository.list",
-        **_current_user_log_context(current_user),
-        page=page,
-        page_size=page_size,
-        keyword=keyword,
-        total=total,
-    )
+    if artifact_location:
+        # Local-copy availability is checked against the filesystem and can change independently of SQLite.
+        total = 0
+        data = []
+        for repo in ordered.yield_per(100):
+            state = _get_repository_location_state(repo, _safe_json_loads(repo.file_detail_json), allowed_roots=allowed_roots)
+            locations = state["available_locations"] or ["codearts"]
+            if artifact_location in locations:
+                if start <= total < start + page_size:
+                    data.append(repo)
+                total += 1
+    else:
+        total = query.count()
+        data = ordered.offset(start).limit(page_size).all()
 
     return {
         "code": 0,

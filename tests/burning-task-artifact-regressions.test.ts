@@ -23,14 +23,8 @@ test('task creation waits for interactive Web artifact downloads', () => {
   assert.match(taskApiSource, /suppressBackendServiceError:\s*true/)
 })
 
-test('manual artifact pagination is not overwritten by selection effects', () => {
-  assert.match(burningSource, /const artifactPageUserControlledRef = useRef\(false\)/)
-  assert.match(
-    burningSource,
-    /onChange: \(page, pageSize\) => \{\s*artifactPageUserControlledRef\.current = true/,
-  )
-  assert.match(
-    burningSource,
-    /if \(!artifactPageUserControlledRef\.current && selectedIndex >= 0\) \{\s*setArtifactPage/,
-  )
+test('artifact paging uses the server total and preserves manual navigation', () => {
+  assert.match(burningSource, /total: artifactTotal/)
+  assert.match(burningSource, /onChange: \(page, pageSize\) => \{[\s\S]*?setArtifactPage\(page\)/)
+  assert.match(burningSource, /if \(artifactPage > lastPage\) setArtifactPage\(lastPage\)/)
 })

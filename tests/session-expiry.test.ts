@@ -105,8 +105,8 @@ function apiHarness() {
     request(url = '/tasks', silent = false) {
       return beforeRequest!({ url, headers: {}, skipAutoErrorMessage: silent })
     },
-    async reject(config: any) {
-      await assert.rejects(failure!({ config, response: { status: 401, data: { detail: 'expired' } } }))
+    async reject(config: any, status = 401, detail = 'expired') {
+      await assert.rejects(failure!({ config, response: { status, data: { detail } } }))
     },
     login(token: string) {
       success!({ config: { url: '/auth/login' }, data: { access_token: token } })
@@ -143,4 +143,14 @@ test('incorrect login password does not clear an existing session or redirect', 
   await api.reject(api.request('/auth/login'))
   assert.equal(api.storage.get('token'), 'first-token')
   assert.equal(api.redirects(), 0)
+})
+
+test('CodeArts credentials error preserves the current PCIDS session', async () => {
+  const api = apiHarness()
+  const syncConfig = api.request('/repositories/codearts/sync', true)
+  await api.reject(syncConfig, 400, 'CodeArts IAM 认证失败')
+  assert.equal(api.storage.get('token'), 'first-token')
+  assert.equal(api.redirects(), 0)
+  await api.reject(syncConfig)
+  assert.equal(api.redirects(), 1)
 })

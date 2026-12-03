@@ -417,7 +417,6 @@ const Injection: React.FC = () => {
       type: normalizedType,
       target: targetValue,
       config: JSON.stringify(config),
-      status: 0,
     }
   }
 

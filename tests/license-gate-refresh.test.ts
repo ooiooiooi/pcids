@@ -6,7 +6,7 @@ import test from 'node:test'
 const source = fs.readFileSync(
   path.join(process.cwd(), 'src', 'components', 'LicenseGate.tsx'),
   'utf8',
-)
+).replace(/\r\n/g, '\n')
 
 test('initial license check does not render the authorization page or change window mode', () => {
   const initialCheckIndex = source.indexOf('if (initialChecking) return null')

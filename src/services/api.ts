@@ -350,7 +350,7 @@ export const businessSyncApi = {
 
 // 制品仓库服务
 export const repositoryApi = {
-  getList: (params?: { page?: number; page_size?: number; keyword?: string; _ts?: number }) =>
+  getList: (params?: { page?: number; page_size?: number; keyword?: string; _ts?: number; project_key?: string; artifact_location?: string }) =>
     request.get('/repositories', { params }),
   create: (data: { name: string; repo_id?: string; tenant?: string; description?: string; version?: string; file_url?: string; size?: number; md5?: string; sha256?: string; project_key?: string }) =>
     request.post('/repositories', data),

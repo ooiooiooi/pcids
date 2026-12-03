@@ -2804,6 +2804,10 @@ def _ensure_schema_uncached():
     ensure_column("operation_logs", "ip_address", "VARCHAR(50)")
     ensure_column("tasks", "repository_id", "INTEGER")
     ensure_column("tasks", "task_no", "VARCHAR(20)")
+    ensure_column("tasks", "agent_run_id", "VARCHAR(32)")
+    ensure_column("tasks", "agent_run_url", "VARCHAR(500)")
+    ensure_column("tasks", "agent_recovery_pending", "INTEGER")
+    ensure_column("tasks", "report_snapshot_json", "TEXT")
     ensure_column("tasks", "progress_percent", "INTEGER")
     ensure_column("tasks", "started_at", "DATETIME")
     ensure_column("tasks", "finished_at", "DATETIME")
@@ -3166,151 +3170,96 @@ def ensure_schema():
         _schema_ready = True
 
 
-def _is_valid_task_no(value: str) -> bool:
-    normalized = str(value or "").strip()
-    return len(normalized) == 11 and normalized.isdigit()
-
-
-def generate_task_no(db, created_at=None, exclude_task_id: Optional[int] = None) -> str:
+def _reserve_task_number(db, model, created_at=None) -> str:
     from datetime import datetime
+
+    prefix = (created_at or datetime.now()).strftime("%Y%m%d")
+    table = model.__tablename__
+    params = {"kind": table, "day": prefix, "upper_bound": f"{prefix}:"}
+    # The insert acquires SQLite's writer lock before reading the prior maximum.
+    # The row and its reservation are committed together by the route.
+    db.execute(text(f"""
+        INSERT INTO task_number_counters (kind, day, last_number)
+        SELECT :kind, :day, COALESCE(MAX(CAST(substr(task_no, 9) AS INTEGER)), 0) + 1
+        FROM {table}
+        WHERE task_no >= :day AND task_no < :upper_bound
+          AND length(task_no) >= 11
+          AND substr(task_no, 9) NOT GLOB '*[^0-9]*'
+        ON CONFLICT (kind, day) DO UPDATE
+        SET last_number = MAX(task_number_counters.last_number + 1, excluded.last_number)
+    """), params)
+    sequence = db.execute(text("""
+        SELECT last_number FROM task_number_counters WHERE kind = :kind AND day = :day
+    """), params).scalar_one()
+    return f"{prefix}{sequence:03d}"
+
+
+def generate_task_no(db, created_at=None) -> str:
     from backend.models.task import BurningTask
 
-    task_time = created_at or datetime.now()
-    prefix = task_time.strftime("%Y%m%d")
-    query = db.query(BurningTask.task_no).filter(BurningTask.task_no.like(f"{prefix}%"))
-    if exclude_task_id is not None:
-        query = query.filter(BurningTask.id != exclude_task_id)
+    return _reserve_task_number(db, BurningTask, created_at)
 
-    max_seq = 0
-    for (task_no,) in query.all():
-        current = str(task_no or "").strip()
-        if not _is_valid_task_no(current) or not current.startswith(prefix):
-            continue
-        max_seq = max(max_seq, int(current[-3:]))
-    return f"{prefix}{max_seq + 1:03d}"
+
+def generate_protocol_session_no(db, created_at=None) -> str:
+    from backend.models.log import ProtocolSession
+
+    return _reserve_task_number(db, ProtocolSession, created_at)
+
+
+def generate_injection_run_no(db, created_at=None) -> str:
+    from backend.models.log import InjectionRun
+
+    return _reserve_task_number(db, InjectionRun, created_at)
+
+
+def _ensure_unique_task_numbers(db, model, time_column) -> None:
+    table = model.__tablename__
+    fixes = db.execute(text(f"""
+        SELECT id FROM {table}
+        WHERE task_no IS NULL OR trim(task_no) = ''
+           OR id IN (
+               SELECT later.id FROM {table} AS later
+               WHERE EXISTS (
+                   SELECT 1 FROM {table} AS earlier
+                   WHERE earlier.task_no = later.task_no AND earlier.id < later.id
+               )
+           )
+        ORDER BY id
+    """)).scalars().all()
+    for row_id in fixes:
+        row = db.get(model, row_id)
+        if row is not None:
+            row.task_no = _reserve_task_number(db, model, getattr(row, time_column))
+            if table == "tasks":
+                # Stored history takes precedence over the task's current number.
+                # Update only histories linked to this exact row.
+                db.execute(text("""
+                    UPDATE records SET log_data = json_set(log_data, '$.task_no', :number)
+                    WHERE CAST(json_extract(
+                        CASE WHEN json_valid(log_data) THEN log_data END, '$.task_id'
+                    ) AS TEXT) = :task_id
+                """), {"number": row.task_no, "task_id": str(row_id)})
+    db.flush()
+    db.execute(text(f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{table}_task_no ON {table} (task_no)"))
+    db.commit()
 
 
 def ensure_task_numbers(db):
     from backend.models.task import BurningTask
 
-    tasks = db.query(BurningTask).order_by(BurningTask.created_at.asc(), BurningTask.id.asc()).all()
-    used_sequences: dict[str, set[int]] = {}
-    changed = False
-
-    for task in tasks:
-        current = str(getattr(task, "task_no", None) or "").strip()
-        if not getattr(task, "created_at", None):
-            continue
-        prefix = task.created_at.strftime("%Y%m%d")
-        if _is_valid_task_no(current) and current.startswith(prefix):
-            used_sequences.setdefault(prefix, set()).add(int(current[-3:]))
-            continue
-
-        used = used_sequences.setdefault(prefix, set())
-        sequence = 1
-        while sequence in used:
-            sequence += 1
-        task.task_no = f"{prefix}{sequence:03d}"
-        used.add(sequence)
-        changed = True
-
-    if changed:
-        db.commit()
-
-
-def generate_protocol_session_no(db, created_at=None, exclude_session_id: Optional[int] = None) -> str:
-    from datetime import datetime
-    from backend.models.log import ProtocolSession
-
-    session_time = created_at or datetime.now()
-    prefix = session_time.strftime("%Y%m%d")
-    query = db.query(ProtocolSession.task_no).filter(ProtocolSession.task_no.like(f"{prefix}%"))
-    if exclude_session_id is not None:
-        query = query.filter(ProtocolSession.id != exclude_session_id)
-
-    max_seq = 0
-    for (task_no,) in query.all():
-        current = str(task_no or "").strip()
-        if not _is_valid_task_no(current) or not current.startswith(prefix):
-            continue
-        max_seq = max(max_seq, int(current[-3:]))
-    return f"{prefix}{max_seq + 1:03d}"
-
-
-def generate_injection_run_no(db, created_at=None, exclude_run_id: Optional[int] = None) -> str:
-    from datetime import datetime
-    from backend.models.log import InjectionRun
-
-    run_time = created_at or datetime.now()
-    prefix = run_time.strftime("%Y%m%d")
-    query = db.query(InjectionRun.task_no).filter(InjectionRun.task_no.like(f"{prefix}%"))
-    if exclude_run_id is not None:
-        query = query.filter(InjectionRun.id != exclude_run_id)
-
-    max_seq = 0
-    for (task_no,) in query.all():
-        current = str(task_no or "").strip()
-        if not _is_valid_task_no(current) or not current.startswith(prefix):
-            continue
-        max_seq = max(max_seq, int(current[-3:]))
-    return f"{prefix}{max_seq + 1:03d}"
+    _ensure_unique_task_numbers(db, BurningTask, "created_at")
 
 
 def ensure_injection_run_numbers(db):
     from backend.models.log import InjectionRun
 
-    runs = db.query(InjectionRun).order_by(InjectionRun.exec_time.asc(), InjectionRun.id.asc()).all()
-    used_sequences: dict[str, set[int]] = {}
-    changed = False
-
-    for run in runs:
-        current = str(getattr(run, "task_no", None) or "").strip()
-        run_time = getattr(run, "exec_time", None)
-        if not run_time:
-            continue
-        prefix = run_time.strftime("%Y%m%d")
-        if _is_valid_task_no(current) and current.startswith(prefix):
-            used_sequences.setdefault(prefix, set()).add(int(current[-3:]))
-            continue
-
-        used = used_sequences.setdefault(prefix, set())
-        sequence = 1
-        while sequence in used:
-            sequence += 1
-        run.task_no = f"{prefix}{sequence:03d}"
-        used.add(sequence)
-        changed = True
-
-    if changed:
-        db.commit()
+    _ensure_unique_task_numbers(db, InjectionRun, "exec_time")
 
 
 def ensure_protocol_session_numbers(db):
     from backend.models.log import ProtocolSession
 
-    sessions = db.query(ProtocolSession).order_by(ProtocolSession.created_at.asc(), ProtocolSession.id.asc()).all()
-    used_sequences: dict[str, set[int]] = {}
-    changed = False
-
-    for session in sessions:
-        current = str(getattr(session, "task_no", None) or "").strip()
-        if not getattr(session, "created_at", None):
-            continue
-        prefix = session.created_at.strftime("%Y%m%d")
-        if _is_valid_task_no(current) and current.startswith(prefix):
-            used_sequences.setdefault(prefix, set()).add(int(current[-3:]))
-            continue
-
-        used = used_sequences.setdefault(prefix, set())
-        sequence = 1
-        while sequence in used:
-            sequence += 1
-        session.task_no = f"{prefix}{sequence:03d}"
-        used.add(sequence)
-        changed = True
-
-    if changed:
-        db.commit()
+    _ensure_unique_task_numbers(db, ProtocolSession, "created_at")
 
 
 # 各种"经常被乱码写入"的中文列名集中在此表，初始化时统一过一遍 mojibake 反转。

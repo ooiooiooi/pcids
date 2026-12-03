@@ -113,6 +113,7 @@ ENTITY_POLICIES: tuple[EntityPolicy, ...] = (
         "task",
         BurningTask,
         ("task_no",),
+        excluded_fields=("agent_run_id", "agent_run_url", "agent_recovery_pending"),
         foreign_entities=(
             ("created_by_user_id", "user"),
             ("repository_id", "repository"),

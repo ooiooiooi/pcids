@@ -4,6 +4,7 @@ test.use({ video: 'off' })
 test.setTimeout(30_000)
 
 const repo = { id: 1, project_key: 'proj_test', name: '回归固件.hex', version: '1.0', local_exists: true, local_path: 'C:/firmware.hex', file_url: 'C:/firmware.hex', sha256: 'b'.repeat(64) }
+const otherProjectRepo = { ...repo, id: 2, project_key: 'proj_other', name: '其他项目固件.hex' }
 const board = { id: 1, name: '回归板卡', chip_type: 'ARM', chip_model: 'STM32F103RC', burn_interface: '["SWD"]', serial_number: 'BOARD-123' }
 const burner = { id: 1, name: '回归设备', type: 'ST-LINK', status: 0, is_enabled: true, sn: 'PROBE123', config_json: '{"device_category":"burner","supported_chips":["ARM"],"supported_interfaces":["SWD"]}' }
 const script = { id: 1, name: '回归脚本', type: 'shell', is_system: 0, task_type: 'board', associated_board: '回归板卡', associated_burner: 'ST-LINK', content: 'echo test' }
@@ -18,7 +19,11 @@ for (const mismatch of [false, true]) {
       const pathname = new URL(request.url()).pathname
       let data: any = { code: 0, data: [], total: 0 }
       if (pathname === '/api/repositories/1') data = repo
-      else if (pathname === '/api/repositories') data = { code: 0, data: [repo], total: 1 }
+      else if (pathname === '/api/repositories/2') data = otherProjectRepo
+      else if (pathname === '/api/repositories') {
+        expect(new URL(request.url()).searchParams.get('project_key')).toBe(repo.project_key)
+        data = { code: 0, data: [otherProjectRepo, repo], total: 2 }
+      }
       else if (pathname === '/api/products') data = { code: 0, data: [board], total: 1 }
       else if (pathname === '/api/burners') data = { code: 0, data: [burner], total: 1 }
       else if (pathname === '/api/scripts') data = { code: 0, data: [script], total: 1 }
@@ -40,7 +45,11 @@ for (const mismatch of [false, true]) {
     await page.getByRole('button', { name: /下一步/ }).click()
     await expect(page.getByText('回归脚本', { exact: true })).toBeVisible()
     const finish = page.getByRole('button', { name: /^完\s*成$/ })
-    if (mismatch) await page.getByRole('checkbox', { name: /版本校验/ }).check()
+    if (mismatch) {
+      const versionCheck = page.getByRole('checkbox', { name: /版本校验/ })
+      await versionCheck.click()
+      await expect(versionCheck).toBeChecked()
+    }
     await finish.click()
     if (mismatch) {
       const dialog = page.getByRole('dialog', { name: '强制覆盖确认' })
@@ -55,6 +64,8 @@ for (const mismatch of [false, true]) {
       await dialog.getByRole('button', { name: '覆盖并继续' }).click()
     }
     await expect.poll(() => submissions.length).toBe(1)
+    expect(submissions[0].repository_id).toBe(repo.id)
+    expect(submissions[0].project_key).toBe(repo.project_key)
     expect(submissions[0].serial_number).toBe(board.serial_number)
     expect(submissions[0].product_id).toBe(board.id)
     if (mismatch) expect(submissions[0].override_token).toBe('confirmation-token')
@@ -73,4 +84,31 @@ test('device page removes the type filter and new SD reader option', async ({ pa
   await page.getByLabel('选择设备类型', { exact: true }).press('ArrowDown')
   await expect(page.locator('.ant-select-item-option-content').getByText('烧录器', { exact: true })).toBeVisible()
   await expect(page.locator('.ant-select-item-option-content').getByText('SD读卡器', { exact: true })).toHaveCount(0)
+})
+
+test('incorrect CodeArts credentials show a sync error without leaving the repository', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('token', 'pcids-test-session')
+  })
+  const errorDetail = 'CodeArts IAM 认证失败：请检查租户名、IAM 用户名和密码'
+  await page.route('**/api/**', async (route) => {
+    const pathname = new URL(route.request().url()).pathname
+    if (pathname === '/api/repositories/codearts/sync') {
+      return route.fulfill({ status: 400, json: { detail: errorDetail } })
+    }
+    if (pathname === '/api/repositories/tree') {
+      return route.fulfill({ json: { code: 0, data: [
+        { key: repo.project_key, title: '回归项目', node_type: 'project', project_id: 'test', children: [] },
+      ] } })
+    }
+    return route.fulfill({ json: { code: 0, data: {} } })
+  })
+  await page.goto('/e2e/fixtures/burning-regression.html?repository')
+  await expect(page.getByText('回归项目', { exact: true }).first()).toBeVisible()
+  const sync = page.getByText('同步CodeArts', { exact: true })
+  await sync.click()
+  await expect(page.getByText(errorDetail, { exact: true }).first()).toBeVisible()
+  await expect(sync).toBeVisible()
+  expect(await page.evaluate(() => localStorage.getItem('token'))).toBe('pcids-test-session')
+  expect(page.url()).toContain('?repository')
 })

@@ -190,10 +190,10 @@ npm run test:unit
 npm run test:backend
 
 # 业务流程测试
-npm run test:business
+npm run test:backend -- backend/tests/test_business_data_sync.py
 
 # 以太网协议自动化测试
-npm run test:ethernet
+npm run test:backend -- backend/tests/test_ethernet_protocol_runtime.py
 
 # 烧录流程 E2E
 npm run test:e2e:burning

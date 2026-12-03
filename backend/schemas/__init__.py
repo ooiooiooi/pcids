@@ -295,6 +295,7 @@ class TaskBase(BaseModel):
 
 class TaskCreate(TaskBase):
     """创建任务请求"""
+    project_key: Optional[str] = None
     auto_execute: Optional[bool] = None
     override_token: Optional[str] = None
 

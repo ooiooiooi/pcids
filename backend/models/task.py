@@ -10,6 +10,14 @@ from datetime import datetime
 from .base import Base, TimestampMixin
 
 
+class TaskNumberCounter(Base):
+    __tablename__ = "task_number_counters"
+
+    kind: Mapped[str] = mapped_column(String(30), primary_key=True)
+    day: Mapped[str] = mapped_column(String(8), primary_key=True)
+    last_number: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class TaskStatus(IntEnum):
     PENDING = 0
     RUNNING = 1
@@ -63,6 +71,10 @@ class BurningTask(Base, TimestampMixin):
     rollback_result: Mapped[Optional[str]] = mapped_column(Text)
     last_error: Mapped[Optional[str]] = mapped_column(Text)
     agent_url: Mapped[Optional[str]] = mapped_column(String(500))
+    agent_run_id: Mapped[Optional[str]] = mapped_column(String(32))
+    agent_run_url: Mapped[Optional[str]] = mapped_column(String(500))
+    agent_recovery_pending: Mapped[Optional[int]] = mapped_column(Integer)
+    report_snapshot_json: Mapped[Optional[str]] = mapped_column(Text)
     script_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("scripts.id"))
     keep_local: Mapped[Optional[int]] = mapped_column(Integer)
     integrity: Mapped[Optional[int]] = mapped_column(Integer)

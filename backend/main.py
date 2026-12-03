@@ -590,6 +590,7 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("avatar.storage.sanitize_failed")
     tasks.recover_interrupted_tasks()
+    protocol_tests.recover_interrupted_protocol_sessions()
     repositories.recover_repository_auto_sync_jobs()
     await injections.recover_interrupted_injections()
     logger.info("startup.core.ready | elapsed_seconds=%.3f", time.monotonic() - startup_started_at)
@@ -618,12 +619,21 @@ async def lifespan(app: FastAPI):
         business_sync.run_business_sync_coordinator(),
         name="pcids-business-data-sync-coordinator",
     )
+    agent_reconciliation_task = asyncio.create_task(
+        tasks.reconcile_interrupted_agent_tasks(),
+        name="pcids-agent-task-reconciliation",
+    )
     app.state.startup_diagnostics_task = diagnostics_task
     app.state.repository_data_sync_task = repository_sync_task
     app.state.business_data_sync_task = business_sync_task
     try:
         yield
     finally:
+        agent_reconciliation_task.cancel()
+        try:
+            await agent_reconciliation_task
+        except asyncio.CancelledError:
+            pass
         business_sync_task.cancel()
         try:
             await business_sync_task

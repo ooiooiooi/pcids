@@ -110,7 +110,7 @@ class InjectionRecoveryTests(unittest.IsolatedAsyncioTestCase):
         power_on.assert_called_once_with("COM8")
         self.assertEqual(run.exec_status, 4)
         self.assertEqual(injection.status, 2)
-        db.commit.assert_called_once_with()
+        self.assertEqual(db.commit.call_count, 2)
         db.close.assert_called_once_with()
 
     async def test_interrupted_storage_injection_removes_persisted_marker_files(self):

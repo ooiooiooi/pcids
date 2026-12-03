@@ -136,6 +136,10 @@ except Exception:
 
 TASK_RUNTIME_PROCESSES: dict[int, asyncio.subprocess.Process] = {}
 TASK_ACTIVE_RUN_TOKENS: dict[int, str] = {}
+AGENT_ACTIVE_DEVICES: dict[str, str] = {}
+AGENT_FENCED_RUNS: set[str] = set()
+AGENT_RECOVERY_NOTICE = "等待 Agent 确认远程任务已停止，设备占用暂不释放"
+AGENT_BUSY = "Agent 上的烧录器正在执行其他任务"
 CURRENT_TASK_RUN_TOKEN: ContextVar[Optional[str]] = ContextVar("current_task_run_token", default=None)
 WINDOWS_BATCH_COMPAT_SCRIPT_NAMES = {
     "stlink_stm32_mcu_flash",
@@ -459,7 +463,7 @@ async def _run_subprocess_command(
             await asyncio.wait_for(communicate_coro, timeout=timeout_seconds)
         else:
             await communicate_coro
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         if os.name == "nt":
             try:
                 killer = await asyncio.create_subprocess_exec(
@@ -475,12 +479,20 @@ async def _run_subprocess_command(
             except Exception:
                 pass
         if proc.returncode is None:
-            proc.terminate()
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
         try:
             await asyncio.wait_for(proc.wait(), timeout=5)
         except asyncio.TimeoutError:
-            proc.kill()
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
             await proc.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         if not stream_output:
             try:
                 stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=3)
@@ -2222,7 +2234,7 @@ async def execute_task(
 
     task_config = _parse_task_config(source_task)
     old_token = payload.get("override_token") or task_config.get("_override_token")
-    verification_task = BurningTask(**TaskCreate.model_validate(source_task, from_attributes=True).model_dump(exclude={"auto_execute", "override_token"}))
+    verification_task = BurningTask(**TaskCreate.model_validate(source_task, from_attributes=True).model_dump(exclude={"auto_execute", "override_token", "project_key"}))
     repo, selected_burner, task_config = _prepare_submission_config(db, verification_task, current_user)
     checks = await _checked_submission(
         db, verification_task, repo, task_config, selected_burner, current_user, old_token,
@@ -3043,10 +3055,7 @@ def _validate_option_selection(
 def _get_repository_version_text(repo: Optional[Repository]) -> str:
     if not repo:
         return ""
-    repo_detail = repository_to_dict(repo)
-    file_detail = repo_detail.get("file_detail") if isinstance(repo_detail, dict) else {}
-    if not isinstance(file_detail, dict):
-        file_detail = {}
+    file_detail = _safe_json_loads(getattr(repo, "file_detail_json", None))
     return _first_text(
         getattr(repo, "version", None),
         file_detail.get("version"),
@@ -5990,6 +5999,7 @@ async def _execute_script_via_agent(
     timeout_seconds: Optional[int],
     artifact_path: Optional[str] = None,
     monitor: Optional[ExecutionMonitor] = None,
+    run_id: Optional[str] = None,
 ) -> tuple[bool, str, str]:
     if monitor:
         monitor.record("agent-script", "running", "开始通过 Agent 执行脚本", agent_url=agent_url, script_name=script_name)
@@ -6033,6 +6043,7 @@ async def _execute_script_via_agent(
             "env": remote_env,
             "timeout_seconds": timeout_seconds,
             "cleanup_artifact_path": staged_artifact_path or None,
+            "run_id": run_id,
         },
         timeout_seconds=timeout_seconds + 10 if timeout_seconds and timeout_seconds > 0 else None,
     )
@@ -6673,6 +6684,13 @@ async def simulate_burning_process(
             return
 
         repo = db.query(Repository).filter(Repository.id == task.repository_id).first() if task.repository_id else None
+        task.report_snapshot_json = json.dumps({
+            "repository_name": getattr(repo, "name", None),
+            "software_version": _get_repository_version_text(repo),
+            "burner_name": getattr(burner, "name", None),
+            "script_name": getattr(resolved_script, "name", None),
+            "executor": getattr(operator_user, "display_name", None) or operator_username,
+        }, ensure_ascii=False)
         used_file_path = None
         if repo:
             try:
@@ -7231,6 +7249,9 @@ async def simulate_burning_process(
 
                         agent_runtime_url = _build_task_agent_url(task, burner)
                         if agent_runtime_url:
+                            task.agent_run_id = uuid.uuid4().hex
+                            task.agent_run_url = agent_runtime_url
+                            db.commit()
                             try:
                                 script_execution_success, script_execution_log, script_failure_reason = await _execute_script_via_agent(
                                     agent_runtime_url,
@@ -7241,20 +7262,17 @@ async def simulate_burning_process(
                                     timeout_seconds_value if timeout_seconds_value > 0 else None,
                                     artifact_path=used_file_path,
                                     monitor=execution_monitor,
+                                    run_id=task.agent_run_id,
                                 )
-                            except Exception as exc:
-                                script_execution_success = False
-                                detail = str(exc).strip() or exc.__class__.__name__
-                                script_failure_reason = f"下位机 Agent 请求失败：{detail}"
-                                script_execution_log = (
-                                    f"无法通过下位机 Agent 执行任务：{detail}\n"
-                                    f"Agent 地址：{agent_runtime_url}\n"
-                                    "请检查下位机网络、Agent 服务状态和服务端授权配置后重试。"
-                                )
-                                logger.exception(
-                                    "task.process.agent_execute_failed | %s",
-                                    json.dumps({"task_id": task.id, "agent_url": agent_runtime_url}, ensure_ascii=False),
-                                )
+                            except Exception:
+                                task.agent_recovery_pending = 1
+                                _set_task_result(AGENT_RECOVERY_NOTICE)
+                                db.commit()
+                                logger.exception("task.process.agent_outcome_unknown | task_id=%s", task.id)
+                                return
+                            task.agent_run_id = None
+                            task.agent_run_url = None
+                            db.commit()
                         else:
                             live_script_chunks: list[str] = []
                             last_live_commit_at = 0.0
@@ -7431,7 +7449,7 @@ async def simulate_burning_process(
                 ),
             )
 
-            if attempt_failure_reason in {"制品校验值计算失败", "版本一致性比对失败", "完整性校验失败"}:
+            if attempt_failure_reason in {"制品校验值计算失败", "版本一致性比对失败", "完整性校验失败", AGENT_BUSY}:
                 execution_monitor.record("retry", "skipped", "确定性校验失败，不执行设备回滚或重复重试")
                 break
             if attempt < retries:
@@ -7586,28 +7604,28 @@ async def simulate_burning_process(
                 logger.exception("task.process.record_write_failed | %s", json.dumps({"task_id": task.id}, ensure_ascii=False))
 
             try:
-                if work_copy_path and os.path.exists(work_copy_path):
-                    os.remove(work_copy_path)
-                    work_dir = os.path.dirname(work_copy_path)
-                    if work_dir and os.path.isdir(work_dir) and not os.listdir(work_dir):
-                        os.rmdir(work_dir)
-            except Exception:
-                pass
-            try:
                 _cleanup_repository_artifacts_after_execution(db, repo if "repo" in locals() else None, task, config)
             except Exception:
                 logger.exception(
                     "task.execution.cleanup_unhandled | %s",
                     json.dumps({"task_id": getattr(task, "id", None)}, ensure_ascii=False),
                 )
+        try:
+            if work_copy_path and os.path.exists(work_copy_path):
+                os.remove(work_copy_path)
+                work_dir = os.path.dirname(work_copy_path)
+                if work_dir and os.path.isdir(work_dir) and not os.listdir(work_dir):
+                    os.rmdir(work_dir)
+        except Exception:
+            pass
         if TASK_ACTIVE_RUN_TOKENS.get(task_id) == run_token:
             TASK_ACTIVE_RUN_TOKENS.pop(task_id, None)
         CURRENT_TASK_RUN_TOKEN.reset(token_context)
         db.close()
 
 
-def recover_interrupted_tasks() -> int:
-    """Close tasks left running when the backend process was restarted."""
+def recover_interrupted_tasks(*, reconcile_remote: bool = False) -> int:
+    """Close interrupted runs only after their remote device can safely be released."""
     from backend.utils.db import SessionLocal
 
     db = SessionLocal()
@@ -7619,26 +7637,54 @@ def recover_interrupted_tasks() -> int:
         "请确认后端服务稳定后重新执行任务。"
     )
     try:
-        interrupted_tasks = (
-            db.query(BurningTask)
-            .filter(BurningTask.status.in_([int(TaskStatus.RUNNING), int(TaskStatus.TERMINATING)]))
-            .all()
-        )
-        for task in interrupted_tasks:
+        query = db.query(BurningTask).filter(BurningTask.status.in_([int(TaskStatus.RUNNING), int(TaskStatus.TERMINATING)]))
+        if reconcile_remote:
+            query = query.filter(BurningTask.agent_recovery_pending == 1)
+        for task in query.all():
+            if task.id in TASK_ACTIVE_RUN_TOKENS:
+                continue
+            config = _parse_task_config(task)
+            burner = db.get(Burner, task.burner_id) if task.burner_id else None
+            agent_url = task.agent_run_url or _build_task_agent_url(task, burner)
+            if agent_url:
+                remote_ended = False
+                if reconcile_remote:
+                    try:
+                        response = _http_post_json(
+                            _build_agent_endpoint(agent_url, "/tasks/agent/reconcile-run"),
+                            {"run_id": task.agent_run_id},
+                            timeout_seconds=3,
+                        )
+                        remote_ended = (response.get("data") or {}).get("ended") is True
+                    except (OSError, ValueError):
+                        logger.debug("task.agent_reconciliation.unavailable | task_id=%s", task.id, exc_info=True)
+                if not remote_ended:
+                    if not task.agent_recovery_pending:
+                        task.agent_recovery_pending = 1
+                        task.result = AGENT_RECOVERY_NOTICE
+                        db.commit()
+                    continue
+                task.agent_run_id = None
+                task.agent_run_url = None
+                task.agent_recovery_pending = None
             previous_result = str(task.result or "").strip()
             if int(task.status or 0) == int(TaskStatus.TERMINATING):
                 _finalize_task_as_terminated(task)
             else:
                 task.status = int(TaskStatus.FAILED)
                 task.finished_at = datetime.utcnow()
-                task.last_error = interrupted_error
+                task.last_error = "远程执行结果未收到，Agent 已确认任务结束" if agent_url else interrupted_error
                 task.result = "\n".join(part for part in [
-                    previous_result,
-                    interrupted_notice,
+                    previous_result if previous_result != AGENT_RECOVERY_NOTICE else "",
+                    task.last_error if agent_url else interrupted_notice,
                 ] if part)
-            config = _parse_task_config(task)
             repo = db.query(Repository).filter(Repository.id == task.repository_id).first() if task.repository_id else None
-            record_exists = db.query(Record.id).filter(Record.log_data.contains(f'"task_id": {task.id}')).first()
+            record_exists = db.query(Record.id).filter(text("""
+                CAST(json_extract(
+                    CASE WHEN json_valid(records.log_data) THEN records.log_data END,
+                    '$.task_id'
+                ) AS TEXT) = :record_task_id
+            """)).params(record_task_id=str(task.id)).first()
             if not record_exists:
                 task_type = _get_task_type(task, config)
                 record_type = "burn" if task_type == "board" else "install"
@@ -7691,6 +7737,15 @@ def recover_interrupted_tasks() -> int:
         db.close()
 
 
+async def reconcile_interrupted_agent_tasks() -> None:
+    while True:
+        await asyncio.sleep(5)
+        try:
+            await asyncio.to_thread(recover_interrupted_tasks, reconcile_remote=True)
+        except Exception:
+            logger.exception("task.agent_reconciliation.failed")
+
+
 def _get_agent_artifact_staging_root() -> Path:
     root = Path(tempfile.gettempdir()) / "pcids_agent_artifacts"
     root.mkdir(parents=True, exist_ok=True)
@@ -7741,6 +7796,19 @@ async def agent_stage_artifact(request: Request, file: UploadFile = File(...)):
     return {"code": 0, "message": "制品已暂存到下位机", "data": {"path": str(stage_path)}}
 
 
+@router.post("/agent/reconcile-run", response_model=Response)
+async def agent_reconcile_run(request: Request, payload: dict = Body(...)):
+    require_agent_token(request)
+    run_id = str(payload.get("run_id") or "")
+    if run_id and not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise HTTPException(status_code=400, detail="远程任务标识无效")
+    ended = run_id not in AGENT_ACTIVE_DEVICES.values() if run_id else not AGENT_ACTIVE_DEVICES
+    if ended and run_id:
+        # Reject a delayed request once the controller has observed that it was not running.
+        AGENT_FENCED_RUNS.add(run_id)
+    return {"code": 0, "message": "success", "data": {"ended": ended}}
+
+
 @router.post("/agent/run-script", response_model=Response)
 async def agent_run_script(request: Request, run_request: Optional[dict] = Body(default=None)):
     require_agent_token(request)
@@ -7769,8 +7837,21 @@ async def agent_run_script(request: Request, run_request: Optional[dict] = Body(
     for key, value in env_payload.items():
         env[str(key)] = "" if value is None else str(value)
     cleanup_artifact_path = str(payload.get("cleanup_artifact_path") or "").strip()
-
+    run_id = str(payload.get("run_id") or "")
+    if run_id and not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise HTTPException(status_code=400, detail="远程任务标识无效")
+    run_id = run_id or uuid.uuid4().hex
+    device_key = _normalize_binding_sn(env_payload.get("BURNER_SN"))
+    acquired = False
     try:
+        if run_id in AGENT_FENCED_RUNS:
+            return {"code": 0, "message": "远程任务已关闭", "data": {"success": False, "failure_reason": "远程任务已关闭"}}
+        # A request without a serial number may target any attached device.
+        if (run_id in AGENT_ACTIVE_DEVICES.values() or device_key in AGENT_ACTIVE_DEVICES or
+                "" in AGENT_ACTIVE_DEVICES or (not device_key and AGENT_ACTIVE_DEVICES)):
+            return {"code": 0, "message": AGENT_BUSY, "data": {"success": False, "failure_reason": AGENT_BUSY}}
+        AGENT_ACTIVE_DEVICES[device_key] = run_id
+        acquired = True
         await asyncio.to_thread(_hydrate_agent_jlink_serial, env)
         env.update(await asyncio.to_thread(configure_bundled_tools))
         success, log_text, failure_reason = await _execute_script_content_locally(
@@ -7781,7 +7862,9 @@ async def agent_run_script(request: Request, run_request: Optional[dict] = Body(
             script_name,
         )
     finally:
-        if cleanup_artifact_path and _is_agent_staged_artifact(cleanup_artifact_path):
+        if acquired:
+            AGENT_ACTIVE_DEVICES.pop(device_key, None)
+        if acquired and cleanup_artifact_path and _is_agent_staged_artifact(cleanup_artifact_path):
             shutil.rmtree(Path(cleanup_artifact_path).resolve().parent, ignore_errors=True)
 
     if failure_reason == "脚本执行超时":
@@ -7971,6 +8054,7 @@ def task_to_dict(
     executor_name = None
     if creator:
         executor_name = getattr(creator, "display_name", None) or getattr(creator, "username", None)
+    snapshot = _safe_json_loads(getattr(t, "report_snapshot_json", None))
     repository_detail = (
         context.repository_payloads_by_id.get(repo.id)
         if context is not None and repo is not None
@@ -7981,7 +8065,7 @@ def task_to_dict(
         "task_no": getattr(t, "task_no", None),
         "created_by_user_id": getattr(t, "created_by_user_id", None),
         "task_type": _get_task_type(t),
-        "executor": normalize_text(executor_name),
+        "executor": normalize_text(snapshot.get("executor", executor_name)),
         "executor_user": {
             "id": creator.id,
             "username": creator.username,
@@ -7989,7 +8073,7 @@ def task_to_dict(
             "avatar_url": creator.avatar_url,
         } if creator else None,
         "repository_id": t.repository_id,
-        "repository_name": normalize_text(getattr(repo, "name", None) if repo else None),
+        "repository_name": normalize_text(snapshot.get("repository_name", getattr(repo, "name", None))),
         "project_key": getattr(repo, "project_key", None) if repo else None,
         "project_name": normalize_text(
             _resolve_repository_project_name(db, repo, repository_by_project_key)
@@ -8013,13 +8097,13 @@ def task_to_dict(
         "server_target": repository_detail.get("server_target") if repository_detail else None,
         "available_locations": repository_detail.get("available_locations") if repository_detail else None,
         "remote_downloadable": repository_detail.get("remote_downloadable") if repository_detail else None,
-        "burner_name": normalize_text(getattr(burner, "name", None) if burner else None),
-        "script_name": normalize_text(getattr(script, "name", None) if script else None),
+        "burner_name": normalize_text(snapshot.get("burner_name", getattr(burner, "name", None))),
+        "script_name": normalize_text(snapshot.get("script_name", getattr(script, "name", None))),
         "script_type": normalize_text(getattr(script, "type", None) if script else None),
         "script_ide_name": normalize_text(getattr(script, "ide_name", None) if script else None),
         "script_default_config_json": _redact_task_config_json(getattr(script, "default_config_json", None) if script else None),
         "software_name": normalize_text(t.software_name),
-        "software_version": normalize_text(getattr(repo, "version", None) if repo else None),
+        "software_version": normalize_text(snapshot.get("software_version", _get_repository_version_text(repo))),
         "executable": normalize_text(t.executable),
         "serial_number": normalize_text(getattr(t, "serial_number", None)),
         "board_name": normalize_text(t.board_name),
@@ -8100,12 +8184,14 @@ def _build_consistency_report_html(
     print_mode: bool,
 ) -> str:
     target = t.serial_number or t.board_name or t.target_ip or "未知"
-    artifact = None
-    if repo:
-        if repo.name and repo.version:
-            artifact = f"{repo.name} {repo.version}"
-        else:
-            artifact = repo.name or repo.version
+    snapshot = _safe_json_loads(getattr(t, "report_snapshot_json", None))
+    artifact = " ".join(filter(None, (
+        snapshot.get("repository_name", getattr(repo, "name", None)),
+        snapshot.get("software_version", _get_repository_version_text(repo)),
+    )))
+    executor_name = snapshot.get("executor", executor_name)
+    burner_name = snapshot.get("burner_name", getattr(burner, "name", None))
+    script_name = snapshot.get("script_name", getattr(script_obj, "name", None))
     conclusion = _consistency_conclusion(t)
     conclusion_color = "#16a34a" if conclusion == "一致通过" else ("#dc2626" if conclusion == "不一致告警" else "#334155")
 
@@ -8117,8 +8203,8 @@ def _build_consistency_report_html(
         "target": _escape_consistency_report_html(target),
         "executor": _escape_consistency_report_html(executor_name),
         "artifact": _escape_consistency_report_html(artifact),
-        "burner": _escape_consistency_report_html(getattr(burner, "name", None)),
-        "script": _escape_consistency_report_html(getattr(script_obj, "name", None)),
+        "burner": _escape_consistency_report_html(burner_name),
+        "script": _escape_consistency_report_html(script_name),
         "history_checksum": _escape_consistency_report_html(t.history_checksum),
         "current_checksum": _escape_consistency_report_html(t.current_sha256 or t.current_md5),
         "conclusion": _escape_consistency_report_html(conclusion),
@@ -8196,12 +8282,14 @@ def _build_consistency_report_csv(
     import io
 
     target = t.serial_number or t.board_name or t.target_ip or "未知"
-    artifact = None
-    if repo:
-        if repo.name and repo.version:
-            artifact = f"{repo.name} {repo.version}"
-        else:
-            artifact = repo.name or repo.version
+    snapshot = _safe_json_loads(getattr(t, "report_snapshot_json", None))
+    artifact = " ".join(filter(None, (
+        snapshot.get("repository_name", getattr(repo, "name", None)),
+        snapshot.get("software_version", _get_repository_version_text(repo)),
+    )))
+    executor_name = snapshot.get("executor", executor_name)
+    burner_name = snapshot.get("burner_name", getattr(burner, "name", None))
+    script_name = snapshot.get("script_name", getattr(script_obj, "name", None))
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -8211,8 +8299,8 @@ def _build_consistency_report_csv(
         target,
         executor_name or "",
         artifact or "",
-        getattr(burner, "name", None) or "",
-        getattr(script_obj, "name", None) or "",
+        burner_name or "",
+        script_name or "",
         t.history_checksum or "",
         t.current_sha256 or t.current_md5 or "",
         _consistency_conclusion(t),
@@ -8356,10 +8444,12 @@ def _delete_unstarted_auto_execute_task(db: Session, task: BurningTask) -> bool:
         return False
 
 
-def _prepare_submission_config(db: Session, task: BurningTask, current_user: User):
+def _prepare_submission_config(db: Session, task: BurningTask, current_user: User, project_key: Optional[str] = None):
     selected_repo = db.query(Repository).filter(Repository.id == task.repository_id).first() if task.repository_id else None
     if not selected_repo:
         raise HTTPException(status_code=400, detail="所选软件不存在")
+    if project_key is not None and str(selected_repo.project_key or "").strip() != project_key.strip():
+        raise HTTPException(status_code=409, detail="所选制品不属于当前项目，请重新选择")
     if str(selected_repo.project_key or "").strip():
         _require_project_permission(db, str(selected_repo.project_key), current_user, "mark_flash_file")
     config = _parse_task_config(task)
@@ -8395,8 +8485,8 @@ def _prepare_submission_config(db: Session, task: BurningTask, current_user: Use
 async def preflight_task(task_data: TaskCreate, db: Session = Depends(get_db),
                          current_user: User = Depends(get_current_user),
                          _: None = Depends(require_permission("burning:add"))):
-    task = BurningTask(**task_data.model_dump(exclude={"auto_execute", "override_token"}))
-    repo, burner, config = _prepare_submission_config(db, task, current_user)
+    task = BurningTask(**task_data.model_dump(exclude={"auto_execute", "override_token", "project_key"}))
+    repo, burner, config = _prepare_submission_config(db, task, current_user, task_data.project_key)
     checks = await _submission_checks(db, task, repo, config, burner, current_user, preflight_only=True)
     permissions = current_user.get_permissions()
     allowed = "all" in permissions or "burning:override" in permissions
@@ -8434,7 +8524,7 @@ async def create_task(
     刚创建的任务本体推到 status=1 执行，不会额外新增任务。
     """
     ensure_schema()
-    payload = task_data.model_dump()
+    payload = task_data.model_dump(exclude={"project_key"})
     auto_execute = bool(payload.pop("auto_execute", False))
     override_token = payload.pop("override_token", None)
     task = BurningTask(**payload)
@@ -8442,9 +8532,8 @@ async def create_task(
     task.termination_reason = None
     task.termination_requested_at = None
     task.terminated_by_user_id = None
-    task.task_no = generate_task_no(db)
     task.created_by_user_id = current_user.id
-    selected_repo, selected_burner, config = _prepare_submission_config(db, task, current_user)
+    selected_repo, selected_burner, config = _prepare_submission_config(db, task, current_user, task_data.project_key)
     if bool(task.override_confirmed) or override_token:
         _require_override_permission(current_user)
     task.current_md5 = task.current_sha256 = task.integrity_passed = task.consistency_passed = None
@@ -8454,6 +8543,7 @@ async def create_task(
     task.config_json = json.dumps(config, ensure_ascii=False)
     if not checks["integrity_passed"]:
         _record_submission_integrity_failure(task, config, checks)
+    task.task_no = generate_task_no(db)
     db.add(task)
     db.commit()
     db.refresh(task)
@@ -8517,14 +8607,14 @@ async def override_task(
     task = _get_scoped_task_or_404(db, current_user, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    if _is_task_active_status(task.status):
-        raise HTTPException(status_code=409, detail="执行中的任务不能修改覆盖确认")
+    if int(task.status or 0) != int(TaskStatus.PENDING):
+        raise HTTPException(status_code=409, detail="仅待执行任务可以修改覆盖确认")
     token = payload.get("override_token")
     if not isinstance(token, str) or not token:
         raise HTTPException(status_code=409, detail="请先完成预检并确认强制覆盖")
     # Verify a normalized snapshot without changing the historical task's inputs.
     verification_task = BurningTask(**TaskCreate.model_validate(task, from_attributes=True).model_dump(
-        exclude={"auto_execute", "override_token"},
+        exclude={"auto_execute", "override_token", "project_key"},
     ))
     repo, burner, config = _prepare_submission_config(db, verification_task, current_user)
     checks = await _submission_checks(db, verification_task, repo, config, burner, current_user, preflight_only=True)
@@ -8533,8 +8623,14 @@ async def override_task(
         raise HTTPException(status_code=409, detail="当前制品无需强制覆盖，请重新执行预检")
     saved_config = _parse_task_config(task)
     saved_config["_override_token"] = token
-    task.config_json = json.dumps(saved_config, ensure_ascii=False)
-    task.override_confirmed = 1
+    updated = db.query(BurningTask).filter(
+        BurningTask.id == task_id, BurningTask.status == int(TaskStatus.PENDING),
+    ).update({
+        BurningTask.config_json: json.dumps(saved_config, ensure_ascii=False),
+        BurningTask.override_confirmed: 1,
+    }, synchronize_session=False)
+    if not updated:
+        raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
     db.commit()
     return {"code": 0, "message": "success", "data": {"id": task.id}}
 
@@ -8553,7 +8649,7 @@ async def terminate_task(
         raise HTTPException(status_code=404, detail="任务不存在")
     if _is_task_active_status(task.status):
         burner = db.get(Burner, task.burner_id) if getattr(task, "burner_id", None) else None
-        if _build_task_agent_url(task, burner):
+        if getattr(task, "agent_run_url", None) or _build_task_agent_url(task, burner):
             raise HTTPException(
                 status_code=409,
                 detail="当前 Agent 不支持可靠的远程进程终止，请在 Agent 工作站停止任务并等待执行结束；为避免重复烧录，设备占用暂不释放",
@@ -8748,19 +8844,20 @@ async def update_task(
         raise HTTPException(status_code=400, detail="强制覆盖必须通过专用确认流程")
     if {"status", "result"} & set(updates):
         raise HTTPException(status_code=400, detail="任务状态和执行结果由系统执行流程维护，不能手动修改")
-    if _is_task_active_status(task.status):
-        raise HTTPException(status_code=400, detail="执行中或终止中的任务不能修改")
+    if int(task.status or 0) != int(TaskStatus.PENDING):
+        raise HTTPException(status_code=409, detail="仅待执行任务可以修改，历史执行结果已保留")
 
-    for key, value in updates.items():
-        setattr(task, key, value)
-    task.override_confirmed = 0
-    config = _parse_task_config(task)
+    config = _parse_json_object(updates.get("config_json", task.config_json))
     config.pop("_override_token", None)
     config.pop("_write_verify_result", None)
-    task.config_json = json.dumps(config, ensure_ascii=False)
-
+    updates["config_json"] = json.dumps(config, ensure_ascii=False)
+    updates["override_confirmed"] = 0
+    updated = db.query(BurningTask).filter(
+        BurningTask.id == task_id, BurningTask.status == int(TaskStatus.PENDING),
+    ).update(updates, synchronize_session=False)
+    if not updated:
+        raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
     db.commit()
-    db.refresh(task)
 
     return {
         "code": 0,

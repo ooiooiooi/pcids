@@ -20,6 +20,7 @@ def test_lifespan_marks_backend_ready_only_after_hardware_diagnostics_finish():
             patch.object(main, "describe_artifact_master_key_source", return_value={"source": "test"}),
             patch.object(main, "init_db"),
             patch.object(main.tasks, "recover_interrupted_tasks"),
+            patch.object(main.protocol_tests, "recover_interrupted_protocol_sessions"),
             patch.object(main.repositories, "recover_repository_auto_sync_jobs"),
             patch.object(main.injections, "recover_interrupted_injections"),
             patch.object(main.injections, "shutdown_active_injections"),

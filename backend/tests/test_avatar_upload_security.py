@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
 from unittest.mock import patch
 
 from fastapi import Depends, FastAPI
@@ -148,9 +151,7 @@ def test_avatar_upload_serves_png_with_nosniff_header(tmp_path: Path):
 
         payload = upload_response.json()
         avatar_url = payload["data"]
-        avatar_path = Path(avatar_url.replace("http://testserver", ""))
-
-        fetch_response = client.get(str(avatar_path))
+        fetch_response = client.get(urlsplit(avatar_url).path)
         stored_files = list(avatar_root.iterdir())
     finally:
         for item in reversed(patches):
@@ -242,7 +243,15 @@ def test_avatar_symlink_is_never_served_or_reencoded(tmp_path: Path):
     outside = tmp_path / "outside.png"
     outside.write_bytes(_PNG_1X1)
     link = avatar_root / "linked.png"
-    link.symlink_to(outside)
+    try:
+        link.symlink_to(outside)
+    except OSError as exc:
+        for item in reversed(patches):
+            item.stop()
+        close_all_sessions()
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows 当前账号没有创建符号链接的权限")
+        raise
     try:
         assert client.get("/api/auth/avatar/linked.png").status_code == 404
         with sessions() as db:

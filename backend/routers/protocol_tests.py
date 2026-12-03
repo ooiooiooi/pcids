@@ -634,6 +634,19 @@ def _close_all_ethernet_session_runtimes() -> None:
         _shutdown_ethernet_runtime(runtime)
 
 
+def recover_interrupted_protocol_sessions() -> None:
+    with SessionLocal() as db:
+        sessions = db.query(ProtocolSession).filter(ProtocolSession.status == 1).all()
+        for session in sessions:
+            session.status = 2
+            config = _load_session_config(session)
+            if session.protocol == "ethernet":
+                config["channel_state"] = "disconnected"
+                session.config_json = json.dumps(config, ensure_ascii=False)
+            _append_system_log(db, session, "后端服务重启，原通信通道已断开")
+        db.commit()
+
+
 def cleanup_protocol_session_resources() -> None:
     _close_all_serial_session_connections()
     _close_all_can_session_connections()

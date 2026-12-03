@@ -1053,6 +1053,21 @@ async def recover_interrupted_injections() -> None:
             .order_by(InjectionRun.id.asc())
             .all()
         )
+        # Older versions could commit the parent status without creating a run.
+        (
+            db.query(Injection)
+            .filter(
+                Injection.status == 1,
+                ~db.query(InjectionRun.id).filter(
+                    InjectionRun.injection_id == Injection.id, InjectionRun.exec_status == 1,
+                ).exists(),
+            )
+            .update(
+                {Injection.status: 3, Injection.result: "执行记录未创建，请重新执行"},
+                synchronize_session=False,
+            )
+        )
+        db.commit()
         for run in interrupted_runs:
             injection = db.query(Injection).filter(Injection.id == run.injection_id).first()
             config = _load_config_dict(run.config or (injection.config if injection else None))
@@ -1166,12 +1181,14 @@ async def execute_injection(
     if not injection:
         raise HTTPException(status_code=404, detail="注入配置不存在")
 
-    if injection.status == 1:
+    claimed = (
+        db.query(Injection)
+        .filter(Injection.id == injection_id, Injection.status != 1)
+        .update({Injection.status: 1, Injection.result: "执行中"}, synchronize_session=False)
+    )
+    if not claimed:
         raise HTTPException(status_code=409, detail="当前注入任务正在执行中")
-
-    injection.status = 1
-    injection.result = "执行中"
-    db.commit()
+    db.refresh(injection)
 
     operator_ip = request.client.host if request.client else None
     run = InjectionRun(
@@ -1499,6 +1516,8 @@ async def create_injection(
         normalized_config = _normalize_permission_error_config_or_raise(payload.get("config"), target=payload.get("target"))
         payload["target"] = normalized_config["target_ip"]
         payload["config"] = json.dumps(normalized_config, ensure_ascii=False)
+    payload.pop("status", None)
+    payload.pop("result", None)
     injection = Injection(**payload)
     db.add(injection)
     db.commit()
@@ -1517,7 +1536,9 @@ async def update_injection(
     inj = db.query(Injection).filter(Injection.id == inj_id).first()
     if not inj:
         raise HTTPException(status_code=404, detail="注入记录不存在")
-    update_payload = data.model_dump(exclude_unset=True)
+    if inj.status == 1:
+        raise HTTPException(status_code=409, detail="执行中的注入配置不能修改")
+    update_payload = data.model_dump(exclude_unset=True, exclude={"status", "result"})
     next_type = str(update_payload.get("type") or inj.type or "").strip()
     next_target = str(update_payload.get("target") or inj.target or "").strip()
     next_config = update_payload.get("config", inj.config)
@@ -1547,6 +1568,10 @@ async def delete_injection(
     inj = db.query(Injection).filter(Injection.id == inj_id).first()
     if not inj:
         raise HTTPException(status_code=404, detail="注入记录不存在")
+    if inj.status == 1:
+        raise HTTPException(status_code=409, detail="执行中的注入配置不能删除")
+    if db.query(InjectionRun.id).filter(InjectionRun.injection_id == inj_id).first():
+        raise HTTPException(status_code=409, detail="该注入配置仍有关联的执行记录，无法删除")
     db.delete(inj)
     db.commit()
     return {"code": 0, "message": "删除成功"}

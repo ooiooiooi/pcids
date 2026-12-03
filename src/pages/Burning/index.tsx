@@ -16,7 +16,6 @@ import { buildScriptSelectParameterDescriptors, filterExecutionOptionsForScript,
 import UserIdentity from '../../components/UserIdentity'
 import ActionConfirm, { ActionConfirmDialog } from '../../components/ActionConfirm'
 import EllipsisText from '../../components/EllipsisText'
-import { resolveArtifactSelectionAfterRefresh } from './artifactSelectionState'
 import KylinIcon from '../../assets/images/os-kylin-logo.svg'
 import HarmonyIcon from '../../assets/images/os-harmony.svg'
 import SylixIcon from '../../assets/images/os-sylixos.png'
@@ -373,7 +372,6 @@ const getArtifactCurrentPath = (item: any) => {
 }
 
 const createInitialWizardData = (initialState?: any) => ({
-  software: initialState?.softwareId || null,
   installSource: ['local', 'server', 'codearts'].includes(initialState?.installSource) ? initialState.installSource : '',
   boardId: null,
   osId: initialState?.osId || (initialState?.taskType === 'os' ? DEFAULT_OS_ID : null),
@@ -528,6 +526,10 @@ const Burning: React.FC = () => {
   const [scripts, setScripts] = useState<any[]>([])
   const [scriptDetailsMap, setScriptDetailsMap] = useState<Record<number, any>>({})
   const [repositories, setRepositories] = useState<any[]>([])
+  const [artifactTotal, setArtifactTotal] = useState(0)
+  const [artifactLoading, setArtifactLoading] = useState(false)
+  const [selectedArtifact, setSelectedArtifact] = useState<any>(null)
+  const [requestedArtifactId, setRequestedArtifactId] = useState<number | null>(null)
   const [burnerOnlineMap, setBurnerOnlineMap] = useState<Record<number, boolean | undefined>>({})
   const [burnerStatusMap, setBurnerStatusMap] = useState<Record<number, number | undefined>>({})
   const [burnerScanLoading, setBurnerScanLoading] = useState(false)
@@ -539,8 +541,7 @@ const Burning: React.FC = () => {
   const [artifactLocationFilter, setArtifactLocationFilter] = useState('全部')
   const [artifactPage, setArtifactPage] = useState(1)
   const [artifactPageSize, setArtifactPageSize] = useState(5)
-  const artifactPageUserControlledRef = useRef(false)
-  const artifactSelectionUserTouchedRef = useRef(false)
+  const wizardOpenSequence = useRef(0)
   const [wizardLocalIps, setWizardLocalIps] = useState<string[]>([])
   const [wizardSerialPorts, setWizardSerialPorts] = useState<string[]>([])
   const [wizardHarmonyDevices, setWizardHarmonyDevices] = useState<Array<{ id: string; name: string }>>([])
@@ -608,8 +609,51 @@ const Burning: React.FC = () => {
   }, [params, currentProject.projectKey])
 
   useEffect(() => {
-    fetchRepositories()
-  }, [currentProject.projectKey])
+    if (!isWizardOpen || currentStep !== 0 || !currentProject.projectKey) return
+    let cancelled = false
+    setArtifactLoading(true)
+    const projectKey = currentProject.projectKey
+    const location = { '本地': 'local', '服务器': 'server', CodeArts: 'codearts' }[artifactLocationFilter]
+    repositoryApi.getList({
+      project_key: projectKey,
+      page: artifactPage,
+      page_size: artifactPageSize,
+      keyword: artifactKeyword.trim() || undefined,
+      artifact_location: location,
+    }).then((res: any) => {
+      if (cancelled) return
+      const rows = (Array.isArray(res?.data) ? res.data : []).filter((item: any) => item.project_key === projectKey)
+      setRepositories(rows)
+      const total = Number(res?.total ?? rows.length)
+      setArtifactTotal(total)
+      const lastPage = Math.max(1, Math.ceil(total / artifactPageSize))
+      if (artifactPage > lastPage) setArtifactPage(lastPage)
+      if (!requestedArtifactId && artifactPage === 1 && !location && !artifactKeyword.trim()) {
+        setSelectedArtifact((previous: any) => previous ?? rows.find(hasRepositoryVersion) ?? null)
+      }
+    }).catch(() => {
+      if (cancelled) return
+      setRepositories([])
+      setArtifactTotal(0)
+    }).finally(() => {
+      if (!cancelled) setArtifactLoading(false)
+    })
+    return () => { cancelled = true }
+  }, [isWizardOpen, currentStep, currentProject.projectKey, artifactPage, artifactPageSize, artifactKeyword, artifactLocationFilter, requestedArtifactId])
+
+  useEffect(() => {
+    if (!isWizardOpen || !requestedArtifactId || !currentProject.projectKey) return
+    let cancelled = false
+    repositoryApi.getById(requestedArtifactId).then((response: any) => {
+      if (cancelled) return
+      const artifact = repositoryFromSubmitResponse(response, requestedArtifactId)
+      if (artifact.project_key !== currentProject.projectKey) throw new Error()
+      setSelectedArtifact((previous: any) => previous ?? artifact)
+    }).catch(() => {
+      if (!cancelled) message.warning('无法选择该制品，请从当前项目重新选择')
+    })
+    return () => { cancelled = true }
+  }, [isWizardOpen, requestedArtifactId, currentProject.projectKey, message])
 
   useEffect(() => {
     const fetchIdeOptions = async () => {
@@ -629,7 +673,14 @@ const Burning: React.FC = () => {
 
   useEffect(() => {
     const handleProjectChange = () => {
-      setCurrentProject(getRepositoryProjectContext())
+      const nextProject = getRepositoryProjectContext()
+      if (nextProject.projectKey !== currentProject.projectKey) {
+        wizardOpenSequence.current += 1
+        setIsWizardOpen(false)
+        setSelectedArtifact(null)
+        setRepositories([])
+      }
+      setCurrentProject(nextProject)
       setParams((prev) => ({ ...prev, page: 1 }))
       setIsDetailOpen(false)
       setDetailTask(null)
@@ -642,7 +693,7 @@ const Burning: React.FC = () => {
       window.removeEventListener(REPOSITORY_PROJECT_CONTEXT_EVENT, handleProjectChange)
       window.removeEventListener('storage', handleProjectChange)
     }
-  }, [])
+  }, [currentProject.projectKey])
 
   useEffect(() => {
     if (!isDetailOpen || !detailTask?.id || !isTaskActive(detailTask)) return
@@ -697,19 +748,6 @@ const Burning: React.FC = () => {
     }
   }
 
-  const fetchRepositories = async () => {
-    if (!currentProject.projectKey) {
-      setRepositories([])
-      return
-    }
-    try {
-      const res: any = await repositoryApi.getList({ page: 1, page_size: 500, _ts: Date.now() })
-      if (res?.code === 0) setRepositories(Array.isArray(res.data) ? res.data : [])
-    } catch {
-      /* ignore */
-    }
-  }
-
   const applyBurnerRuntimeState = (burnerList: any[]) => {
     const nextOnlineMap: Record<number, boolean> = {}
     const nextStatusMap: Record<number, number> = {}
@@ -726,14 +764,14 @@ const Burning: React.FC = () => {
     setBurnerStatusMap(nextStatusMap)
   }
 
-  const fetchWizardData = async () => {
+  const fetchWizardData = async (openSequence: number) => {
     try {
-      const [prodRes, burnerRes, scriptRes, repoRes]: any[] = await Promise.all([
+      const [prodRes, burnerRes, scriptRes]: any[] = await Promise.all([
         productApi.getList({ page: 1, page_size: 100 }),
         burnerApi.getList({ page: 1, page_size: 100, include_runtime_status: false }),
         scriptApi.getList({ page: 1, page_size: 100 }),
-        repositoryApi.getList({ page: 1, page_size: 500, _ts: Date.now() })
       ])
+      if (wizardOpenSequence.current !== openSequence) return []
       const nextBoards = (prodRes?.data || []).map((item: any) => ({
         ...item,
         board_image: resolveMediaUrl(item?.board_image),
@@ -744,25 +782,14 @@ const Burning: React.FC = () => {
       const nextScripts = uniqueByTextKey(scriptRes?.data || [], (item) =>
         [item?.name, item?.task_type || 'board', item?.associated_burner || '', item?.associated_board || '', item?.associated_ide || item?.ide_name || ''].join('|'),
       )
-      const nextRepositories = repoRes?.data || []
       setBoards(nextBoards)
       setBurners(nextBurners)
       setScripts(nextScripts)
       setScriptDetailsMap({})
-      setRepositories(nextRepositories)
       applyBurnerRuntimeState(nextBurners)
-      return {
-        boards: nextBoards,
-        burners: nextBurners,
-        scripts: nextScripts,
-        repositories: nextRepositories,
-      }
-    } catch { /* ignore */ }
-    return {
-      boards: [],
-      burners: [],
-      scripts: [],
-      repositories: [],
+      return nextBoards
+    } catch {
+      return []
     }
   }
 
@@ -884,40 +911,27 @@ const Burning: React.FC = () => {
   const handleOpenWizard = async (initialState?: any) => {
     setCurrentStep(0)
     setPlatform(initialState?.taskType || 'board')
-    artifactSelectionUserTouchedRef.current = false
-    const nextWizardData = {
-      ...createInitialWizardData(initialState),
-    }
-    setWizardData(nextWizardData)
+    const openSequence = ++wizardOpenSequence.current
+    setWizardData(createInitialWizardData(initialState))
+    setRequestedArtifactId(Number(initialState?.softwareId) || null)
+    setSelectedArtifact(null)
+    setRepositories([])
+    setArtifactTotal(0)
     setBurnerOnlineMap({})
     setBurnerStatusMap({})
     setBurnerScanError('')
     setArtifactKeyword('')
     setArtifactLocationFilter('全部')
-    artifactPageUserControlledRef.current = false
     setArtifactPage(1)
     setWizardBoardPage(1)
     setHybridConnectionPassed(false)
     setOsConnectionResult(null)
     setIsWizardOpen(true)
-    const wizardDeps = await fetchWizardData()
-    const requestedSoftwareId = nextWizardData.software || initialState?.softwareId || null
-    const defaultSoftwareId =
-      wizardDeps.repositories.find((repo: any) => Number(repo?.id) === Number(requestedSoftwareId))?.id ||
-      wizardDeps.repositories.find((repo: any) => hasRepositoryVersion(repo))?.id ||
-      null
-    setWizardData((prev: any) => ({
-      ...prev,
-      software: resolveArtifactSelectionAfterRefresh({
-        currentSoftware: prev.software,
-        requestedSoftware: requestedSoftwareId,
-        defaultSoftware: defaultSoftwareId,
-        availableSoftwareIds: wizardDeps.repositories.map((repo: any) => repo?.id),
-        userTouched: artifactSelectionUserTouchedRef.current,
-      }),
-      boardId: wizardDeps.boards[0]?.id || null,
-    }))
+    const wizardBoards = await fetchWizardData(openSequence)
+    if (wizardOpenSequence.current !== openSequence) return
+    setWizardData((prev: any) => ({ ...prev, boardId: prev.boardId || wizardBoards[0]?.id || null }))
     fetchTaskWizardContext().then((wizardContext) => {
+      if (wizardOpenSequence.current !== openSequence) return
       setWizardData((prev: any) => ({
         ...prev,
         localIp: prev.localIp || wizardContext.defaultLocalIp || '',
@@ -941,12 +955,11 @@ const Burning: React.FC = () => {
       message.warning('请选择任务场景')
       return
     }
-    if (currentStep === 0 && !wizardData.software) {
+    if (currentStep === 0 && !selectedRepository) {
       message.warning('请选择可执行文件')
       return
     }
-    const selectedSoftwareRow = artifactRows.find((item) => Number(item.value) === Number(wizardData.software))
-    if (currentStep === 0 && selectedSoftwareRow && !selectedSoftwareRow.selectable) {
+    if (currentStep === 0 && !hasRepositoryVersion(selectedRepository)) {
       message.warning('该制品仓库记录未维护版本号，请先补齐版本后再创建任务')
       return
     }
@@ -1142,7 +1155,9 @@ const Burning: React.FC = () => {
     }
   }
 
-  const selectedRepository = repositories.find((repo) => repo.id === wizardData.software)
+  const selectedRepository = currentProject.projectKey && selectedArtifact?.project_key === currentProject.projectKey
+    ? selectedArtifact
+    : null
   const defaultInstallSource = selectedRepository
     ? getArtifactLocationInfo(selectedRepository).installSource
     : 'codearts'
@@ -1434,7 +1449,10 @@ const Burning: React.FC = () => {
     if (!selectedRepository?.id) return selectedRepository
     try {
       const res: any = await repositoryApi.getById(Number(selectedRepository.id))
-      return repositoryFromSubmitResponse(res, Number(selectedRepository.id))
+      const refreshed = repositoryFromSubmitResponse(res, Number(selectedRepository.id))
+      if (refreshed.project_key !== currentProject.projectKey ||
+          getRepositoryProjectContext().projectKey !== currentProject.projectKey) throw new Error()
+      return refreshed
     } catch (error) {
       throw new Error('无法重新确认制品文件状态，请刷新后重试')
     }
@@ -1664,13 +1682,7 @@ const Burning: React.FC = () => {
     return validateCommonTaskOptions()
   }
 
-  const getTaskVersionText = (record?: any) => {
-    const matchedRepository =
-      repositories.find((repo) => Number(repo?.id) === Number(record?.repository_id)) ||
-      repositories.find((repo) => repo?.project_key === record?.project_key && repo?.name === record?.repository_name) ||
-      null
-    return firstFilledText(getRepositoryVersionText(matchedRepository), record?.software_version)
-  }
+  const getTaskVersionText = (record?: any) => firstFilledText(record?.software_version)
   const getTaskSoftwareName = (record?: any) => firstFilledText(record?.software_name, record?.repository_name) || '-'
   const getTaskProjectName = (record?: any) =>
     firstFilledText(record?.project_name, record?.project_key === currentProject.projectKey ? currentProject.projectName : '') || '-'
@@ -1698,41 +1710,6 @@ const Burning: React.FC = () => {
     }
     if (taskDisplayPath) {
       return { sourceType: 'CodeArts 制品仓库', sourcePath: taskDisplayPath }
-    }
-    const matchedRepository =
-      repositories.find((repo) => Number(repo?.id) === Number(task?.repository_id)) ||
-      repositories.find((repo) => repo?.project_key === task?.project_key && repo?.name === task?.repository_name) ||
-      null
-    if (matchedRepository) {
-      const locationState = getRepositoryLocationState(matchedRepository)
-      if (installSource === 'server' && locationState.serverExists) {
-        return {
-          sourceType: '服务器',
-          sourcePath: locationState.serverTarget || locationState.serverPath || '-',
-        }
-      }
-      if (installSource === 'local' && locationState.localExists) {
-        return {
-          sourceType: '本地',
-          sourcePath: locationState.localPath || '-',
-        }
-      }
-      if (locationState.localExists) {
-        return {
-          sourceType: '本地',
-          sourcePath: locationState.localPath || '-',
-        }
-      }
-      if (locationState.serverExists) {
-        return {
-          sourceType: '服务器',
-          sourcePath: locationState.serverTarget || locationState.serverPath || '-',
-        }
-      }
-      return {
-        sourceType: 'CodeArts 制品仓库',
-        sourcePath: matchedRepository?.display_path || matchedRepository?.download_uri || task?.file_url || '-',
-      }
     }
     if (installSource === 'server') {
       return { sourceType: '服务器', sourcePath: task?.file_url || '-' }
@@ -2465,6 +2442,7 @@ const Burning: React.FC = () => {
       const submission = {
         software_name: freshRepository?.name || selectedRepository.name,
         repository_id: freshRepository?.id || selectedRepository.id,
+        project_key: currentProject.projectKey,
         task_type: platform || undefined,
         board_name:
           platform === 'board' || platform === 'hybrid'
@@ -2509,6 +2487,10 @@ const Burning: React.FC = () => {
         overrideToken = checks.override_token
       } else if (!checks.integrity_passed) {
         message.error('完整性校验失败，请重新下载正确文件')
+        return
+      }
+      if (getRepositoryProjectContext().projectKey !== submission.project_key) {
+        message.warning('当前项目已切换，请重新选择制品')
         return
       }
       const createRes: any = await taskApi.create({ ...submission, override_token: overrideToken })
@@ -2860,33 +2842,15 @@ const Burning: React.FC = () => {
     },
   ]
 
-  const artifactRows = currentProject.projectKey ? repositories
-    .filter((item) => {
-      if (item?.project_key !== currentProject.projectKey) return false
-      const locationInfo = getArtifactLocationInfo(item)
-      const matchLocation = artifactLocationFilter === '全部' || locationInfo.filters?.includes(artifactLocationFilter)
-      if (!matchLocation) return false
-      if (!artifactKeyword) return true
-      const keyword = artifactKeyword.toLowerCase()
-      return [
-        item.name,
-        getRepositoryVersionText(item),
-        item.repo_id,
-        item.project_key,
-        item.tenant,
-        item.display_path,
-        item.file_url,
-        item.download_uri,
-        locationInfo.value,
-        locationInfo.detail,
-      ].some((value) => String(value || '').toLowerCase().includes(keyword))
-    })
+  const artifactRows = repositories
+    .filter((item) => item.project_key === currentProject.projectKey)
     .map((item) => {
       const locationInfo = getArtifactLocationInfo(item)
       return {
         key: item.id,
         label: item.name,
         value: item.id,
+        artifact: item,
         installSource: locationInfo.installSource,
         version: getRepositoryVersionText(item) || '-',
         rawVersion: getRepositoryVersionText(item) || '',
@@ -2901,7 +2865,7 @@ const Burning: React.FC = () => {
         locationColor: locationInfo.color,
         locationDetail: locationInfo.detail,
       }
-    }) : []
+    })
 
   const selectedInstallSourceLabel =
     (effectiveInstallSource === 'server'
@@ -2910,30 +2874,14 @@ const Burning: React.FC = () => {
         ? 'CodeArts'
         : '本地')
 
-  useEffect(() => {
-    artifactPageUserControlledRef.current = false
-    setArtifactPage(1)
-  }, [artifactKeyword, artifactLocationFilter, currentProject.projectKey])
-
-  useEffect(() => {
-    const lastPage = Math.max(1, Math.ceil(artifactRows.length / artifactPageSize))
-    if (artifactPage > lastPage) setArtifactPage(lastPage)
-  }, [artifactRows.length, artifactPage, artifactPageSize])
-
-  useEffect(() => {
-    if (!isWizardOpen || currentStep !== 0 || artifactRows.length === 0) return
-    const selectedIndex = artifactRows.findIndex((item) => Number(item.value) === Number(wizardData.software))
-    const currentRecord = selectedIndex >= 0 ? artifactRows[selectedIndex] : null
-    if (!wizardData.installSource && currentRecord?.installSource) {
-      setWizardData((prev: any) => ({
-        ...prev,
-        installSource: currentRecord.installSource,
-      }))
+  const selectArtifact = (row: (typeof artifactRows)[number]) => {
+    if (!row.selectable) {
+      message.warning('该制品仓库记录未维护版本号，暂不能用于创建烧录任务')
+      return
     }
-    if (!artifactPageUserControlledRef.current && selectedIndex >= 0) {
-      setArtifactPage(Math.floor(selectedIndex / artifactPageSize) + 1)
-    }
-  }, [isWizardOpen, currentStep, wizardData.software, wizardData.installSource, artifactRows.length, artifactPageSize])
+    setSelectedArtifact(row.artifact)
+    setWizardData((prev: any) => ({ ...prev, installSource: row.installSource }))
+  }
 
   const consistencyConclusion = consistencyTask?.consistency_passed === 1
     ? { color: 'success', text: '通过' }
@@ -3123,7 +3071,7 @@ const Burning: React.FC = () => {
             <Title level={4}>烧录安装管理</Title>
             <p className="client-page-subtitle">按向导创建烧录、安装与一致性验证任务</p>
           </div>
-          <ActionLinkButton className="ui-action-link-muted" onClick={() => { closeVersionMismatchDialog(false); setIsWizardOpen(false) }}>&lt;返回</ActionLinkButton>
+          <ActionLinkButton className="ui-action-link-muted" onClick={() => { closeVersionMismatchDialog(false); wizardOpenSequence.current += 1; setIsWizardOpen(false) }}>&lt;返回</ActionLinkButton>
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 24 }}>
@@ -3167,7 +3115,7 @@ const Burning: React.FC = () => {
                   <span style={{ color: '#666' }}>文件位置</span>
                   <Select
                     value={artifactLocationFilter}
-                    onChange={(value) => setArtifactLocationFilter(value)}
+                    onChange={(value) => { setArtifactPage(1); setArtifactLocationFilter(value) }}
                     style={{ width: 120 }}
                     options={[
                       { label: '全部', value: '全部' },
@@ -3181,22 +3129,25 @@ const Burning: React.FC = () => {
                     placeholder="请输入可执行文件名称"
                     style={{ width: 240 }}
                     value={artifactKeyword}
-                    onChange={(e) => setArtifactKeyword(e.target.value)}
+                    onChange={(e) => { setArtifactPage(1); setArtifactKeyword(e.target.value) }}
                   />
                 </Space>
               </div>
-              <Table 
+              {selectedRepository && !artifactRows.some((row) => row.value === selectedRepository.id) ? (
+                <div style={{ marginBottom: 8 }}>已选制品 {selectedRepository.name}</div>
+              ) : null}
+              <Table
                 columns={fileColumns} 
-                dataSource={artifactRows} 
+                dataSource={artifactRows}
+                loading={artifactLoading}
                 tableLayout="fixed"
                 scroll={{ x: 1020 }}
                 pagination={{
                   current: artifactPage,
                   pageSize: artifactPageSize,
-                  total: artifactRows.length,
+                  total: artifactTotal,
                   showSizeChanger: false,
                   onChange: (page, pageSize) => {
-                    artifactPageUserControlledRef.current = true
                     if (pageSize && pageSize !== artifactPageSize) {
                       setArtifactPageSize(pageSize)
                     }
@@ -3204,7 +3155,6 @@ const Burning: React.FC = () => {
                   },
                   showTotal: (t) =>
                     renderListPaginationTotal(t, artifactPageSize, (size) => {
-                      artifactPageUserControlledRef.current = true
                       setArtifactPage(1)
                       setArtifactPageSize(size)
                     }, {
@@ -3216,38 +3166,16 @@ const Burning: React.FC = () => {
                 locale={{ emptyText: '暂无可执行文件，请先同步 CodeArts 或下载到本地/服务器' }}
                 rowSelection={{
                   type: 'radio',
-                  selectedRowKeys: wizardData.software ? [wizardData.software] : [],
+                  selectedRowKeys: selectedRepository ? [selectedRepository.id] : [],
                   getCheckboxProps: (record: any) => ({
                     disabled: !record.selectable,
                   }),
                   onChange: (selectedRowKeys) => {
                     const selectedRow = artifactRows.find((item) => item.value === selectedRowKeys[0])
-                    if (selectedRow && !selectedRow.selectable) {
-                      message.warning('该制品仓库记录未维护版本号，暂不能用于创建烧录任务')
-                      return
-                    }
-                    artifactSelectionUserTouchedRef.current = true
-                    setWizardData((prev: any) => ({
-                      ...prev,
-                      software: selectedRowKeys[0],
-                      installSource: selectedRow?.installSource || prev.installSource || 'local',
-                    }))
+                    if (selectedRow) selectArtifact(selectedRow)
                   },
                 }}
-                onRow={(record) => ({
-                  onClick: () => {
-                    if (!record.selectable) {
-                      message.warning('该制品仓库记录未维护版本号，暂不能用于创建烧录任务')
-                      return
-                    }
-                    artifactSelectionUserTouchedRef.current = true
-                    setWizardData((prev: any) => ({
-                      ...prev,
-                      software: record.value,
-                      installSource: record.installSource || prev.installSource || 'local',
-                    }))
-                  }
-                })}
+                onRow={(record) => ({ onClick: () => selectArtifact(record) })}
               />
             </div>
             <div style={{ textAlign: 'right', marginTop: 24 }}>
