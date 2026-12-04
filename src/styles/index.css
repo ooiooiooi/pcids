@@ -20,6 +20,7 @@ body {
 
 :root {
   --pcids-brand-color: #4361ee;
+  --pcids-app-header-height: 56px;
   --space-xs: 8px;
   --space-sm: 12px;
   --space-md: 16px;
@@ -1712,6 +1713,125 @@ body {
   overflow: hidden;
 }
 
+.repository-download-card {
+  --download-accent: #4045d6;
+  max-width: 620px;
+  margin-bottom: 12px;
+  color: #334155;
+  font-size: 13px;
+}
+
+.repository-download-card.is-active {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #f5f7ff;
+}
+
+.repository-download-card.is-success {
+  --download-accent: #168454;
+}
+
+.repository-download-card.is-error {
+  --download-accent: #c13542;
+}
+
+.repository-download-header {
+  display: flex;
+  align-items: center;
+  min-height: 22px;
+  gap: 8px;
+}
+
+.repository-download-icon {
+  color: var(--download-accent);
+  flex: none;
+}
+
+.repository-download-title {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.repository-download-card:not(.is-active) .repository-download-title {
+  color: var(--download-accent);
+}
+
+.repository-download-file {
+  overflow: hidden;
+  color: #64748b;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repository-download-size {
+  margin-left: auto;
+  color: #64748b;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.repository-download-percent {
+  color: var(--download-accent);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.repository-download-dismiss {
+  display: grid;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  place-items: center;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #55627c;
+  cursor: pointer;
+}
+
+.repository-download-dismiss:hover,
+.repository-download-dismiss:focus-visible {
+  background: #eff2f7;
+  color: var(--download-accent);
+}
+
+.repository-download-track {
+  height: 3px;
+  margin-top: 5px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: #e0e6fa;
+}
+
+.repository-download-track > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--download-accent);
+  transition: width 220ms ease;
+}
+
+.repository-download-track > .is-indeterminate {
+  width: 34%;
+  animation: repository-download-progress 1.25s ease-in-out infinite;
+}
+
+@keyframes repository-download-progress {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .repository-download-track > .is-indeterminate {
+    animation: none;
+  }
+
+  .repository-download-track > span {
+    transition: none;
+  }
+}
+
 .repository-tree-spin {
   min-height: 0;
 }
@@ -2770,6 +2890,45 @@ body.pcids-license-viewport,
   outline: none;
 }
 
+.desktop-window-controls > .desktop-window-controls__maximize {
+  color: #1a1a1a;
+}
+
+.desktop-window-controls > .desktop-window-controls__maximize:hover,
+.desktop-window-controls > .desktop-window-controls__maximize:focus-visible {
+  background: #e5e5e5;
+}
+
+.desktop-window-controls > .desktop-window-controls__maximize:active {
+  background: #ccc;
+}
+
+.desktop-window-controls__maximize-icon {
+  position: relative;
+  box-sizing: border-box;
+  width: 10px;
+  height: 10px;
+  border: 1px solid currentColor;
+}
+
+.desktop-window-controls__maximize-icon.is-maximized {
+  width: 8px;
+  height: 8px;
+  transform: translate(-1px, 1px);
+}
+
+.desktop-window-controls__maximize-icon.is-maximized::after {
+  position: absolute;
+  top: -3px;
+  left: 1px;
+  box-sizing: border-box;
+  width: 8px;
+  height: 8px;
+  border: 1px solid currentColor;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 75% 100%, 75% 25%, 0 25%);
+  content: '';
+}
+
 .desktop-window-controls > .desktop-window-controls__close:hover,
 .desktop-window-controls > .desktop-window-controls__close:focus-visible {
   background: #c42b1c;
@@ -2846,6 +3005,16 @@ body.pcids-license-viewport,
   justify-content: center;
 }
 
+.pcids-page-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 48px 16px;
+  color: #475569;
+  font-size: 13px;
+}
+
 html,
 body,
 #root {
@@ -2865,9 +3034,9 @@ body {
 
 .app-header {
   min-width: var(--client-min-width);
-  height: 56px;
-  line-height: 56px;
-  flex: 0 0 56px;
+  height: var(--pcids-app-header-height);
+  line-height: var(--pcids-app-header-height);
+  flex: 0 0 var(--pcids-app-header-height);
   -webkit-app-region: drag;
 }
 
@@ -3116,6 +3285,7 @@ body {
 .burning-detail-drawer .ant-tabs-content,
 .burning-detail-drawer .ant-tabs-tabpane {
   overflow: hidden;
+  min-height: 0;
 }
 
 .burning-detail-drawer .ant-tabs,
@@ -3848,6 +4018,12 @@ body {
 .injection-full-width-radio-group .ant-radio-label {
   flex: 1;
   min-width: 0;
+}
+
+/* Drawers can overlap the draggable title bar in the desktop window. */
+.ant-drawer-mask,
+.ant-drawer-content-wrapper {
+  -webkit-app-region: no-drag;
 }
 
 .ant-drawer-content-wrapper {

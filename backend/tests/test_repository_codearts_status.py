@@ -1,13 +1,16 @@
 import asyncio
+import errno
 import unittest
+from urllib.error import URLError
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 
 from backend.routers.repositories import (
     _authenticate_codearts_download_config,
     _build_codearts_download_context_async,
+    _codearts_auth_error,
     _get_project_codearts_sync_config,
     get_codearts_config,
     get_codearts_status,
@@ -61,6 +64,29 @@ class RepositoryCodeartsStatusTests(unittest.TestCase):
 
         self.assertFalse(result["data"]["connected"])
         self.assertEqual(result["data"]["detail"], "无法连接 CodeArts")
+
+    def test_recovery_is_probed_again_and_status_is_not_cached(self):
+        config = {"region": "cn-cq-1", "base_url": "https://example.test"}
+        offline = HTTPException(status_code=502, detail="网络不可达")
+        with (
+            patch("backend.routers.repositories._build_codearts_download_context_async", side_effect=[offline, (config, "token")]),
+            patch("backend.routers.repositories._get_codearts_project_list", return_value=[]),
+        ):
+            first_response = Response()
+            second_response = Response()
+            first = asyncio.run(get_codearts_status("proj_test", Mock(), Mock(), first_response))
+            second = asyncio.run(get_codearts_status("proj_test", Mock(), Mock(), second_response))
+
+        self.assertFalse(first["data"]["connected"])
+        self.assertTrue(second["data"]["connected"])
+        self.assertEqual(first_response.headers["Cache-Control"], "no-store")
+        self.assertEqual(second_response.headers["Cache-Control"], "no-store")
+
+    def test_iam_unreachable_returns_a_network_message(self):
+        error = URLError(OSError(errno.EHOSTUNREACH, "network unreachable"))
+        status, message = _codearts_auth_error(error, "cn-cq-1")
+        self.assertEqual(status, 502)
+        self.assertIn("已连接内网", message)
 
     def test_config_response_does_not_expose_backend_devops_url(self):
         user = SimpleNamespace(id=1, username="admin")

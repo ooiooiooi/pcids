@@ -938,6 +938,7 @@ Copy-Item `
 | AL321 SN 为空 | 稳定序列只保存在 PnP/USB binding | 使用当前包重新扫描和绑定，日志必须能定位唯一实例 |
 | SSH 传输失败仍留下任务 | 旧流程在传输成功前创建任务 | 使用当前包；先验证服务器 IP、用户名、22 端口 |
 | CodeArts 显示同步 0 个文件 | 项目配置/API 路径或权限错误 | 新增后立即同步并核对实际文件数 |
+| CodeArts 同步报 `CERTIFICATE_VERIFY_FAILED` | 内网网关使用企业 CA，Python 未信任该证书链 | 向网关管理员获取根证书和中间证书，合并为 PEM 文件并配置 `repository_download.yaml` 的 `codearts_ca_bundle`；不要关闭 TLS 校验 |
 | 拉取中断后程序启动失败 | 同步/数据库写入时被中断 | 升级前完整备份 DB+WAL，不强杀写入过程 |
 | Quartus 已安装但仍走旧版本 | 同机多版本，自动搜索优先级不同 | 显式设置 `QUARTUS_PGM` 并打印 `--version` |
 | USB-Blaster II 出现两个设备 | JTAG 和 System Console 是两个正常接口 | 烧录选择 JTAG interface；两个接口都应 `Status=OK` |

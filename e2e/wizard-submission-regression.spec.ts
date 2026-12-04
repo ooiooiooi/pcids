@@ -28,9 +28,13 @@ for (const mismatch of [false, true]) {
       else if (pathname === '/api/burners') data = { code: 0, data: [burner], total: 1 }
       else if (pathname === '/api/scripts') data = { code: 0, data: [script], total: 1 }
       else if (pathname === '/api/scripts/1') data = { code: 0, data: script }
-      else if (pathname.includes('baseline')) data = { code: 0, data: { has_baseline: true, history_checksum: 'a'.repeat(64) } }
+      else if (pathname.includes('baseline')) data = { code: 0, data: { has_baseline: true, history_checksum: repo.sha256 } }
       else if (pathname === '/api/tasks/wizard/context') data = { code: 0, data: {} }
-      else if (pathname === '/api/tasks/preflight') data = { code: 0, data: { version_mismatch: mismatch, can_override: true, override_token: 'confirmation-token', baseline: 'a'.repeat(64), sha256: repo.sha256, integrity_passed: true } }
+      else if (pathname === '/api/tasks/preflight') data = { code: 0, data: {
+        version_mismatch: mismatch, can_override: true, override_token: 'confirmation-token',
+        baseline: repo.sha256, sha256: repo.sha256, integrity_passed: true,
+        history_version: mismatch ? '0.9' : repo.version, current_version: repo.version,
+      } }
       else if (pathname === '/api/tasks' && request.method() === 'POST') {
         submissions.push(request.postDataJSON())
         data = { code: 0, data: { id: 9, task_no: 'TEST9', auto_executed: false } }
@@ -54,6 +58,8 @@ for (const mismatch of [false, true]) {
     if (mismatch) {
       const dialog = page.getByRole('dialog', { name: '强制覆盖确认' })
       await expect(dialog).toBeVisible()
+      await expect(dialog.getByText('上次烧录版本：0.9', { exact: true })).toBeVisible()
+      await expect(dialog.getByText(`当前版本：${repo.version}`, { exact: true })).toBeVisible()
       expect(submissions).toHaveLength(0)
       await dialog.getByRole('button', { name: /^取\s*消$/ }).click()
       await expect(dialog).toBeHidden()
@@ -74,6 +80,63 @@ for (const mismatch of [false, true]) {
     expect(pageErrors).toEqual([])
   })
 }
+
+test('refreshing burner status keeps the selected device when it becomes unavailable', async ({ page }) => {
+  const alternate = { ...burner, id: 2, name: '备用设备' }
+  let refreshed = false
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url())
+    let data: unknown = []
+    if (url.pathname === '/api/repositories') data = [repo]
+    if (url.pathname === '/api/products') data = [board]
+    if (url.pathname === '/api/scripts') data = [script]
+    if (url.pathname === '/api/scripts/1') data = script
+    if (url.pathname === '/api/burners') {
+      data = refreshed ? [{ ...burner, status: 1 }, alternate] : [burner, { ...alternate, status: 1 }]
+    }
+    await route.fulfill({ json: { code: 0, data, total: Array.isArray(data) ? data.length : 0 } })
+  })
+  await page.goto('/e2e/fixtures/burning-regression.html')
+  await page.getByRole('button', { name: '创建任务' }).click()
+  await expect(page.getByRole('cell', { name: repo.name, exact: true })).toBeVisible()
+  await page.getByRole('button', { name: /下一步/ }).click()
+  await page.getByRole('row').filter({ hasText: board.name }).getByRole('radio').check()
+  await page.getByRole('button', { name: /下一步/ }).click()
+  const selection = page.locator('.ant-select-selection-item').filter({ hasText: burner.name })
+  await expect(selection).toBeVisible()
+  await expect(page.getByText(/空闲 1 个，占用 0 个，离线 1 个/)).toBeVisible()
+  refreshed = true
+  await page.getByRole('button', { name: /刷新状态/ }).click()
+  await expect(page.getByText('当前选择的设备离线，请切换为在线设备')).toBeVisible()
+  await expect(selection).toBeVisible()
+})
+
+test('the selected artifact picks up a version change on a refreshed list', async ({ page }) => {
+  let version = '1.0.0'
+  let baselineChecks = 0
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    let data: unknown = []
+    if (path === '/api/repositories') data = [{ ...repo, version, file_detail: { version: '1.0.0' } }]
+    if (path === '/api/tasks/version-baseline') {
+      baselineChecks += 1
+      data = { has_baseline: false }
+    }
+    await route.fulfill({ json: { code: 0, data } })
+  })
+  await page.goto('/e2e/fixtures/burning-regression.html')
+  await page.getByRole('button', { name: '创建任务' }).click()
+  const row = page.getByRole('row').filter({ hasText: repo.name })
+  await expect(row.getByRole('cell', { name: '1.0.0', exact: true })).toBeVisible()
+  await expect(row.getByRole('radio')).toBeChecked()
+  await expect.poll(() => baselineChecks).toBe(1)
+
+  version = '2.0.0'
+  await page.getByPlaceholder('请输入可执行文件名称').fill('回归固件')
+  await expect(row.getByRole('cell', { name: '2.0.0', exact: true })).toBeVisible()
+  await expect(row.getByRole('radio')).toBeChecked()
+  await expect.poll(() => baselineChecks).toBe(2)
+})
 
 test('device page removes the type filter and new SD reader option', async ({ page }) => {
   await page.route('**/api/**', route => route.fulfill({ json: { code: 0, data: [], total: 0 } }))

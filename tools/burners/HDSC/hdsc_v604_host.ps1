@@ -48,19 +48,44 @@ try {
 
   $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $VendorExe))
   $writerType = $assembly.GetType('HdscCcidIsp.HdWriter', $true)
+  $pcscType = $assembly.GetType('HdscCcidIsp.HdPcsc', $true)
   $writerFlags = [Reflection.BindingFlags]'InvokeMethod,Static,Public'
   $writerFields = [Reflection.BindingFlags]'Static,Public,NonPublic'
-  $connected = $writerType.InvokeMember('Connect', $writerFlags, $null, $null, @($Reader))
-  if (-not $connected) {
-    $writerError = $writerType.GetField('gErrMsg', $writerFields).GetValue($null)
-    throw ("Unable to connect HDSC CCID Writer: {0}" -f $writerError)
-  }
 
   try {
-    $firmware = $writerType.InvokeMember('GetFirewareVer', $writerFlags, $null, $null, @())
+    try {
+      # HdWriter.Connect also reads offline programming counters. V6.04 can
+      # throw on a short counter response before an online ISP session starts.
+      $connectedReader = $pcscType.InvokeMember('ConnectPcscReader', $writerFlags, $null, $null, @($Reader))
+      if ($connectedReader -ne $Reader) {
+        throw 'The selected PC/SC reader could not be opened.'
+      }
+      $null = $pcscType.InvokeMember('insert', $writerFlags, $null, $null, @())
+      $firmware = $writerType.InvokeMember('GetFirewareVer', $writerFlags, $null, $null, @())
+      $writerStatus = $writerType.GetField('gState', $writerFields).GetValue($null)
+      if ($writerStatus -ne '9000' -or [string]::IsNullOrWhiteSpace($firmware)) {
+        $writerError = $writerType.GetField('gErrMsg', $writerFields).GetValue($null)
+        throw ("No valid firmware version response from the writer. {0}" -f $writerError).TrimEnd()
+      }
+      $writerType.GetField('WriterName', $writerFields).SetValue($null, $connectedReader)
+      $writerType.GetField('WriterFirewareVer', $writerFields).SetValue($null, $firmware)
+      $writerType.GetField('ConnectFlag', $writerFields).SetValue($null, $true)
+    }
+    catch {
+      throw "Unable to establish HDSC CCID communication with '$Reader': $($_.Exception.GetBaseException().Message)"
+    }
+
     if ($Command -eq 'preflight') {
       Write-Result $true ([pscustomobject]@{ reader = $Reader; firmware = $firmware; vendor_exe = $VendorExe })
       exit 0
+    }
+
+    function Invoke-WriterPower([string]$MethodName) {
+      $null = $writerType.InvokeMember($MethodName, $writerFlags, $null, $null, @())
+      if ($writerType.GetField('gState', $writerFields).GetValue($null) -ne '9000') {
+        $writerError = $writerType.GetField('gErrMsg', $writerFields).GetValue($null)
+        throw ("HDSC CCID writer $MethodName failed. {0}" -f $writerError).TrimEnd()
+      }
     }
 
     if ([string]::IsNullOrWhiteSpace($TargetChip) -or [string]::IsNullOrWhiteSpace($FirmwarePath)) {
@@ -204,9 +229,9 @@ try {
       # Always create a real power edge: a previous failed operation may
       # have left VCC enabled, in which case another PowerOn command alone
       # cannot make the target sample BOOT and enter ISP again.
-      $null = $writerType.InvokeMember('PowerOff', $writerFlags, $null, $null, @())
+      Invoke-WriterPower 'PowerOff'
       Start-Sleep -Milliseconds 500
-      $null = $writerType.InvokeMember('PowerOn_3V3', $writerFlags, $null, $null, @())
+      Invoke-WriterPower 'PowerOn_3V3'
       $steps.power = 'off -> 3.3V on'
 
       # HC32L130/L006 does not enter the UART ISP directly.  The official
@@ -287,9 +312,9 @@ try {
       $steps.exit = 'executed'
       $ispActive = $false
       if ($CompletionAction -in @('reset-run', 'run')) {
-        $null = $writerType.InvokeMember('PowerOff', $writerFlags, $null, $null, @())
+        Invoke-WriterPower 'PowerOff'
         Start-Sleep -Milliseconds 500
-        $null = $writerType.InvokeMember('PowerOn_3V3', $writerFlags, $null, $null, @())
+        Invoke-WriterPower 'PowerOn_3V3'
         $steps.run = [pscustomobject]@{
           executed = $true
           method = 'writer 3.3V power cycle'
@@ -312,7 +337,7 @@ try {
       }
       if (-not $operationSucceeded) {
         try {
-          $null = $writerType.InvokeMember('PowerOff', $writerFlags, $null, $null, @())
+          Invoke-WriterPower 'PowerOff'
         }
         catch {
           # Preserve the original target/programming error.

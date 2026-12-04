@@ -762,6 +762,16 @@ def _burner_node_key(burner: Burner) -> str:
     return agent_url or host_address or "local"
 
 
+_BENCHMARK_NODE_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def _is_benchmark_node_address(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address) in _BENCHMARK_NODE_NETWORK
+    except ValueError:
+        return False
+
+
 def _get_service_node_addresses() -> set[str]:
     addresses = {"127.0.0.1", "::1", "localhost"}
     try:
@@ -778,7 +788,7 @@ def _get_service_node_addresses() -> set[str]:
             addresses.add(sock.getsockname()[0])
     except Exception:
         pass
-    return {item for item in addresses if item}
+    return {item for item in addresses if item and not _is_benchmark_node_address(item)}
 
 
 def _get_service_node_address() -> str:
@@ -809,7 +819,7 @@ def _get_service_node_address() -> str:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.connect(("8.8.8.8", 80))
             route_address = str(sock.getsockname()[0] or "").strip()
-            if route_address and route_address != "127.0.0.1":
+            if route_address and route_address != "127.0.0.1" and not _is_benchmark_node_address(route_address):
                 # A proxy/VPN adapter may own the default route. Only prefer
                 # it when it is also exposed by a physical active interface.
                 physical_addresses: set[str] = set()
@@ -856,6 +866,8 @@ def _get_service_node_address() -> str:
                 if item.family == socket.AF_INET
                 and item.address
                 and not ipaddress.ip_address(item.address).is_loopback
+                and not ipaddress.ip_address(item.address).is_link_local
+                and not _is_benchmark_node_address(item.address)
             })
             if physical_ipv4:
                 return physical_ipv4[0]
@@ -974,7 +986,22 @@ def _is_burner_owned_by_service_node(burner: Burner) -> bool:
     if not host_address:
         # Legacy local/server rows did not persist host_address.
         return True
-    return _is_same_node_address(host_address, _get_service_node_address())
+    if _is_same_node_address(host_address, _get_service_node_address()):
+        return True
+    host_name = str(getattr(burner, "host_name", None) or "").strip().casefold()
+    return bool(host_name) and _is_local_burner_owner(burner) and host_name == socket.gethostname().casefold()
+
+
+def _has_legacy_local_usb_binding(burner: Burner) -> bool:
+    host_address = str(getattr(burner, "host_address", None) or "").strip()
+    return (
+        _is_benchmark_node_address(host_address)
+        and _is_local_burner_owner(burner)
+        and not str(getattr(burner, "host_name", None) or "").strip()
+        and int(getattr(burner, "strategy", 1) or 1) == 1
+        and bool(_normalize_binding_sn(getattr(burner, "sn", None)))
+        and bool(_burner_usb_binding(burner).get("pnp_device_id"))
+    )
 
 
 def _is_local_candidate_node(candidate: dict) -> bool:
@@ -1013,6 +1040,10 @@ def _ensure_burner_owner_node(payload: dict) -> dict:
     next_payload["host_type"] = host_type
     if not str(next_payload.get("host_address") or "").strip():
         next_payload["host_address"] = _get_service_node_address()
+    if not str(next_payload.get("host_name") or "").strip() and _is_same_node_address(
+        next_payload["host_address"], _get_service_node_address()
+    ):
+        next_payload["host_name"] = socket.gethostname()
     return next_payload
 
 
@@ -1609,6 +1640,7 @@ def _discover_local_candidates(refresh_hardware: bool = False) -> list[dict]:
         _refresh_windows_pnp_state()
     by_id: dict[str, dict] = {}
     host_address = _get_service_node_address()
+    host_name = socket.gethostname()
     usb_devices = _probe_usb_devices(force_refresh=refresh_hardware)
     has_generic_dap = any(
         "dap" in " ".join(
@@ -1622,6 +1654,7 @@ def _discover_local_candidates(refresh_hardware: bool = False) -> list[dict]:
         for candidate in _build_discovery_candidates(
             item,
             agent_url=None,
+            host_name=host_name,
             host_address=host_address,
             usb_devices=usb_devices,
             pyocd_probes=pyocd_probes,
@@ -2615,7 +2648,8 @@ def _compute_burner_runtime_status(burner: Burner, occupied_burner_ids: set[int]
             )
             # #endregion
             return 1
-    if not self_agent and not _is_burner_owned_by_service_node(burner):
+    legacy_local_binding = _has_legacy_local_usb_binding(burner)
+    if not self_agent and not legacy_local_binding and not _is_burner_owned_by_service_node(burner):
         return 1
     try:
         burner_strategy = int(getattr(burner, "strategy", 1) or 1)
@@ -2646,7 +2680,14 @@ def _compute_burner_runtime_status(burner: Burner, occupied_burner_ids: set[int]
         )
         # #endregion
         raise
-    return 0 if scanned and scanned.get("online") else 1
+    if not scanned or not scanned.get("online"):
+        return 1
+    if legacy_local_binding and not (
+        _normalize_binding_sn(scanned.get("sn")) == _normalize_binding_sn(burner.sn)
+        and _usb_bindings_match_device_identity(_burner_usb_binding(burner), scanned.get("usb_binding"))
+    ):
+        return 1
+    return 0
 
 
 def _safe_compute_burner_runtime_status(
@@ -2685,7 +2726,7 @@ async def _compute_burner_runtime_statuses(
                 _is_agent_url_for_service_node(getattr(burner, "agent_url", None))
                 or (
                     not str(getattr(burner, "agent_url", None) or "").strip()
-                    and _is_burner_owned_by_service_node(burner)
+                    and (_is_burner_owned_by_service_node(burner) or _has_legacy_local_usb_binding(burner))
                 )
             )
             for burner in burners
@@ -3258,6 +3299,11 @@ async def get_burners(
             stored_status = int(getattr(burner, "status", 1) or 0)
             if stored_status != runtime_status:
                 burner.status = runtime_status
+                changed = True
+            if runtime_status == 0 and _has_legacy_local_usb_binding(burner):
+                # Only an exact local USB match can migrate a legacy proxy address.
+                burner.host_address = _get_service_node_address()
+                burner.host_name = socket.gethostname()
                 changed = True
         if changed:
             db.commit()

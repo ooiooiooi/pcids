@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ from backend.routers.tasks import (
     _run_subprocess_command,
     _script_output_failure_reason,
     _should_restore_burner_environment,
+    _should_stream_local_script_output,
 )
 from backend.utils.burner_automation import build_system_script_content
 
@@ -95,6 +97,40 @@ class TaskSubprocessStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("err-line", stderr)
         self.assertTrue(any(name == "stdout" and "out-line" in text for name, text in chunks))
         self.assertTrue(any(name == "stderr" and "err-line" in text for name, text in chunks))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows batch behavior")
+    async def test_al321_batch_reaches_live_log_callback_before_exit(self):
+        flash_script_name = "al321_fpga_mcu_flash"
+        line = "SF: 65536 bytes at 0x1c0000 Read: OK"
+        reported = asyncio.Event()
+
+        async def on_output(_stream_name, text):
+            if line in text:
+                reported.set()
+
+        with tempfile.TemporaryDirectory() as directory:
+            helper = Path(directory) / "wait_for_test.py"
+            release = Path(directory) / "release"
+            helper.write_text(
+                "import os, time\nfrom pathlib import Path\n"
+                "while not Path(os.environ['PCIDS_TEST_RELEASE']).exists():\n    time.sleep(0.05)\n",
+                encoding="utf-8",
+            )
+            script = f'@echo off\necho {line}\n"%PCIDS_TEST_PYTHON%" "%PCIDS_TEST_HELPER%"\n'
+            env = {"PCIDS_TEST_PYTHON": sys.executable, "PCIDS_TEST_HELPER": helper, "PCIDS_TEST_RELEASE": release}
+            callback = on_output if _should_stream_local_script_output(flash_script_name, "bat", True) else None
+            with patch("backend.routers.tasks.ensure_burner_environment", return_value=""):
+                execution = asyncio.create_task(_execute_script_content_locally(
+                    script, "bat", env, 15, flash_script_name, output_callback=callback,
+                ))
+                try:
+                    await asyncio.wait_for(reported.wait(), timeout=5)
+                    self.assertFalse(execution.done())
+                finally:
+                    release.touch()
+                    success, log, reason = await execution
+                self.assertTrue(success, reason)
+                self.assertIn(line, log)
 
     async def test_timeout_keeps_captured_stdout_and_stderr_for_task_log(self):
         ok, stdout, stderr, reason = await _run_subprocess_command(

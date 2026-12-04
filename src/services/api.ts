@@ -350,7 +350,7 @@ export const businessSyncApi = {
 
 // 制品仓库服务
 export const repositoryApi = {
-  getList: (params?: { page?: number; page_size?: number; keyword?: string; _ts?: number; project_key?: string; artifact_location?: string }) =>
+  getList: (params?: { page?: number; page_size?: number; keyword?: string; _ts?: number; project_key?: string; artifact_location?: string; focus_id?: number }) =>
     request.get('/repositories', { params }),
   create: (data: { name: string; repo_id?: string; tenant?: string; description?: string; version?: string; file_url?: string; size?: number; md5?: string; sha256?: string; project_key?: string }) =>
     request.post('/repositories', data),
@@ -369,7 +369,8 @@ export const repositoryApi = {
   },
   getTree: (params?: { mode?: 'online' | 'offline' }) => request.get('/repositories/tree', { params }),
   getCodeartsConfig: (params?: { project_key?: string }) => request.get('/repositories/codearts/config', { params }),
-  getCodeartsStatus: (params?: { project_key?: string }) => request.get('/repositories/codearts/status', { params }),
+  getCodeartsStatus: (params?: { project_key?: string }, signal?: AbortSignal) =>
+    request.get('/repositories/codearts/status', { params, signal, skipAutoErrorMessage: true, suppressBackendServiceError: true } as any),
   getCodeartsAutoSyncStatus: (params: { project_key: string }) =>
     request.get('/repositories/codearts/auto-sync/status', { params, skipAutoErrorMessage: true, suppressBackendServiceError: true } as any),
   triggerCodeartsAutoSync: (data: { project_key: string; trigger_source?: string }) =>
@@ -385,8 +386,15 @@ export const repositoryApi = {
   } as any),
   importCodeartsArtifact: (data: { project_id: string; package_id: string; version_id: string; repo_id?: string; download_uri?: string; name?: string; version?: string; description?: string }) =>
     request.post('/repositories/codearts/import', data),
-  downloadCodeartsArtifactToServer: (data: { project_id: string; download_uri: string; name?: string; id?: number; target?: 'server' | 'local' }) =>
-    request.post('/repositories/codearts/download/server', data, { skipAutoErrorMessage: true } as any),
+  downloadCodeartsArtifactToServer: (data: { project_id: string; download_uri: string; name?: string; id?: number; target?: 'server' | 'local'; progress_id?: string }) =>
+    request.post('/repositories/codearts/download/server', data, {
+      skipAutoErrorMessage: true,
+      timeout: (data.target === 'local' ? 31 : 36) * 60 * 1000,
+    } as any),
+  getDownloadProgress: (id: string, signal: AbortSignal) =>
+    request.get(`/repositories/codearts/download/progress/${id}`, {
+      signal, timeout: 3000, skipAutoErrorMessage: true, suppressBackendServiceError: true,
+    } as any),
   downloadCodeartsArtifactToLocal: (params: { project_id: string; download_uri: string; name?: string; id?: number }) =>
     request.get('/repositories/codearts/download/local', { params, responseType: 'blob' }),
   downloadLocalRepositoryFile: (id: number) =>
@@ -449,8 +457,8 @@ export const protocolTestApi = {
   getById: (id: number) => request.get(`/protocol-tests/${id}`),
   connect: (data: { target: string; protocol: string; config?: Record<string, any> }) =>
     request.post('/protocol-tests/connect', data),
-  scanChannel: (data: { target?: string; protocol: string; config?: Record<string, any> }) =>
-    request.post('/protocol-tests/channel/scan', data),
+  scanChannel: (data: { protocol: string; config?: Record<string, any> }, signal?: AbortSignal) =>
+    request.post('/protocol-tests/channel/scan', data, { signal, skipAutoErrorMessage: true } as any),
   connectChannel: (data: { target: string; protocol: string; config?: Record<string, any> }) =>
     request.post('/protocol-tests/channel/connect', data),
   disconnect: (sessionId: number) =>

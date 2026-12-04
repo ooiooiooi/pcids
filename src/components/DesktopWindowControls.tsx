@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { BorderOutlined, CloseOutlined, MinusOutlined, SwitcherOutlined } from '@ant-design/icons'
+import { CloseOutlined, MinusOutlined } from '@ant-design/icons'
 
 const DesktopWindowControls: React.FC = () => {
   const windowControls = window.electronAPI?.windowControls
@@ -28,6 +28,7 @@ const DesktopWindowControls: React.FC = () => {
   const handleToggleMaximize = async () => {
     setIsMaximized(await windowControls.toggleMaximize())
   }
+  const maximizeLabel = isMaximized ? '向下还原' : '最大化'
 
   return (
     <div className="desktop-window-controls" aria-label="窗口控制">
@@ -36,11 +37,15 @@ const DesktopWindowControls: React.FC = () => {
       </button>
       <button
         type="button"
-        title={isMaximized ? '还原' : '最大化'}
-        aria-label={isMaximized ? '还原' : '最大化'}
+        className="desktop-window-controls__maximize"
+        title={maximizeLabel}
+        aria-label={maximizeLabel}
         onClick={() => void handleToggleMaximize()}
       >
-        {isMaximized ? <SwitcherOutlined /> : <BorderOutlined />}
+        <span
+          aria-hidden="true"
+          className={`desktop-window-controls__maximize-icon${isMaximized ? ' is-maximized' : ''}`}
+        />
       </button>
       <button type="button" className="desktop-window-controls__close" title="关闭" aria-label="关闭" onClick={windowControls.close}>
         <CloseOutlined />

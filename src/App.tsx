@@ -1,5 +1,5 @@
-import { useLocation, useNavigate } from 'react-router-dom'
-import React, { useState, useEffect, useMemo } from 'react'
+import { Outlet, useLocation, useNavigate } from 'react-router-dom'
+import React, { Suspense, useState, useEffect, useMemo } from 'react'
 import { Layout, Menu, Badge, Drawer, Modal, Tabs, Form, Input, Button, Upload, App as AntdApp, Alert, List, Spin, Dropdown, ConfigProvider } from 'antd'
 import type { MenuProps } from 'antd'
 import {
@@ -17,20 +17,8 @@ import { formatDateTime, getDateTimeSortValue } from './utils/dateTime'
 import { UserAvatar } from './components/UserIdentity'
 import EllipsisText from './components/EllipsisText'
 import DesktopWindowControls from './components/DesktopWindowControls'
-import Workbench from './pages/Workbench'
-import Repository from './pages/Repository'
-import Burning from './pages/Burning'
-import Injection from './pages/Injection'
-import Protocol from './pages/Protocol'
-import Record from './pages/Record'
-import Product from './pages/Product'
-import Burner from './pages/Burner'
-import Script from './pages/Script'
-import LoginLog from './pages/LoginLog'
-import OperationLog from './pages/OperationLog'
-import User from './pages/User'
+import PageLoading from './components/PageLoading'
 import SoftwareLogo from './assets/images/software-logo.svg'
-import Role from './pages/Role'
 
 const { Header, Sider, Content } = Layout
 
@@ -472,17 +460,12 @@ function normalizeRoutePath(path?: string) {
   return nextPath === '/' ? '/workbench' : nextPath
 }
 
-function readCurrentRoutePath() {
-  if (typeof window === 'undefined') return '/workbench'
-  return normalizeRoutePath(window.location.hash || window.location.pathname || '/workbench')
-}
-
 const App: React.FC = () => {
   const { message } = AntdApp.useApp()
   const [avatarError, setAvatarError] = useState('')
   const navigate = useNavigate()
   const location = useLocation()
-  const [activePath, setActivePath] = useState(readCurrentRoutePath)
+  const activePath = normalizeRoutePath(location.pathname)
   const [collapsed, setCollapsed] = useState(false)
   const [selectedKey, setSelectedKey] = useState('/workbench')
   const [openKeys, setOpenKeys] = useState<string[]>([])
@@ -788,19 +771,9 @@ const App: React.FC = () => {
     }
   }, [infoForm, isProfileOpen, profileTab, pwdForm, userInfo])
 
-  useEffect(() => {
-    setActivePath(normalizeRoutePath(location.pathname))
-  }, [location.pathname])
-
-  useEffect(() => {
-    const syncActivePath = () => setActivePath(readCurrentRoutePath())
-    window.addEventListener('hashchange', syncActivePath)
-    return () => window.removeEventListener('hashchange', syncActivePath)
-  }, [])
-
   // Handle default route and access control based on menuItems
   useEffect(() => {
-    if (isInitializing || menuItems.length === 0) return
+    if (isInitializing) return
 
     const getAccessiblePaths = (items: any[]): string[] => {
       let paths: string[] = []
@@ -817,24 +790,16 @@ const App: React.FC = () => {
     }
 
     const validPaths = getAccessiblePaths(menuItems)
-    let targetPath = normalizeRoutePath(activePath)
+    let targetPath = activePath
 
     if (validPaths.length > 0 && !validPaths.includes(targetPath)) {
       targetPath = validPaths[0]
       navigate(targetPath, { replace: true })
-      setActivePath(targetPath)
     }
 
     setSelectedKey(targetPath)
     setOpenKeys(menuAncestorMap.get(targetPath) || [])
   }, [isInitializing, menuItems, menuAncestorMap, navigate, activePath])
-
-  useEffect(() => {
-    if (isInitializing) return
-    const nextPath = normalizeRoutePath(activePath)
-    setSelectedKey(nextPath)
-    setOpenKeys(menuAncestorMap.get(nextPath) || [])
-  }, [isInitializing, activePath, menuAncestorMap])
 
   useEffect(() => {
     if (!isMessageOpen) return
@@ -847,9 +812,7 @@ const App: React.FC = () => {
 
     setSelectedKey(nextPath)
     setOpenKeys(menuAncestorMap.get(nextPath) || [])
-    setActivePath(nextPath)
-
-    navigate(nextPath)
+    if (nextPath !== activePath) navigate(nextPath)
   }
 
   const handleLogout = async () => {
@@ -1003,39 +966,6 @@ const App: React.FC = () => {
       </List.Item>
     )
   }
-
-  const currentPage = useMemo(() => {
-    switch (activePath) {
-      case '/workbench':
-        return <Workbench onOpenMessage={() => setIsMessageOpen(true)} />
-      case '/repository':
-        return <Repository />
-      case '/burning':
-        return <Burning />
-      case '/injection':
-        return <Injection />
-      case '/protocol':
-        return <Protocol />
-      case '/record':
-        return <Record />
-      case '/product':
-        return <Product />
-      case '/burner':
-        return <Burner />
-      case '/script':
-        return <Script />
-      case '/log/login':
-        return <LoginLog />
-      case '/log/operation':
-        return <OperationLog />
-      case '/user':
-        return <User />
-      case '/role':
-        return <Role />
-      default:
-        return <Workbench onOpenMessage={() => setIsMessageOpen(true)} />
-    }
-  }, [activePath])
 
   const profileModalContent = (
     <div style={{ display: 'flex', height: 400 }}>
@@ -1290,7 +1220,9 @@ const App: React.FC = () => {
             }}
           >
             <div key={activePath} style={{ minWidth: 0, minHeight: '100%' }}>
-              {currentPage}
+              <Suspense fallback={<PageLoading />}>
+                <Outlet context={{ openMessage: () => setIsMessageOpen(true) }} />
+              </Suspense>
             </div>
           </Content>
         </Layout>

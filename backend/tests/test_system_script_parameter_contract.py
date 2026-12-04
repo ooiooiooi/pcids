@@ -261,6 +261,22 @@ class SystemScriptParameterContractTests(unittest.TestCase):
                 self.assertIn("UART", product["burn_interface"])
                 self.assertIn("以太网", product["interface"])
 
+    def test_tested_board_models_are_seeded_with_their_burning_scripts(self):
+        products_by_name = {item["name"]: item for item in DEFAULT_PRODUCT_CATALOG}
+        validated_boards = (
+            ("HDSC MCU开发板", "HC32L130J8TA", ["hdsc_ccid_arm_mcu_flash"]),
+            ("STM32F103C8T6开发板1", "STM32F103C8T6", [
+                "jlink_v4_arm_mcu_flash", "pwlink_v2_arm_mcu_flash", "gdlink_arm_mcu_flash",
+            ]),
+            ("STM32F107VCT6", "STM32F107VCT6", ["pwlink_v2_arm_mcu_flash"]),
+        )
+        for name, model, scripts in validated_boards:
+            with self.subTest(board=name):
+                self.assertEqual(products_by_name[name]["chip_model"], model)
+                self.assertIn("SWD", products_by_name[name]["burn_interface"])
+                for script in scripts:
+                    self.assertIn(name, SYSTEM_SCRIPT_BINDINGS[script]["associated_board"].split(","))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -680,6 +680,33 @@ class RepositoryPeerStateProtocolTests(unittest.TestCase):
         self.assertEqual(state.origin_change_uuid, "change-02")
         self.assertEqual(self.db.query(Repository).one().name, "BOOT-v2.bin")
 
+    def test_multiple_push_receipts_for_one_artifact_apply_the_latest_state(self):
+        changes = [
+            self._upsert_change(),
+            self._upsert_change("change-02", parent_change_uuid="change-01", name="BOOT-v2.bin"),
+            self._upsert_change("change-03", parent_change_uuid="change-02", name="BOOT-v2.bin"),
+        ]
+        self.db.add_all([
+            RepositorySyncChange(
+                change_uuid=change["change_uuid"], project_key=self.project_key,
+                repo_sync_uuid=change["sync_uuid"], change_type="upsert", status="pending",
+            )
+            for change in changes
+        ])
+        self.db.commit()
+        result = self._apply("workstation-01", changes)
+
+        counts = repositories_module._mark_repository_push_results(
+            self.db, project_key=self.project_key,
+            results=list(reversed(result["results"])), fallback_user_id=None,
+        )
+        self.db.commit()
+
+        self.assertEqual(counts, (3, 0, 0))
+        self.assertEqual(self.db.query(RepositorySyncChange).filter_by(status="synced").count(), 3)
+        self.assertEqual(self.db.query(RepositorySyncState).one().revision, 2)
+        self.assertEqual(self.db.query(Repository).one().name, "BOOT-v2.bin")
+
     def test_changed_server_instance_forces_zero_based_local_bootstrap(self):
         self.db.add(
             Repository(

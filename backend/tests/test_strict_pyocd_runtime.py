@@ -12,6 +12,7 @@ from backend.utils.burner_automation import _pyocd_preflight_helper_source, buil
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BUNDLED_PYOCD_ROOT = PROJECT_ROOT / "tools" / "burners" / "SWD_Downloader" / "pyocd-runtime"
+STM32F1_PACK = PROJECT_ROOT / "backend" / "config" / "pyocd-packs" / "Keil.STM32F1xx_DFP.2.4.1.pack"
 
 
 @unittest.skipUnless(os.name == "nt", "Windows batch runtime tests require cmd.exe")
@@ -180,6 +181,42 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, output)
             self.assertIn('preflight --target-chip "STM32F107VCT6"', output)
             self.assertIn("pyOCD runtime version: 0.44.1", output)
+            self.assertIn("未发现指定 probe", output)
+            self.assertNotIn("不支持的 pyOCD target", output)
+
+    @unittest.skipUnless(STM32F1_PACK.is_file(), "Offline STM32F1 device pack is prepared by the backend build")
+    def test_pwlink_resolves_stm32f103c8t6_with_the_offline_pack(self):
+        with tempfile.TemporaryDirectory() as temp_name:
+            temp_dir = Path(temp_name)
+            helper_path = self._write_preflight_helper(temp_dir)
+            env = {"PCIDS_PYOCD_STM32F1_PACK": str(STM32F1_PACK)}
+            argv = [str(self.python_exe), str(helper_path), "preflight", "--target-chip", "STM32F103C8T6",
+                    "--probe-unique-id", "NO_SUCH_PROBE_001"]
+            result = self._run_process(argv, cwd=temp_dir, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["resolved_target"], "stm32f103c8")
+            self.assertTrue(payload["target"]["use_stm32f1_pack"])
+
+            missing_pack = self._run_process(argv, cwd=temp_dir, env={"PCIDS_PYOCD_STM32F1_PACK": ""})
+            self.assertEqual(missing_pack.returncode, 0, missing_pack.stdout + missing_pack.stderr)
+            self.assertFalse(json.loads(missing_pack.stdout)["target_supported"])
+
+            script_path = self._write_batch_script(temp_dir, "pwlink_v2_arm_mcu_flash", "PWLINK2")
+            firmware_path = temp_dir / "firmware.hex"
+            firmware_path.write_text(":00000001FF\n", encoding="utf-8")
+            batch = self._run_batch(script_path, {
+                **env,
+                "PYOCD_EXE": str(self.pyocd_exe),
+                "PYOCD_PYTHON": str(self.python_exe),
+                "TASK_ID": "runtime-pwlink-stm32f103c8",
+                "FIRMWARE_PATH": str(firmware_path),
+                "TARGET_CHIP": "STM32F103C8T6",
+                "BURNER_SN": "NO_SUCH_PROBE_001",
+                "INTERFACE_TYPE": "SWD",
+            }, temp_dir)
+            output = batch.stdout + batch.stderr
+            self.assertEqual(batch.returncode, 2, output)
             self.assertIn("未发现指定 probe", output)
             self.assertNotIn("不支持的 pyOCD target", output)
 

@@ -547,6 +547,13 @@ def validate_script_execution_config(
 
     script_name = str(getattr(resolved_script, "name", None) or "").strip()
     _validate_strict_swd_script_config(normalized, script_name, artifact_name)
+    if script_name == "hdsc_ccid_arm_mcu_flash":
+        target_chip = str(normalized.get("target_chip") or normalized.get("chip_model") or "")
+        if "".join(target_chip.lower().split()) in {"", "hdscmcu", "hdscmcu开发板"}:
+            raise HTTPException(
+                status_code=400,
+                detail="HDSC CCID 需要具体芯片型号。请在产品管理中填写板卡的实际芯片型号，例如 HC32L130J8TA。",
+            )
     if getattr(resolved_script, "is_system", 0):
         if default_config.get("write_verify_fixed") and script_name != "jlink_v4_arm_mcu_flash":
             normalized["write_verify"] = True

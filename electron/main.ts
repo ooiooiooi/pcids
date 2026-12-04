@@ -764,6 +764,9 @@ async function createWindow() {
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show()
   })
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    recordBackendOutput(`[desktop] renderer exited reason=${details.reason} code=${details.exitCode}`)
+  })
   await mainWindow.loadURL(getStartupPageUrl())
 
   try {
@@ -858,6 +861,7 @@ app.on('window-all-closed', () => {
 })
 
 app.on('will-quit', () => {
+  recordBackendOutput('[desktop] application quitting')
   isQuitting = true
   if (pythonProcess) {
     pythonProcess.kill()

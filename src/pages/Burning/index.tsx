@@ -1,4 +1,5 @@
 import { repositoryFromSubmitResponse } from './submission'
+import { localizeBurningFailure } from './failureMessage'
 import { Table, Button, Space, Modal, App as AntdApp, Tag, Select, Input, InputNumber, Row, Col, Typography, Checkbox, Drawer, Badge, Tabs, Tooltip } from 'antd'
 import { PlusOutlined, SearchOutlined, DesktopOutlined, AppstoreOutlined, MinusOutlined, SyncOutlined, LinkOutlined, QuestionCircleOutlined, CopyOutlined } from '@ant-design/icons'
 import { Fragment, useState, useEffect, useMemo, useRef } from 'react'
@@ -16,6 +17,7 @@ import { buildScriptSelectParameterDescriptors, filterExecutionOptionsForScript,
 import UserIdentity from '../../components/UserIdentity'
 import ActionConfirm, { ActionConfirmDialog } from '../../components/ActionConfirm'
 import EllipsisText from '../../components/EllipsisText'
+import PageLoading from '../../components/PageLoading'
 import KylinIcon from '../../assets/images/os-kylin-logo.svg'
 import HarmonyIcon from '../../assets/images/os-harmony.svg'
 import SylixIcon from '../../assets/images/os-sylixos.png'
@@ -507,6 +509,8 @@ const Burning: React.FC = () => {
   const [total, setTotal] = useState(0)
   const [params, setParams] = useState({ page: 1, page_size: 10, status: undefined as number | undefined, board_name: undefined as string | undefined, keyword: undefined as string | undefined, sort_field: 'created_at', sort_order: 'desc' })
   const [detailTask, setDetailTask] = useState<any>(null)
+  const detailLogRef = useRef<HTMLDivElement>(null)
+  const followDetailLog = useRef(false)
   const [consistencyTask, setConsistencyTask] = useState<any>(null)
   const [isConsistencyOpen, setIsConsistencyOpen] = useState(false)
   const [detailLoading, setDetailLoading] = useState(false)
@@ -530,6 +534,7 @@ const Burning: React.FC = () => {
   const [artifactLoading, setArtifactLoading] = useState(false)
   const [selectedArtifact, setSelectedArtifact] = useState<any>(null)
   const [requestedArtifactId, setRequestedArtifactId] = useState<number | null>(null)
+  const locateRequestedArtifact = useRef(false)
   const [burnerOnlineMap, setBurnerOnlineMap] = useState<Record<number, boolean | undefined>>({})
   const [burnerStatusMap, setBurnerStatusMap] = useState<Record<number, number | undefined>>({})
   const [burnerScanLoading, setBurnerScanLoading] = useState(false)
@@ -564,6 +569,8 @@ const Burning: React.FC = () => {
     repositoryName: string
     historyChecksum: string
     currentChecksum: string
+    historyVersion?: string
+    currentVersion?: string
     integrityFailed: boolean
   } | null>(null)
   const versionMismatchResolver = useRef<((confirmed: boolean) => void) | null>(null)
@@ -614,46 +621,46 @@ const Burning: React.FC = () => {
     setArtifactLoading(true)
     const projectKey = currentProject.projectKey
     const location = { '本地': 'local', '服务器': 'server', CodeArts: 'codearts' }[artifactLocationFilter]
+    const focusId = locateRequestedArtifact.current ? requestedArtifactId : null
     repositoryApi.getList({
       project_key: projectKey,
       page: artifactPage,
       page_size: artifactPageSize,
       keyword: artifactKeyword.trim() || undefined,
       artifact_location: location,
+      focus_id: focusId ?? undefined,
     }).then((res: any) => {
-      if (cancelled) return
+      if (cancelled || (focusId && !locateRequestedArtifact.current)) return
       const rows = (Array.isArray(res?.data) ? res.data : []).filter((item: any) => item.project_key === projectKey)
       setRepositories(rows)
+      setSelectedArtifact((previous: any) => previous
+        ? rows.find((item: any) => Number(item.id) === Number(previous.id)) ?? previous
+        : previous)
       const total = Number(res?.total ?? rows.length)
       setArtifactTotal(total)
       const lastPage = Math.max(1, Math.ceil(total / artifactPageSize))
-      if (artifactPage > lastPage) setArtifactPage(lastPage)
-      if (!requestedArtifactId && artifactPage === 1 && !location && !artifactKeyword.trim()) {
+      const responsePage = Number(res?.page) || artifactPage
+      const nextPage = Math.min(responsePage, lastPage)
+      if (nextPage !== artifactPage) setArtifactPage(nextPage)
+      if (focusId) {
+        locateRequestedArtifact.current = false
+        const artifact = rows.find((item: any) => Number(item.id) === focusId)
+        if (!artifact) message.warning('当前制品已不在列表中，请重新选择')
+        else if (!hasRepositoryVersion(artifact)) message.warning('该制品仓库记录未维护版本号，暂不能用于创建烧录任务')
+        else setSelectedArtifact((previous: any) => previous ?? artifact)
+      } else if (!requestedArtifactId && artifactPage === 1 && !location && !artifactKeyword.trim()) {
         setSelectedArtifact((previous: any) => previous ?? rows.find(hasRepositoryVersion) ?? null)
       }
     }).catch(() => {
       if (cancelled) return
+      locateRequestedArtifact.current = false
       setRepositories([])
       setArtifactTotal(0)
     }).finally(() => {
       if (!cancelled) setArtifactLoading(false)
     })
     return () => { cancelled = true }
-  }, [isWizardOpen, currentStep, currentProject.projectKey, artifactPage, artifactPageSize, artifactKeyword, artifactLocationFilter, requestedArtifactId])
-
-  useEffect(() => {
-    if (!isWizardOpen || !requestedArtifactId || !currentProject.projectKey) return
-    let cancelled = false
-    repositoryApi.getById(requestedArtifactId).then((response: any) => {
-      if (cancelled) return
-      const artifact = repositoryFromSubmitResponse(response, requestedArtifactId)
-      if (artifact.project_key !== currentProject.projectKey) throw new Error()
-      setSelectedArtifact((previous: any) => previous ?? artifact)
-    }).catch(() => {
-      if (!cancelled) message.warning('无法选择该制品，请从当前项目重新选择')
-    })
-    return () => { cancelled = true }
-  }, [isWizardOpen, requestedArtifactId, currentProject.projectKey, message])
+  }, [isWizardOpen, currentStep, currentProject.projectKey, artifactPage, artifactPageSize, artifactKeyword, artifactLocationFilter, requestedArtifactId, message])
 
   useEffect(() => {
     const fetchIdeOptions = async () => {
@@ -702,6 +709,15 @@ const Burning: React.FC = () => {
       setDataSource((prev) => prev.map((item) => item.id === next.id ? { ...item, ...next } : item))
     })
   }, [isDetailOpen, detailTask?.id, detailTask?.status])
+
+  useEffect(() => {
+    followDetailLog.current = isDetailOpen && isTaskActive(detailTask)
+  }, [isDetailOpen, detailTask?.id])
+
+  useEffect(() => {
+    const panel = detailLogRef.current
+    if (panel && followDetailLog.current) panel.scrollTop = panel.scrollHeight
+  }, [isDetailOpen, detailLoading, detailTask?.result])
 
   useEffect(() => {
     if (!isConsistencyOpen || !consistencyTask?.id || !isTaskActive(consistencyTask)) return
@@ -786,7 +802,6 @@ const Burning: React.FC = () => {
       setBurners(nextBurners)
       setScripts(nextScripts)
       setScriptDetailsMap({})
-      applyBurnerRuntimeState(nextBurners)
       return nextBoards
     } catch {
       return []
@@ -913,9 +928,12 @@ const Burning: React.FC = () => {
     setPlatform(initialState?.taskType || 'board')
     const openSequence = ++wizardOpenSequence.current
     setWizardData(createInitialWizardData(initialState))
-    setRequestedArtifactId(Number(initialState?.softwareId) || null)
+    const softwareId = Number(initialState?.softwareId) || null
+    locateRequestedArtifact.current = softwareId !== null
+    setRequestedArtifactId(softwareId)
     setSelectedArtifact(null)
     setRepositories([])
+    setArtifactLoading(Boolean(currentProject.projectKey))
     setArtifactTotal(0)
     setBurnerOnlineMap({})
     setBurnerStatusMap({})
@@ -1353,7 +1371,7 @@ const Burning: React.FC = () => {
   const versionCheckDisabled = !versionBaselineReady
   const keepLocalDisabled = effectiveInstallSource === 'local'
   const keepLocalTip = '在线安装时会按本次烧录器部署位置自动保留到本地或服务器; 不勾选则任务完成后自动清理临时下载包'
-  const versionCheckTip = versionCheckDisabled ? '该软件版本为首次烧录，版本校验不可选' : '按历史标准版本校验当前可执行文件的一致性'
+  const versionCheckTip = versionCheckDisabled ? '该制品暂无成功烧录记录，版本校验不可选' : '与同项目同名制品上次成功烧录的版本号和文件校验值比较'
   const renderOptionWithTip = (label: string, tip: string) => (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
       <span>{label}</span>
@@ -1386,6 +1404,7 @@ const Burning: React.FC = () => {
       repo?.file_detail?.checksums?.md5,
     )
 
+  const selectedRepositoryVersion = getRepositoryVersionText(selectedRepository)
   useEffect(() => {
     if (!isWizardOpen || !selectedRepository?.id) {
       setVersionBaselineReady(false)
@@ -1398,7 +1417,7 @@ const Burning: React.FC = () => {
         const res: any = await taskApi.getVersionBaselineStatus(Number(selectedRepository.id))
         if (cancelled) return
         const historyChecksum = String(res?.data?.history_checksum || '').trim()
-        const hasBaseline = Boolean(res?.data?.has_baseline) && Boolean(historyChecksum)
+        const hasBaseline = Boolean(res?.data?.has_baseline)
         setVersionBaselineReady(hasBaseline)
         setVersionBaselineChecksum(historyChecksum)
       } catch {
@@ -1411,7 +1430,7 @@ const Burning: React.FC = () => {
     return () => {
       cancelled = true
     }
-  }, [isWizardOpen, selectedRepository?.id])
+  }, [isWizardOpen, selectedRepository?.id, selectedRepositoryVersion])
 
   useEffect(() => {
     if (!versionCheckDisabled || !Array.isArray(wizardData.options) || !wizardData.options.includes('version')) return
@@ -1438,8 +1457,8 @@ const Burning: React.FC = () => {
       message.warning('当前软件缺少MD5/SHA256校验值，无法启用完整性校验')
       return false
     }
-    if (wizardData.options?.includes('version') && (versionCheckDisabled || !versionBaselineChecksum)) {
-      message.warning('该软件版本为首次烧录，暂不可启用版本校验')
+    if (wizardData.options?.includes('version') && versionCheckDisabled) {
+      message.warning('该制品暂无成功烧录记录，暂不可启用版本校验')
       return false
     }
     return true
@@ -1458,16 +1477,26 @@ const Burning: React.FC = () => {
     }
   }
 
-  const confirmVersionMismatchBeforeSubmit = async (historyChecksum: string, currentChecksum: string, repositoryName?: string, integrityFailed = false) => {
+  const confirmVersionMismatchBeforeSubmit = async (checks: {
+    baseline?: string | null
+    md5?: string
+    sha256?: string
+    history_version?: string
+    current_version?: string
+    repository_name?: string
+    integrity_passed: boolean
+  }) => {
     if (!canOverrideTask) return false
     if (versionMismatchResolver.current) return false
     return new Promise<boolean>((resolve) => {
       versionMismatchResolver.current = resolve
       setVersionMismatchDialog({
-        repositoryName: repositoryName || selectedRepository?.name || '-',
-        historyChecksum,
-        currentChecksum,
-        integrityFailed,
+        repositoryName: checks.repository_name || selectedRepository?.name || '-',
+        historyChecksum: checks.baseline || '',
+        currentChecksum: (checks.baseline?.length === 32 ? checks.md5 : checks.sha256) || '',
+        historyVersion: checks.history_version,
+        currentVersion: checks.current_version,
+        integrityFailed: !checks.integrity_passed,
       })
     })
   }
@@ -1559,6 +1588,10 @@ const Burning: React.FC = () => {
     }
     if (burnerScanLoading) {
       message.warning('设备状态仍在检测中，请等待刷新完成后再提交')
+      return false
+    }
+    if (burnerScanError) {
+      message.warning(burnerScanError)
       return false
     }
     if (selectedBurner.is_enabled === false || selectedBurner.is_enabled === 0) {
@@ -2282,16 +2315,10 @@ const Burning: React.FC = () => {
       burnerOnlineMap[item.id] === true &&
       burnerStatusMap[item.id] !== 2 &&
       Number(item.status) !== 2
-    const preferredBurner =
-      recommendedBurners.find(isBurnerAvailable) ||
-      recommendedBurners.find((item) => item.is_enabled !== false && item.is_enabled !== 0) ||
-      recommendedBurners[0]
+    const preferredBurner = recommendedBurners.find(isBurnerAvailable)
     setWizardData((prev: any) => {
-      const currentRecommended = recommendedBurners.find((item) => item.id === prev.burnerId)
-      const currentRecommendedUsable =
-        currentRecommended &&
-        isBurnerAvailable(currentRecommended)
-      const nextBurnerId = currentRecommendedUsable ? prev.burnerId : preferredBurner?.id
+      if (recommendedBurners.some((item) => item.id === prev.burnerId)) return prev
+      const nextBurnerId = preferredBurner?.id
       if (nextBurnerId === prev.burnerId) {
         return prev
       }
@@ -2479,10 +2506,7 @@ const Burning: React.FC = () => {
           message.warning('版本一致性比对失败，当前账号没有强制覆盖权限')
           return
         }
-        const confirmed = await confirmVersionMismatchBeforeSubmit(
-          checks.baseline, checks.baseline?.length === 32 ? checks.md5 : checks.sha256,
-          checks.repository_name, !checks.integrity_passed,
-        )
+        const confirmed = await confirmVersionMismatchBeforeSubmit(checks)
         if (!confirmed) return
         overrideToken = checks.override_token
       } else if (!checks.integrity_passed) {
@@ -2613,10 +2637,7 @@ const Burning: React.FC = () => {
           throw new Error('版本一致性比对失败，当前账号没有强制覆盖权限')
         }
         message.destroy(messageKey)
-        if (!await confirmVersionMismatchBeforeSubmit(
-          checks.baseline, checks.baseline?.length === 32 ? checks.md5 : checks.sha256,
-          checks.repository_name, !checks.integrity_passed,
-        )) return
+        if (!await confirmVersionMismatchBeforeSubmit(checks)) return
         overrideToken = checks.override_token
       } else if (!checks.integrity_passed) {
         throw new Error('完整性校验失败，请重新下载')
@@ -2771,8 +2792,12 @@ const Burning: React.FC = () => {
     },
     { title: '状态', dataIndex: 'status', key: 'status', render: (_s: number, record: any) => {
       const statusMeta = getTaskStatusMeta(record)
-      return (
+      const failureReason = statusMeta.color === 'error' ? decodeMojibakeString(record.last_error) : ''
+      const failureHint = localizeBurningFailure(failureReason)
+      const hasFailureHint = failureHint !== failureReason
+      const statusLabel = (
         <span
+          tabIndex={hasFailureHint ? 0 : undefined}
           style={{
             color:
               statusMeta.color === 'success'
@@ -2790,6 +2815,11 @@ const Burning: React.FC = () => {
           {statusMeta.text}
         </span>
       )
+      return hasFailureHint ? (
+        <Tooltip title={failureHint} trigger={['hover', 'focus']}>
+          {statusLabel}
+        </Tooltip>
+      ) : statusLabel
     } },
     {
       title: '版本一致性报告',
@@ -3025,13 +3055,19 @@ const Burning: React.FC = () => {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, overflowWrap: 'anywhere' }}>
           <div>{versionMismatchDialog?.integrityFailed
             ? '版本不一致且完整性校验失败。确认后仅记录失败任务和完整校验码，不会执行烧录或安装。'
-            : '当前制品与上次成功烧录的版本不一致，确认强制覆盖并继续？'}</div>
+            : '当前制品的版本号或文件校验值与上次成功烧录的记录不一致，确认强制覆盖并继续？'}</div>
           <div>制品：{versionMismatchDialog?.repositoryName}</div>
+          {versionMismatchDialog?.historyVersion && <div>上次烧录版本：{versionMismatchDialog.historyVersion}</div>}
+          {versionMismatchDialog?.currentVersion && <div>当前版本：{versionMismatchDialog.currentVersion}</div>}
           <div>当前校验码：{versionMismatchDialog?.currentChecksum}</div>
-          <div>历史基线：{versionMismatchDialog?.historyChecksum}</div>
+          {versionMismatchDialog?.historyChecksum && <div>历史校验码：{versionMismatchDialog.historyChecksum}</div>}
         </div>
       </ActionConfirmDialog>
   )
+
+  if (!isWizardOpen && location.state?.openWizard) {
+    return <PageLoading label="正在打开安装向导…" />
+  }
 
   // Wizard UI
   if (isWizardOpen) {
@@ -3107,7 +3143,7 @@ const Burning: React.FC = () => {
               </Space>
             </div>
 
-            <div>
+            <div aria-busy={artifactLoading}>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
                 <div style={{ fontWeight: 'bold' }}>选择可执行文件</div>
                 <Space>
@@ -3115,7 +3151,7 @@ const Burning: React.FC = () => {
                   <span style={{ color: '#666' }}>文件位置</span>
                   <Select
                     value={artifactLocationFilter}
-                    onChange={(value) => { setArtifactPage(1); setArtifactLocationFilter(value) }}
+                    onChange={(value) => { locateRequestedArtifact.current = false; setArtifactPage(1); setArtifactLocationFilter(value) }}
                     style={{ width: 120 }}
                     options={[
                       { label: '全部', value: '全部' },
@@ -3129,7 +3165,7 @@ const Burning: React.FC = () => {
                     placeholder="请输入可执行文件名称"
                     style={{ width: 240 }}
                     value={artifactKeyword}
-                    onChange={(e) => { setArtifactPage(1); setArtifactKeyword(e.target.value) }}
+                    onChange={(e) => { locateRequestedArtifact.current = false; setArtifactPage(1); setArtifactKeyword(e.target.value) }}
                   />
                 </Space>
               </div>
@@ -3139,7 +3175,7 @@ const Burning: React.FC = () => {
               <Table
                 columns={fileColumns} 
                 dataSource={artifactRows}
-                loading={artifactLoading}
+                loading={{ spinning: artifactLoading, tip: locateRequestedArtifact.current ? '正在定位选中的制品…' : '正在加载制品…' }}
                 tableLayout="fixed"
                 scroll={{ x: 1020 }}
                 pagination={{
@@ -3958,6 +3994,7 @@ const Burning: React.FC = () => {
 
       <Drawer
         className="burning-detail-drawer"
+        rootStyle={{ top: 'var(--pcids-app-header-height)' }}
         title="烧录安装任务详情"
         placement="right"
         width={392}
@@ -3965,7 +4002,7 @@ const Burning: React.FC = () => {
         open={isDetailOpen}
         styles={{
           header: { padding: '18px 20px 0', borderBottom: 'none' },
-          body: { padding: '0 20px 20px', height: 'calc(100vh - 58px)', overflow: 'hidden' },
+          body: { padding: '0 20px 20px' },
         }}
       >
         {detailLoading && <div style={{ padding: 20, textAlign: 'center' }}>加载中...</div>}
@@ -3979,7 +4016,7 @@ const Burning: React.FC = () => {
                 key: 'summary',
                 label: '任务概要',
                 children: (
-                  <div style={{ paddingTop: 2, height: 'calc(100vh - 130px)', overflow: 'hidden', paddingBottom: 12, display: 'flex', flexDirection: 'column' }}>
+                  <div style={{ paddingTop: 2, height: '100%', overflowY: 'auto', overscrollBehavior: 'contain', paddingBottom: 12, display: 'flex', flexDirection: 'column' }}>
                     <div style={detailSectionTitleStyle}>任务基本信息</div>
                     <div style={detailSummaryGridStyle}>
                       <div style={{ color: '#86909C' }}>任务编号</div>
@@ -4022,10 +4059,10 @@ const Burning: React.FC = () => {
                             maxHeight: 120,
                             overflowY: 'auto',
                             whiteSpace: 'pre-wrap',
-                            wordBreak: 'break-all',
+                            overflowWrap: 'anywhere',
                             paddingRight: 8
                           }}>
-                            {decodeMojibakeString(detailTask.last_error)}
+                            {localizeBurningFailure(decodeMojibakeString(detailTask.last_error))}
                           </div>
                         </Fragment>
                       ) : null}
@@ -4069,19 +4106,28 @@ const Burning: React.FC = () => {
                         复制日志
                       </Button>
                     </div>
-                    <div style={{
-                      background: '#F7F8FA',
-                      borderRadius: 8,
-                      padding: '12px 14px',
-                      flex: 1,
-                      minHeight: 280,
-                      overflow: 'auto',
-                      fontFamily: 'monospace',
-                      fontSize: 12,
-                      lineHeight: 1.7,
-                      whiteSpace: 'pre-wrap',
-                      wordBreak: 'break-word',
-                    }}>
+                    <div
+                      ref={detailLogRef}
+                      role="region"
+                      aria-label="执行日志"
+                      onScroll={(event) => {
+                        const { scrollHeight, clientHeight, scrollTop } = event.currentTarget
+                        followDetailLog.current = scrollHeight - scrollTop - clientHeight < 32
+                      }}
+                      style={{
+                        background: '#F7F8FA',
+                        borderRadius: 8,
+                        padding: '12px 14px',
+                        flex: 1,
+                        minHeight: 160,
+                        overflow: 'auto',
+                        fontFamily: 'monospace',
+                        fontSize: 12,
+                        lineHeight: 1.7,
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word',
+                      }}
+                    >
                       {detailTask.result ? (
                         detailTask.result.split('\n').map((line: string, i: number) => {
                           const { time, tag, content } = parseTaskLogLine(line)
@@ -4109,7 +4155,7 @@ const Burning: React.FC = () => {
                 key: 'config',
                 label: '软件及任务配置',
                 children: (
-                  <div style={{ paddingTop: 2, height: 'calc(100vh - 130px)', overflowY: 'auto', overscrollBehavior: 'contain', paddingBottom: 20 }}>
+                  <div style={{ paddingTop: 2, height: '100%', overflowY: 'auto', overscrollBehavior: 'contain', paddingBottom: 20 }}>
                     <div style={detailSectionTitleStyle}>软件及版本信息</div>
                     <div style={detailFieldGridStyle}>
                       <div>
@@ -4204,7 +4250,7 @@ const Burning: React.FC = () => {
                 <span style={{ color: '#666' }}>历史版本</span>
                 <Space>
                   <span style={{ fontWeight: 'bold' }}>{consistencyTask.software_name}</span>
-                  <Tag color="blue" style={{ borderRadius: 10, margin: 0 }}>{getTaskVersionText(consistencyTask) || '历史基线'}</Tag>
+                  <Tag color="blue" style={{ borderRadius: 10, margin: 0 }}>{consistencyTask.history_version || '历史基线'}</Tag>
                 </Space>
               </div>
               <div style={{ border: '1px solid #91caff', background: '#e6f7ff', padding: '4px 8px', borderRadius: 4, fontSize: 12, color: '#1890ff', wordBreak: 'break-all' }}>

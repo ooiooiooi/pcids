@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -206,6 +207,45 @@ class BurnerServerNodeDisplayTests(unittest.TestCase):
         self.assertEqual(status, 0)
         remote_scan.assert_not_called()
         local_scan.assert_called_once()
+
+    def test_legacy_proxy_binding_requires_both_the_original_serial_and_usb_identity(self):
+        binding = {"pnp_device_id": r"USB\VID_0403&PID_6014\TEST721"}
+        burner = SimpleNamespace(
+            id=9, name="USB Serial Converter", type="AL321", host_type="local", host_name="",
+            host_address="198.18.0.1", agent_url="", location=binding["pnp_device_id"],
+            sn="TEST721", port="Port_#0014.Hub_#0001", strategy=1, is_enabled=True,
+            config_json=json.dumps({"usb_binding": binding}),
+        )
+        with (
+            patch("backend.routers.burners._get_configured_server_addresses", return_value=set()),
+            patch("backend.routers.burners._is_burner_owned_by_service_node", return_value=False),
+            patch("backend.routers.burners._refresh_windows_pnp_state"),
+            patch("backend.routers.burners._probe_usb_devices", return_value=[]) as probe,
+            patch("backend.routers.burners._build_scan_result", return_value={"online": True, "sn": "TEST721", "usb_binding": binding}) as scan,
+        ):
+            online, _ = asyncio.run(burners._compute_burner_runtime_statuses([burner], set()))
+            probe.assert_called_once_with(force_refresh=True)
+            scan.return_value = {"online": True, "sn": "TEST721", "usb_binding": {"pnp_device_id": "another-device"}}
+            self.assertEqual(burners._compute_burner_runtime_status(burner, set(), []), 1)
+            scan.return_value = {"online": True, "sn": "different", "usb_binding": binding}
+            self.assertEqual(burners._compute_burner_runtime_status(burner, set(), []), 1)
+            burner.host_address = "192.168.1.40"
+            scan.reset_mock()
+            self.assertEqual(burners._compute_burner_runtime_status(burner, set(), []), 1)
+            scan.assert_not_called()
+        self.assertEqual(online, {9: 0})
+
+    def test_registered_local_hostname_survives_an_address_change(self):
+        burner = SimpleNamespace(host_type="local", agent_url="", host_address="192.168.1.40", host_name="Workstation")
+        with (
+            patch("backend.routers.burners._is_same_node_address", return_value=False),
+            patch("backend.routers.burners._get_service_node_address", return_value="192.168.1.41"),
+            patch("backend.routers.burners._get_configured_server_addresses", return_value=set()),
+            patch("backend.routers.burners.socket.gethostname", return_value="WORKSTATION"),
+        ):
+            self.assertTrue(burners._is_burner_owned_by_service_node(burner))
+            burner.host_name = "another-machine"
+            self.assertFalse(burners._is_burner_owned_by_service_node(burner))
 
     def test_consecutive_runtime_refreshes_do_not_reuse_business_state(self):
         burner = SimpleNamespace(

@@ -16,6 +16,7 @@ from backend.models.task import BurningTask
 from backend.routers.repositories import (
     _filter_repositories_for_active_codearts_mode,
     _list_codearts_project_files,
+    repository_to_dict,
     set_codearts_config,
     sync_codearts_project,
 )
@@ -45,6 +46,49 @@ class RepositoryCodeartsSyncTests(unittest.TestCase):
         self.db.close()
         Base.metadata.drop_all(bind=self.engine)
         self.engine.dispose()
+
+    def test_refresh_updates_an_existing_artifact_when_only_its_remote_version_changes(self):
+        project_id = "version-project"
+        project_key = f"proj_{project_id}"
+        checksum = "b" * 64
+        artifact = Repository(
+            name="firmware.bin", project_key=project_key, created_by_user_id=self.user.id,
+            source_type="codearts_sync", remote_repo_id="version-repo", display_path="/firmware.bin",
+            version="1.0.0", sha256=checksum, file_detail_json=json.dumps({"version": "1.0.0"}),
+        )
+        self.db.add_all([
+            artifact,
+            RepositoryProjectSetting(project_key=project_key, updated_by_user_id=self.user.id, codearts_config_json=json.dumps({
+                "project_id": project_id, "region": "cn-east-3", "enabled": True,
+                "domain_name": "tenant", "username": "demo-user", "password": "demo-password",
+            })),
+        ])
+        self.db.commit()
+        original_id = artifact.id
+        tree_file = {
+            "name": artifact.name, "display_path": artifact.display_path, "remote_repo_id": artifact.remote_repo_id,
+            "version": "1.0.0", "download_uri": "https://example.test/firmware.bin",
+            "file_detail": {"version": "1.0.0", "sha256": checksum},
+        }
+
+        with (
+            patch("backend.routers.repositories.ensure_schema"),
+            patch("backend.routers.repositories._get_iam_token", return_value="token"),
+            patch("backend.routers.repositories._get_codearts_project_list", return_value=[{"project_id": project_id}]),
+            patch("backend.routers.repositories._list_codearts_project_files", return_value=[tree_file]),
+            patch("backend.routers.repositories._get_codearts_file_info", return_value={"build_version": "2.0.0", "sha256": checksum}) as details,
+            patch("backend.routers.repositories._list_running_tasks_for_project", return_value=[]),
+        ):
+            result = asyncio.run(sync_codearts_project({"project_id": project_id, "full_refresh": True}, self.db, self.user, None))
+
+        self.assertEqual(result["code"], 0)
+        details.assert_called_once()
+        visible = repository_to_dict(self.db.query(Repository).one())
+        self.assertEqual(visible["id"], original_id)
+        self.assertEqual(visible["sha256"], checksum)
+        self.assertEqual(visible["version"], "2.0.0")
+        self.assertEqual(visible["file_detail"]["version"], "2.0.0")
+        self.assertEqual(json.loads(self.db.query(RepositorySyncChange).one().payload_json)["version"], "2.0.0")
 
     def test_full_refresh_keeps_sync_working_when_local_cleanup_fails(self):
         project_id = "project-1"

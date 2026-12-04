@@ -65,10 +65,12 @@ def main():
             matches = [probe for probe in probes if str(probe.unique_id).rstrip('\x00') == os.environ['BURNER_SN']]
             if len(matches) != 1:
                 raise ValueError('Bound probe is missing or ambiguous')
+            pack = os.environ.get('PYOCD_ACTIVE_PACK')
             session = ConnectHelper.session_with_chosen_probe(unique_id=matches[0].unique_id,
                 target_override=os.environ['PYOCD_TARGET'], resume_on_disconnect=False, connect_mode='halt',
                 frequency=int(os.environ.get('WRITE_SPEED_KHZ') or '1000') * 1000,
-                dap_protocol='jtag' if os.environ.get('INTERFACE_TYPE') == 'JTAG' else 'swd')
+                dap_protocol='jtag' if os.environ.get('INTERFACE_TYPE') == 'JTAG' else 'swd',
+                **({'pack': pack} if pack else {}))
             if session is None:
                 raise ValueError('Bound probe not found')
             with session:

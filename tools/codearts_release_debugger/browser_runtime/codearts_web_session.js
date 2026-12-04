@@ -843,6 +843,7 @@ async function main() {
   const started = Date.now();
   const context = await chromium.launchPersistentContext(profile, {
     executablePath: browser.path,
+    downloadsPath: config.downloadProgressDir || undefined,
     headless: false,
     ignoreHTTPSErrors: true,
     viewport: null,

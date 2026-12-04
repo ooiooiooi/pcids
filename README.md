@@ -202,6 +202,8 @@ npm run test:e2e:burning
 npm run check:delivery
 ```
 
+Windows 安装包会自动使用 `backend/config/repository_download.intranet.json` 中的 CodeArts 内网地址。开发环境继续读取本地制品仓库配置，打包前后无需手动修改。旧安装保存的华为云公网 CodeArts 登录和仓库 API 地址在安装版中会回退到内网地址，自定义内网地址和其他部署设置仍可沿用。
+
 ## 主要页面与能力
 
 | 模块 | 说明 |

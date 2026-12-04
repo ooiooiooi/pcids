@@ -4,9 +4,11 @@ from __future__ import annotations
 制品仓库路由
 """
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Body, Query, Request
+from fastapi import Response as FastAPIResponse
 import asyncio
 import ast
 import base64
+import errno
 import html
 import ntpath
 import os
@@ -22,6 +24,7 @@ import shlex
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -68,6 +71,12 @@ from backend.utils.ssh_client import SSHClientSession, remote_shell_command
 from backend.utils.text_normalization import normalize_text, normalize_text_payload
 from backend.utils.app_paths import get_app_data_root, get_repository_download_root_path, get_upload_root
 from backend.utils.license_manager import get_license_status
+from backend.utils.repository_download_progress import (
+    DownloadProgress,
+    DownloadProgressAlreadyTracked,
+    get_download_progress,
+    track_download,
+)
 from backend.utils.repository_data_sync import (
     build_repository_sync_headers,
     get_repository_sync_node_id,
@@ -84,6 +93,7 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 _SENSITIVE_LOG_KEYS = {"password", "token", "server_password", "authorization", "download_password"}
 _REPOSITORY_DOWNLOAD_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "repository_download.json"
+_REPOSITORY_DOWNLOAD_INTRANET_CONFIG_PATH = _REPOSITORY_DOWNLOAD_CONFIG_PATH.with_name("repository_download.intranet.json")
 _REPOSITORY_DOWNLOAD_YAML_ENV = "PCIDS_REPOSITORY_DOWNLOAD_CONFIG"
 _DEFAULT_CODEARTS_PROJECT_LIST_PATHS = ["/devreposerver/v5/files/list", "/DevRepoServer/v5/files/list"]
 _DEFAULT_CODEARTS_TREE_LIST_PATHS = ["/devreposerver/v5/files/list", "/DevRepoServer/v5/files/list"]
@@ -104,6 +114,8 @@ _DEFAULT_CODEARTS_FILE_INFO_PATHS = [
 _CODEARTS_REPOSITORY_MODE_RELEASE = "release"
 _CODEARTS_REPOSITORY_MODE_PRIVATE = "private"
 _CODEARTS_PRIVATE_SOURCE_WEB = "web"
+_DEFAULT_CODEARTS_RELEASE_IAM_URL = "https://iam.{region}.myhuaweicloud.com/v3/auth/tokens"
+_DEFAULT_CODEARTS_RELEASE_BASE_URL = "https://cloudartifacts-ext.{region}.myhuaweicloud.com"
 _DEFAULT_CODEARTS_DEVOPS_URL = "https://devops.cn-cq-1.cqcloud.cwgy.com"
 
 def _sanitize_log_url(value) -> str:
@@ -778,6 +790,18 @@ def _safe_json_loads(v: Optional[str]) -> dict:
         return {}
 
 
+def _resolve_codearts_endpoint(value: Optional[str], default: str) -> str:
+    endpoint = str(value or "").strip()
+    if endpoint and getattr(sys, "frozen", False):
+        try:
+            host = (urllib.parse.urlsplit(endpoint).hostname or "").rstrip(".")
+        except ValueError:
+            return default
+        if host == "myhuaweicloud.com" or host.endswith(".myhuaweicloud.com"):
+            return default
+    return endpoint or default
+
+
 def _get_repository_download_config() -> dict:
     default_config = {}
     if _REPOSITORY_DOWNLOAD_CONFIG_PATH.exists():
@@ -785,6 +809,12 @@ def _get_repository_download_config() -> dict:
             default_config = _safe_json_loads(_REPOSITORY_DOWNLOAD_CONFIG_PATH.read_text(encoding="utf-8"))
         except Exception:
             default_config = {}
+    intranet_defaults = (
+        json.loads(_REPOSITORY_DOWNLOAD_INTRANET_CONFIG_PATH.read_text(encoding="utf-8"))
+        if getattr(sys, "frozen", False)
+        else {}
+    )
+    default_config.update(intranet_defaults)
     external_path = _get_external_repository_config_path()
     if not external_path.exists():
         try:
@@ -796,7 +826,10 @@ def _get_repository_download_config() -> dict:
         try:
             external_config = _load_simple_yaml_config(external_path.read_text(encoding="utf-8"))
             if external_config:
-                return {**default_config, **external_config}
+                config = {**default_config, **external_config}
+                for key, default in intranet_defaults.items():
+                    config[key] = _resolve_codearts_endpoint(config.get(key), default)
+                return config
         except Exception:
             logger.exception("repository.download_config.external_yaml_load_failed | %s", str(external_path))
     return default_config
@@ -887,8 +920,8 @@ def _get_repository_server_storage_root() -> str:
 def _get_repository_codearts_service_config() -> dict:
     cfg = _get_repository_download_config()
     return {
-        "iam_token_url": str(cfg.get("codearts_iam_token_url") or "https://iam-apigateway-proxy.cqcloud.cwgy.com/v3/auth/tokens").strip(),
-        "base_url": str(cfg.get("codearts_base_url") or "https://codeartsartifact.{region}.cqcloud.cwgy.com").strip(),
+        "iam_token_url": str(cfg.get("codearts_iam_token_url") or _DEFAULT_CODEARTS_RELEASE_IAM_URL).strip(),
+        "base_url": str(cfg.get("codearts_base_url") or _DEFAULT_CODEARTS_RELEASE_BASE_URL).strip(),
         "private_iam_token_url": str(
             cfg.get("codearts_private_iam_token_url")
             or "https://iam-apigateway-proxy.cqcloud.cwgy.com/v3/auth/tokens"
@@ -1173,13 +1206,11 @@ def _build_effective_codearts_config(raw_cfg: Optional[dict]) -> dict:
     ).strip()
     merged["repository_mode"] = _normalize_codearts_repository_mode(merged.get("repository_mode"))
     if merged["repository_mode"] == _CODEARTS_REPOSITORY_MODE_PRIVATE:
-        merged["iam_token_url"] = str(
-            merged.get("private_iam_token_url") or defaults["private_iam_token_url"]
-        ).strip()
-        merged["base_url"] = str(merged.get("private_base_url") or defaults["private_base_url"]).strip()
+        merged["iam_token_url"] = _resolve_codearts_endpoint(merged.get("private_iam_token_url"), defaults["private_iam_token_url"])
+        merged["base_url"] = _resolve_codearts_endpoint(merged.get("private_base_url"), defaults["private_base_url"])
     else:
-        merged["iam_token_url"] = str(merged.get("iam_token_url") or defaults["iam_token_url"]).strip()
-        merged["base_url"] = str(merged.get("base_url") or defaults["base_url"]).strip()
+        merged["iam_token_url"] = _resolve_codearts_endpoint(merged.get("iam_token_url"), defaults["iam_token_url"])
+        merged["base_url"] = _resolve_codearts_endpoint(merged.get("base_url"), defaults["base_url"])
     private_repo_id = str(merged.get("private_repo_id") or "").strip()
     if not private_repo_id and merged["repository_mode"] == _CODEARTS_REPOSITORY_MODE_PRIVATE:
         # Compatibility with private configurations saved before the private ID had its own field.
@@ -1901,7 +1932,7 @@ def _get_iam_token(
 ) -> str:
     import urllib.request
     url = _safe_format_path(
-        str(iam_token_url or "https://iam-apigateway-proxy.cqcloud.cwgy.com/v3/auth/tokens").strip(),
+        str(iam_token_url or _DEFAULT_CODEARTS_RELEASE_IAM_URL).strip(),
         region=region,
     )
     payload = {
@@ -1987,6 +2018,12 @@ def _codearts_auth_error(exc: Exception, region: str) -> tuple[int, str]:
         return 502, f"无法解析区域 {region} 的华为云 IAM 域名，请检查区域是否存在，以及本机 DNS/网络连接"
     if isinstance(reason, TimeoutError) or isinstance(exc, TimeoutError):
         return 504, f"连接华为云 IAM 服务超时，请检查网络连接（区域：{region}）"
+    network_error = reason if isinstance(reason, OSError) else exc
+    unreachable_errors = {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, 10050, 10051, 10065}
+    if isinstance(network_error, OSError) and (
+        network_error.errno in unreachable_errors or getattr(network_error, "winerror", None) in unreachable_errors
+    ):
+        return 502, "当前网络无法到达 CodeArts IAM 服务，请确认已连接内网后重试"
     return 502, f"连接华为云 IAM 服务失败：{str(exc)}"
 
 
@@ -2538,6 +2575,7 @@ def _run_codearts_web_download_to_path(
     output_path: str,
     click_target: Optional[dict] = None,
     trace_id: Optional[str] = None,
+    download_progress: Optional[DownloadProgress] = None,
 ) -> list[dict]:
     """Download one webpage-only artifact through the authenticated browser session."""
     trace_id = trace_id or f"web-download-{uuid.uuid4().hex[:12]}"
@@ -2565,6 +2603,12 @@ def _run_codearts_web_download_to_path(
         config_path = Path(temp_dir) / "config.json"
         result_path = Path(temp_dir) / "result.json"
         progress_path = Path(temp_dir) / "progress.json"
+        browser_progress_config = {}
+        if download_progress is not None:
+            downloads_dir = Path(temp_dir) / "downloads"
+            downloads_dir.mkdir()
+            download_progress.watch_browser_download(downloads_dir)
+            browser_progress_config["downloadProgressDir"] = str(downloads_dir)
         quoted_project_id = urllib.parse.quote(project_id, safe="")
         config_path.write_text(json.dumps({
             "domain": cfg.get("domain_name") or "",
@@ -2578,6 +2622,7 @@ def _run_codearts_web_download_to_path(
             "downloadTarget": normalized_click_target,
             "downloadOutputPath": str(raw_path),
             "progressPath": str(progress_path),
+            **browser_progress_config,
         }, ensure_ascii=False), encoding="utf-8")
         node, script, runtime = _codearts_web_runtime_script()
         env = _codearts_web_child_env(runtime)
@@ -2665,6 +2710,7 @@ def _encrypt_codearts_web_download(
     original_name: str,
     click_target: Optional[dict] = None,
     trace_id: Optional[str] = None,
+    download_progress: Optional[DownloadProgress] = None,
 ):
     """Use the browser session for authenticated webpage downloads, then reuse storage encryption."""
     trace_id = trace_id or f"web-download-{uuid.uuid4().hex[:12]}"
@@ -2678,7 +2724,11 @@ def _encrypt_codearts_web_download(
             output_path=str(raw_path),
             click_target=click_target,
             trace_id=trace_id,
+            **({"download_progress": download_progress} if download_progress is not None else {}),
         )
+        if download_progress is not None:
+            size = raw_path.stat().st_size
+            download_progress.update("saving", size, size)
         with raw_path.open("rb") as source:
             stored = store_encrypted_artifact(source, destination_path, original_name=original_name)
     _log_event(
@@ -2875,6 +2925,7 @@ def _encrypt_remote_artifact_to_storage(
     username: Optional[str] = None,
     password: Optional[str] = None,
     timeout_seconds: int = 60,
+    download_progress: Optional[DownloadProgress] = None,
 ):
     upstream = _open_remote_download_stream(
         download_uri,
@@ -2884,7 +2935,17 @@ def _encrypt_remote_artifact_to_storage(
         timeout_seconds=timeout_seconds,
     )
     try:
-        return store_encrypted_artifact(upstream, destination_path, original_name=original_name)
+        if download_progress is None:
+            return store_encrypted_artifact(upstream, destination_path, original_name=original_name)
+        try:
+            total = max(0, int(upstream.headers.get("Content-Length", ""))) or None
+        except (TypeError, ValueError):
+            total = None
+        download_progress.update("downloading", 0, total)
+        return store_encrypted_artifact(
+            upstream, destination_path, original_name=original_name,
+            on_progress=lambda received: download_progress.update("downloading", received, total),
+        )
     finally:
         try:
             upstream.close()
@@ -3378,14 +3439,6 @@ def _enrich_codearts_file_detail(
 ) -> dict:
     file_detail = dict(item.get("file_detail") or {})
     checksums = file_detail.get("checksums") if isinstance(file_detail.get("checksums"), dict) else {}
-    has_checksum = bool(
-        file_detail.get("md5")
-        or file_detail.get("sha256")
-        or checksums.get("md5")
-        or checksums.get("sha256")
-    )
-    if has_checksum:
-        return file_detail
     repo_detail = item.get("repo_detail") if isinstance(item.get("repo_detail"), dict) else {}
     if _normalize_codearts_repository_mode(repo_detail.get("repository_mode")) == _CODEARTS_REPOSITORY_MODE_PRIVATE:
         return file_detail
@@ -3414,6 +3467,10 @@ def _enrich_codearts_file_detail(
     for key, value in remote_detail.items():
         if value not in (None, "", [], {}):
             merged_detail[key] = value
+    # A version can change without any change to the file or its checksum.
+    # Normalize detail-response versions before consulting tree-list metadata.
+    if remote_version := _extract_repository_version(remote_detail):
+        merged_detail["version"] = remote_version
 
     remote_checksums = remote_detail.get("checksums")
     if isinstance(remote_checksums, dict):
@@ -5140,7 +5197,7 @@ def _mark_repository_push_results(
     uploaded = 0
     conflicts = 0
     failed = 0
-    canonical_states: list[dict] = []
+    canonical_states: dict[str, dict] = {}
     for result in results:
         if not isinstance(result, dict):
             continue
@@ -5171,12 +5228,21 @@ def _mark_repository_push_results(
         db.add(change)
         canonical = result.get("canonical")
         if isinstance(canonical, dict):
-            canonical_states.append(canonical)
+            sync_uuid = str(canonical.get("sync_uuid") or "").strip()
+            if not sync_uuid:
+                continue
+            revision = int(canonical.get("revision") or 0)
+            previous = canonical_states.get(sync_uuid)
+            previous_revision = int(previous.get("revision") or 0) if previous else -1
+            if revision > previous_revision:
+                canonical_states[sync_uuid] = canonical
+            elif revision == previous_revision and canonical != previous:
+                raise RuntimeError("同步服务器为同一制品版本返回了不一致的状态")
     db.flush()
     _apply_peer_canonical_states(
         db,
         project_key=project_key,
-        states=canonical_states,
+        states=list(canonical_states.values()),
         fallback_user_id=fallback_user_id,
     )
     return uploaded, conflicts, failed
@@ -6495,10 +6561,15 @@ async def get_codearts_status(
     project_key: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    response: FastAPIResponse = None,
 ):
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     normalized_project_key = _normalize_project_sync_key(project_key) if project_key else None
     if normalized_project_key:
         _require_project_membership(db, normalized_project_key, current_user)
+    phase = "configuration"
+    failure_status = None
     try:
         stored_cfg = _get_project_codearts_config(db, normalized_project_key, current_user)
         if _is_codearts_web_private_config(stored_cfg):
@@ -6509,7 +6580,8 @@ async def get_codearts_status(
                 and str(stored_cfg.get("username") or "").strip()
                 and str(stored_cfg.get("password") or "").strip()
             )
-            reachable = bool(
+            phase = "web_reachability"
+            connected = bool(
                 configured
                 and await asyncio.to_thread(
                     _probe_codearts_repository_domain,
@@ -6517,54 +6589,35 @@ async def get_codearts_status(
                     int(_get_repository_data_sync_config().get("connect_timeout_seconds") or 3),
                 )
             )
-            return {
-                "code": 0,
-                "message": "success",
-                "data": {
-                    "connected": reachable,
-                    "detail": (
-                        ""
-                        if reachable
-                        else "Web 制品仓库域名当前不可访问"
-                        if configured
-                        else "Web 页面库配置不完整"
-                    ),
-                },
-            }
-        cfg, token = await _build_codearts_download_context_async(
-            current_user,
-            db,
-            normalized_project_key,
-        )
-        region = str(cfg.get("region") or "").strip()
-        base_url = str(cfg.get("base_url") or "https://codeartsartifact.{region}.cqcloud.cwgy.com").rstrip("/")
-        base_url = _safe_format_path(base_url, region=region)
-        mode = _normalize_codearts_repository_mode(cfg.get("repository_mode"))
-        if mode == _CODEARTS_REPOSITORY_MODE_PRIVATE:
-            private_repo_id = str(cfg.get("private_repo_id") or "").strip()
-            if not private_repo_id:
-                raise HTTPException(status_code=400, detail="私有库仓库地址未配置完整")
-            await asyncio.to_thread(
-                _get_codearts_private_repository_info,
-                base_url,
-                token,
-                private_repo_id,
-            )
+            detail = "" if connected else "Web 制品仓库域名当前不可访问" if configured else "Web 页面库配置不完整"
         else:
-            await asyncio.to_thread(_get_codearts_project_list, base_url, token)
-        return {"code": 0, "message": "success", "data": {"connected": True, "detail": ""}}
+            phase = "iam"
+            cfg, token = await _build_codearts_download_context_async(
+                current_user,
+                db,
+                normalized_project_key,
+            )
+            phase = "repository_api"
+            region = str(cfg.get("region") or "").strip()
+            base_url = _safe_format_path(cfg["base_url"].rstrip("/"), region=region)
+            if _normalize_codearts_repository_mode(cfg.get("repository_mode")) == _CODEARTS_REPOSITORY_MODE_PRIVATE:
+                private_repo_id = str(cfg.get("private_repo_id") or "").strip()
+                if not private_repo_id:
+                    raise HTTPException(status_code=400, detail="私有库仓库地址未配置完整")
+                await asyncio.to_thread(_get_codearts_private_repository_info, base_url, token, private_repo_id)
+            else:
+                await asyncio.to_thread(_get_codearts_project_list, base_url, token)
+            connected, detail = True, ""
     except HTTPException as exc:
-        return {
-            "code": 0,
-            "message": "success",
-            "data": {"connected": False, "detail": str(exc.detail or "CodeArts 连接失败")},
-        }
+        failure_status = exc.status_code
+        connected, detail = False, str(exc.detail or "CodeArts 连接失败")
     except Exception as exc:
-        return {
-            "code": 0,
-            "message": "success",
-            "data": {"connected": False, "detail": f"CodeArts 连接失败：{str(exc)}"},
-        }
+        connected, detail = False, f"CodeArts 连接失败：{str(exc)}"
+    _log_event(
+        "repository.codearts_status.checked", project_key=normalized_project_key,
+        phase=phase, connected=connected, failure_status=failure_status,
+    )
+    return {"code": 0, "message": "success", "data": {"connected": connected, "detail": detail}}
 
 
 @router.get("/codearts/auto-sync/status", response_model=Response)
@@ -7319,6 +7372,21 @@ async def sync_codearts_project(
                 status_code=409,
                 detail=f"当前项目有执行中的烧录任务正在使用仓库包，请等待任务完成后再同步 CodeArts 数据：{'；'.join(task_lines)}{suffix}",
             )
+    if repository_mode == _CODEARTS_REPOSITORY_MODE_RELEASE:
+        # Fetch remote metadata before changing repository rows so slow requests
+        # cannot hold a local write transaction. Bound concurrent CodeArts calls.
+        detail_slots = asyncio.Semaphore(4)
+        user_log_context = _current_user_log_context(current_user)
+
+        async def enrich_release_file(item: dict) -> dict:
+            async with detail_slots:
+                detail = await asyncio.to_thread(
+                    _enrich_codearts_file_detail, base_url, token, project_id, item,
+                    user_log_context=user_log_context,
+                )
+            return {**item, "file_detail": detail}
+
+        codearts_files = await asyncio.gather(*(enrich_release_file(item) for item in codearts_files))
     project_stats = _build_project_stats(codearts_files)
 
     project_rows = (
@@ -7450,18 +7518,7 @@ async def sync_codearts_project(
         filename = str(item.get("name") or "artifact.bin").strip() or "artifact.bin"
         remote_repo_id = str(item.get("remote_repo_id") or "").strip() or None
         repo_detail = dict(item.get("repo_detail") or {})
-        if is_web_private:
-            file_detail = dict(item.get("file_detail") or {})
-        else:
-            file_detail = await asyncio.to_thread(
-                _enrich_codearts_file_detail,
-                base_url,
-                token,
-                project_id,
-                item,
-                user_log_context=_current_user_log_context(current_user),
-            )
-        resolved_version = _extract_repository_version(item, file_detail, repo_detail)
+        file_detail = dict(item.get("file_detail") or {})
         if is_web_private:
             authoritative_project_name = (
                 _normalize_codearts_web_display_text(
@@ -7494,6 +7551,14 @@ async def sync_codearts_project(
         display_path = str(item.get("display_path") or "").strip() or None
         sync_key = _codearts_file_sync_key(item)
         repo = existing_by_key.get(sync_key)
+        resolved_version = (
+            _normalize_repository_version(file_detail.get("version"))
+            or _extract_repository_version(file_detail)
+            or _normalize_repository_version(item.get("version"))
+            or _normalize_repository_version(getattr(repo, "version", None))
+        )
+        if resolved_version:
+            file_detail["version"] = resolved_version
         if not repo:
             repo = Repository(
                 name=filename,
@@ -7933,12 +7998,44 @@ async def import_codearts_artifact(
     }
 
 
+@router.get("/codearts/download/progress/{progress_id}", response_model=Response)
+def get_codearts_download_progress(
+    progress_id: uuid.UUID,
+    response: FastAPIResponse,
+    current_user: User = Depends(get_current_user),
+    _: None = Depends(require_permission("repository:download")),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return {"code": 0, "message": "success", "data": get_download_progress(current_user.id, progress_id.hex)}
+
+
 @router.post("/codearts/download/server", response_model=Response)
 async def download_codearts_artifact_to_server(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("repository:download")),
+):
+    progress_id = str(payload.get("progress_id") or "").strip()
+    if not progress_id:
+        return await _download_codearts_artifact(payload, db, current_user)
+    try:
+        progress_key = uuid.UUID(progress_id).hex
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="下载进度 ID 格式无效") from exc
+    try:
+        with track_download(current_user.id, progress_key) as progress:
+            return await _download_codearts_artifact(payload, db, current_user, download_progress=progress)
+    except DownloadProgressAlreadyTracked as exc:
+        raise HTTPException(status_code=409, detail="该下载正在进行") from exc
+
+
+async def _download_codearts_artifact(
+    payload: dict,
+    db: Session,
+    current_user: User,
+    *,
+    download_progress: Optional[DownloadProgress] = None,
 ):
     project_id = str(payload.get("project_id") or "").strip()
     download_uri = str(payload.get("download_uri") or "").strip()
@@ -7969,6 +8066,8 @@ async def download_codearts_artifact_to_server(
     preserved_server_target = None
 
     if repo_record:
+        if download_progress is not None:
+            download_progress.set_expected_bytes(repo_record.size)
         existing_location_state = _get_repository_location_state(repo_record, repo_file_detail)
         preserved_local_exists = bool(existing_location_state["local_exists"])
         preserved_local_path = existing_location_state["local_path"] if preserved_local_exists else None
@@ -8040,11 +8139,14 @@ async def download_codearts_artifact_to_server(
     download_root = _get_repository_download_root()
     filename = _guess_download_filename(download_candidates[0], preferred_name)
     file_path = build_encrypted_artifact_path(download_root, filename)
+    progress_options = {"download_progress": download_progress} if download_progress is not None else {}
 
     try:
         download_errors = []
         stored_artifact = None
         for candidate_index, candidate_uri in enumerate(download_candidates, start=1):
+            if download_progress is not None:
+                download_progress.update("connecting")
             try:
                 if is_web_download:
                     stored_artifact, _ = await asyncio.to_thread(
@@ -8055,6 +8157,7 @@ async def download_codearts_artifact_to_server(
                         original_name=filename,
                         click_target=web_click_target,
                         trace_id=f"{trace_id}-source-{candidate_index}",
+                        **progress_options,
                     )
                 else:
                     stored_artifact = await asyncio.to_thread(
@@ -8066,6 +8169,7 @@ async def download_codearts_artifact_to_server(
                         username=download_auth["username"],
                         password=download_auth["password"],
                         timeout_seconds=300,
+                        **progress_options,
                     )
                 download_uri = candidate_uri
                 break
@@ -8136,11 +8240,14 @@ async def download_codearts_artifact_to_server(
                 default=str,
             ),
         )
-        raise HTTPException(status_code=502, detail=f"CodeArts 源文件下载失败，尚未开始服务器传输：{str(e)}")
+        detail = "CodeArts 源文件下载失败" if target == "local" else "CodeArts 源文件下载失败，尚未开始服务器传输"
+        raise HTTPException(status_code=502, detail=f"{detail}：{str(e)}")
 
     md5v = stored_artifact.md5
     sha256v = stored_artifact.sha256
     size = stored_artifact.plaintext_size
+    if download_progress is not None:
+        download_progress.update("saving", size, size)
     _log_event(
         "repository.codearts_download.source_ready",
         **_current_user_log_context(current_user),
@@ -8186,6 +8293,8 @@ async def download_codearts_artifact_to_server(
     server_saved_path = None
 
     if target == "server" and server_transport == "ssh":
+        if download_progress is not None:
+            download_progress.update("transferring")
         _log_event(
             "repository.codearts_download.transfer.begin",
             **_current_user_log_context(current_user),
@@ -8209,6 +8318,8 @@ async def download_codearts_artifact_to_server(
             )
             raise HTTPException(status_code=502, detail=f"通过 SSH 传输到目标服务器失败：{str(e)}")
     elif target == "server" and server_ip and server_port:
+        if download_progress is not None:
+            download_progress.update("transferring")
         import urllib.request
         encrypted_filename = filename if filename.lower().endswith(".pcenc") else f"{filename}.pcenc"
         server_saved_path = _build_repository_server_saved_path(
@@ -8258,6 +8369,8 @@ async def download_codearts_artifact_to_server(
             )
             raise HTTPException(status_code=502, detail=f"内网传输到目标服务器失败：{str(e)}")
 
+    if download_progress is not None and server_saved_path:
+        download_progress.update("finalizing")
     local_saved_path = _normalize_repository_file_url(file_path)
     saved_path_url = server_saved_path or local_saved_path
 
@@ -8341,6 +8454,7 @@ async def download_codearts_artifact_to_server(
             "location_state": location_state,
             "filename": filename,
             "target_server": target_server,
+            "size": size,
         },
     }
 
@@ -8976,6 +9090,7 @@ def list_repositories(
     keyword: Optional[str] = None,
     project_key: Optional[str] = None,
     artifact_location: Optional[Literal["local", "server", "codearts"]] = None,
+    focus_id: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("repository:view")),
@@ -9018,22 +9133,44 @@ def list_repositories(
         row_mode.not_in((_CODEARTS_REPOSITORY_MODE_RELEASE, _CODEARTS_REPOSITORY_MODE_PRIVATE)),
         *visible_modes,
     ))
-    ordered = query.order_by(Repository.created_at.desc(), Repository.id.desc())
+    sort_columns = (Repository.created_at.desc(), Repository.id.desc())
+    ordered = query.order_by(*sort_columns)
     start = (page - 1) * page_size
     allowed_roots = _repository_allowed_roots()
     if artifact_location:
         # Local-copy availability is checked against the filesystem and can change independently of SQLite.
         total = 0
         data = []
+        page_rows = []
+        focused_rows = None
         for repo in ordered.yield_per(100):
             state = _get_repository_location_state(repo, _safe_json_loads(repo.file_detail_json), allowed_roots=allowed_roots)
             locations = state["available_locations"] or ["codearts"]
             if artifact_location in locations:
+                if focus_id is not None:
+                    if total % page_size == 0:
+                        page_rows = []
+                    page_rows.append(repo)
+                    if repo.id == focus_id:
+                        page = total // page_size + 1
+                        focused_rows = page_rows
                 if start <= total < start + page_size:
                     data.append(repo)
                 total += 1
+        if focused_rows is not None:
+            data = focused_rows
     else:
         total = query.count()
+        if focus_id is not None:
+            # Rank within the same scoped, sorted results used for normal pagination.
+            ranked = query.with_entities(
+                Repository.id,
+                func.row_number().over(order_by=sort_columns).label("position"),
+            ).subquery()
+            position = db.query(ranked.c.position).filter(ranked.c.id == focus_id).scalar()
+            if position is not None:
+                page = (position - 1) // page_size + 1
+                start = (page - 1) * page_size
         data = ordered.offset(start).limit(page_size).all()
 
     return {

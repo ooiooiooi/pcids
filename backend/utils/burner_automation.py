@@ -382,9 +382,9 @@ SYSTEM_SCRIPT_CATALOG = [
 
 SYSTEM_SCRIPT_BINDINGS = {
     "stlink_stm32_mcu_flash": {"ide_name": "STM32CubeIDE", "associated_ide": "STM32CubeIDE", "associated_board": "STM32F407VGT6开发板", "associated_burner": "ST-LINK"},
-    "jlink_v4_arm_mcu_flash": {"ide_name": "Keil uVision", "associated_ide": "Keil uVision", "associated_board": "LPC55S69评估板,STM32F407VGT6开发板", "associated_burner": "J-LINK"},
-    "pwlink_v2_arm_mcu_flash": {"ide_name": "Keil uVision", "associated_ide": "Keil uVision", "associated_board": "STM32F407VGT6开发板,LPC55S69评估板", "associated_burner": "PWLINK2"},
-    "gdlink_arm_mcu_flash": {"ide_name": "Keil uVision", "associated_ide": "Keil uVision", "associated_board": "GD32开发板,STM32F407VGT6开发板", "associated_burner": "GDLINK"},
+    "jlink_v4_arm_mcu_flash": {"ide_name": "Keil uVision", "associated_ide": "Keil uVision", "associated_board": "LPC55S69评估板,STM32F407VGT6开发板,STM32F103C8T6开发板1", "associated_burner": "J-LINK"},
+    "pwlink_v2_arm_mcu_flash": {"ide_name": "Keil uVision", "associated_ide": "Keil uVision", "associated_board": "STM32F407VGT6开发板,LPC55S69评估板,STM32F103C8T6开发板1,STM32F107VCT6", "associated_burner": "PWLINK2"},
+    "gdlink_arm_mcu_flash": {"ide_name": "Keil uVision", "associated_ide": "Keil uVision", "associated_board": "GD32开发板,STM32F407VGT6开发板,STM32F103C8T6开发板1", "associated_burner": "GDLINK"},
     "al321_fpga_mcu_flash": {"ide_name": "Vivado/ISE", "associated_ide": "Vivado/ISE", "associated_board": "Xilinx FPGA开发板", "associated_burner": "AL321"},
     "hdsc_ccid_arm_mcu_flash": {"ide_name": "HDSC ISP", "associated_ide": "HDSC ISP", "associated_board": "HDSC MCU开发板", "associated_burner": "HDSC CCID"},
     "xds510plus_dsp_flash": {"ide_name": "Code Composer Studio", "associated_ide": "Code Composer Studio", "associated_board": "TI系列板卡,TMS320F28335,DSP", "associated_burner": "XDS510plus"},
@@ -490,11 +490,13 @@ def _pyocd_preflight_helper_source() -> str:
         import argparse
         import difflib
         import json
+        import os
         import re
 
         from pyocd import __version__ as pyocd_version
         from pyocd.core.helpers import ConnectHelper
         from pyocd.target import TARGET, normalise_target_type_name
+        from pyocd.target.pack.pack_target import PackTargets
 
         TARGET_ALIASES = {alias_json}
         TARGET_REGEX_RULES = {regex_rules_json}
@@ -503,6 +505,11 @@ def _pyocd_preflight_helper_source() -> str:
         def _resolve_target(target_chip):
             raw = str(target_chip or "").strip()
             normalized_input = normalise_target_type_name(raw) if raw else ""
+            stm32f103c8 = bool(re.fullmatch(r"stm32f103c8(?:[a-z][0-9])?", normalized_input))
+            pack = os.environ.get("PCIDS_PYOCD_STM32F1_PACK", "") if stm32f103c8 else ""
+            use_pack = bool(pack and os.path.isfile(pack))
+            if use_pack:
+                PackTargets.populate_targets_from_pack(pack)
             candidates = []
             matched_by = ""
             target_keys = sorted(TARGET.keys())
@@ -519,7 +526,7 @@ def _pyocd_preflight_helper_source() -> str:
                 resolved = exact_candidate
             else:
                 resolved = ""
-            alias_target = TARGET_ALIASES.get(raw.upper())
+            alias_target = "stm32f103c8" if stm32f103c8 else TARGET_ALIASES.get(raw.upper())
             if not resolved and alias_target:
                 normalized_alias = _append_candidate(alias_target)
                 if normalized_alias and normalized_alias in TARGET:
@@ -541,6 +548,8 @@ def _pyocd_preflight_helper_source() -> str:
                 "candidates": candidates,
                 "resolved_target": resolved,
                 "target_supported": bool(resolved),
+                "use_stm32f1_pack": use_pack,
+                "stm32f1_pack_missing": stm32f103c8 and not use_pack and not resolved,
                 "matched_by": matched_by,
                 "resolution_reason": matched_by,
                 "close_matches": close_matches,
@@ -1408,7 +1417,9 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         set "PYOCD_TARGET_SUPPORTED="
         set "PYOCD_PROBE_MATCH_COUNT="
         set "PYOCD_RUNTIME_VERSION="
-        for /f "usebackq tokens=1,* delims==" %%A in (`powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $data=Get-Content -Raw -LiteralPath $env:PYOCD_PREFLIGHT_LOG | ConvertFrom-Json -ErrorAction Stop; Write-Output ('PYOCD_TARGET=' + [string]$data.resolved_target); Write-Output ('PYOCD_TARGET_SUPPORTED=' + $(if ($data.target_supported) {{ '1' }} else {{ '0' }})); Write-Output ('PYOCD_PROBE_MATCH_COUNT=' + [string]$data.exact_match_count); Write-Output ('PYOCD_RUNTIME_VERSION=' + [string]$data.pyocd_version)"`) do set "%%A=%%B"
+        set "PYOCD_ACTIVE_PACK="
+        set "PYOCD_STM32F1_PACK_MISSING="
+        for /f "usebackq tokens=1,* delims==" %%A in (`powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $data=Get-Content -Raw -LiteralPath $env:PYOCD_PREFLIGHT_LOG | ConvertFrom-Json -ErrorAction Stop; Write-Output ('PYOCD_TARGET=' + [string]$data.resolved_target); Write-Output ('PYOCD_TARGET_SUPPORTED=' + $(if ($data.target_supported) {{ '1' }} else {{ '0' }})); Write-Output ('PYOCD_PROBE_MATCH_COUNT=' + [string]$data.exact_match_count); Write-Output ('PYOCD_RUNTIME_VERSION=' + [string]$data.pyocd_version); if ($data.target.use_stm32f1_pack) {{ Write-Output ('PYOCD_ACTIVE_PACK=' + $env:PCIDS_PYOCD_STM32F1_PACK) }}; if ($data.target.stm32f1_pack_missing) {{ Write-Output 'PYOCD_STM32F1_PACK_MISSING=1' }}"`) do set "%%A=%%B"
         set "PYOCD_PREFLIGHT_PARSE_EXIT=!ERRORLEVEL!"
         del /f /q "!PYOCD_PREFLIGHT_LOG!" >nul 2>nul
         del /f /q "%PYOCD_HELPER%" >nul 2>nul
@@ -1418,6 +1429,7 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         )
         echo [INFO] pyOCD runtime version: !PYOCD_RUNTIME_VERSION!
         if not "!PYOCD_TARGET_SUPPORTED!"=="1" (
+          if "!PYOCD_STM32F1_PACK_MISSING!"=="1" echo [ERROR] STM32F103C8T6 缺少 STM32F1 离线器件包。
           echo [ERROR] 不支持的 pyOCD target: %TARGET_CHIP%
           exit /b 2
         )
@@ -1441,6 +1453,7 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         set "PYOCD_RETRY_FREQ={retry_frequency}"
         set "PYOCD_OPTIONS="
         if /I "%INTERFACE_TYPE%"=="JTAG" set "PYOCD_OPTIONS=-O dap_protocol=jtag"
+        if defined PYOCD_ACTIVE_PACK set PYOCD_OPTIONS=!PYOCD_OPTIONS! --pack "!PYOCD_ACTIVE_PACK!"
         set "PYOCD_STABILITY_OPTIONS=-O reset_type=hardware -O cmsis_dap.limit_packets=true -O jlink.non_interactive=false"
         set "PYOCD_FLASH_RESET_OPTION="
         if "%COMPLETION_ACTION%"=="不处理" set "PYOCD_FLASH_RESET_OPTION=--no-reset"

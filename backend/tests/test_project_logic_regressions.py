@@ -71,6 +71,42 @@ def test_project_search_paginates_visible_rows_and_checks_submission_scope(sessi
         assert error.value.status_code == 409
 
 
+@pytest.mark.parametrize("location", [None, "local"])
+def test_repository_focus_returns_page_in_visible_order(sessions, monkeypatch, location):
+    actor = SimpleNamespace(id=1, username="admin", get_permissions=lambda: ["all"])
+    monkeypatch.setattr(repositories, "_get_repository_location_state", lambda *_args, **_kwargs: {
+        "available_locations": ["local"],
+    })
+    monkeypatch.setattr(repositories, "repository_to_dict", lambda row, **_kwargs: {"id": row.id})
+    timestamp = datetime(2026, 12, 4)
+    with sessions() as db:
+        db.add_all([
+            Repository(id=id, name=f"image {id}", project_key="proj_a", created_at=timestamp)
+            for id in range(1, 7)
+        ])
+        db.add_all([
+            Repository(id=7, name="other project", project_key="proj_b", created_at=timestamp),
+            Repository(id=8, name="inactive image", project_key="proj_a", created_at=timestamp,
+                       source_type="codearts_sync", repo_detail_json='{"repository_mode":"private"}'),
+        ])
+        db.commit()
+
+        def page_for(focus_id):
+            return repositories.list_repositories(
+                page=1, page_size=2, project_key="proj_a", keyword=None, artifact_location=location,
+                focus_id=focus_id, db=db, current_user=actor,
+            )
+
+        located = page_for(3)
+        assert located["page"] == 2
+        assert located["total"] == 6
+        assert [row["id"] for row in located["data"]] == [4, 3]
+        for hidden_id in (7, 8):
+            missing = page_for(hidden_id)
+            assert missing["page"] == 1
+            assert [row["id"] for row in missing["data"]] == [6, 5]
+
+
 def test_injection_start_rolls_back_and_recovery_clears_legacy_orphans(sessions):
     with sessions() as db:
         pending = Injection(type="fixture", target="fixture", status=0)

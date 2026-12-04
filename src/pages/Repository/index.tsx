@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   App as AntdApp,
@@ -43,13 +43,15 @@ import UserIdentity from '../../components/UserIdentity'
 import ActionConfirm, { ActionConfirmDialog } from '../../components/ActionConfirm'
 import { Permission, usePermission } from '../../hooks'
 import EllipsisText from '../../components/EllipsisText'
+import DownloadProgressCard, { type DownloadSnapshot, type RepositoryDownload } from './DownloadProgressCard'
 
 type AnyNode = DataNode & Record<string, any>
 type InstallSource = 'local' | 'server' | 'codearts'
 type DownloadTarget = 'local' | 'server'
 type CodeartsRepositoryMode = 'release' | 'private' | 'web'
 type ProjectConfigIntent = 'create' | 'edit'
-const CODEARTS_CONNECTION_STATUS_TTL_MS = 30_000
+const CODEARTS_STATUS_INTERVAL_MS = 30_000
+const CODEARTS_RETRY_INTERVAL_MS = 10_000
 
 const CODEARTS_SYNC_DEFINITIVE_ERROR = '__pcidsCodeartsSyncDefinitive'
 
@@ -338,19 +340,20 @@ const Repository: React.FC = () => {
   const [expandedKeys, setExpandedKeys] = useState<string[]>([])
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
   const [selectedNodeKey, setSelectedNodeKey] = useState<string>('')
+  const selectedNodeKeyRef = useRef(selectedNodeKey)
+  selectedNodeKeyRef.current = selectedNodeKey
   const treeContainerRef = useRef<HTMLDivElement | null>(null)
   const nodeMapRef = useRef<Map<string, AnyNode>>(new Map())
 
   const [codeartsCfg, setCodeartsCfg] = useState<any>({})
   const [codeartsConnected, setCodeartsConnected] = useState(false)
   const [codeartsConnectionDetail, setCodeartsConnectionDetail] = useState('')
-  const [codeartsStatusCheckedAt, setCodeartsStatusCheckedAt] = useState(0)
   const [projectOptions, setProjectOptions] = useState<Array<{ label: string; value: string; repositoryMode: CodeartsRepositoryMode }>>([])
   const [currentProjectKey, setCurrentProjectKey] = useState<string>('')
   const activeProjectRef = useRef(currentProjectKey)
   activeProjectRef.current = currentProjectKey
   const connectionCheckSequence = useRef(0)
-  const connectionCheckInFlight = useRef<{ projectKey: string; promise: Promise<boolean>; requestId: object } | null>(null)
+  const connectionCheckInFlight = useRef<{ projectKey: string; promise: Promise<boolean>; controller: AbortController } | null>(null)
   const repositoryMode: CodeartsRepositoryMode = 'release'
   const initialProjectContextRef = useRef(getRepositoryProjectContext())
 
@@ -359,6 +362,7 @@ const Repository: React.FC = () => {
   const [configurationModeOverride, setConfigurationModeOverride] = useState<CodeartsRepositoryMode | null>(null)
   const [isMemberPermissionOpen, setIsMemberPermissionOpen] = useState(false)
   const [createProjectSubmitting, setCreateProjectSubmitting] = useState(false)
+  const [loadingProjectConfig, setLoadingProjectConfig] = useState(false)
   const [createProjectError, setCreateProjectError] = useState('')
   const [createProjectForm] = Form.useForm()
 
@@ -376,6 +380,7 @@ const Repository: React.FC = () => {
   const [inviteRole, setInviteRole] = useState<'admin' | 'member'>('member')
   const [inviteSubmitting, setInviteSubmitting] = useState(false)
   const [isRoleChangeOpen, setIsRoleChangeOpen] = useState(false)
+  const [roleSubmitting, setRoleSubmitting] = useState(false)
   const [roleForm] = Form.useForm()
   const [roleChangingUser, setRoleChangingUser] = useState<any>(null)
 
@@ -388,7 +393,10 @@ const Repository: React.FC = () => {
   const [permDraft, setPermDraft] = useState<Record<string, boolean>>({})
   const [permSaveNotice, setPermSaveNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
   const [downloading, setDownloading] = useState(false)
-  const [downloadTaskNotice, setDownloadTaskNotice] = useState<{ type: 'info' | 'success' | 'error'; message: string } | null>(null)
+  const [onlineInstalling, setOnlineInstalling] = useState(false)
+  const onlineInstallInFlight = useRef(false)
+  const downloadInFlight = useRef(false)
+  const [download, setDownload] = useState<RepositoryDownload | null>(null)
   const [syncTaskNotice, setSyncTaskNotice] = useState<{ type: 'info' | 'success' | 'error'; message: string } | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [syncingCodearts, setSyncingCodearts] = useState(false)
@@ -406,6 +414,8 @@ const Repository: React.FC = () => {
   const [deleteProjectOpen, setDeleteProjectOpen] = useState(false)
   const [deletingProject, setDeletingProject] = useState(false)
   const [deletingMemberId, setDeletingMemberId] = useState<number | null>(null)
+
+  useEffect(() => () => { onlineInstallInFlight.current = false }, [])
 
   const treeData: AnyNode[] = useMemo(() => {
     const map = new Map<string, AnyNode>()
@@ -550,66 +560,51 @@ const Repository: React.FC = () => {
     const sequence = ++connectionCheckSequence.current
     if (!projectKey) {
       setCodeartsCfg({})
-      setCodeartsConnected(false)
-      setCodeartsConnectionDetail('')
-      setCodeartsStatusCheckedAt(Date.now())
       return
     }
     try {
       const params = { project_key: projectKey || undefined }
       const [res]: any[] = await Promise.all([
         repositoryApi.getCodeartsConfig(params),
-        ensureFreshCodeartsConnection(true, projectKey),
+        checkCodeartsConnection(projectKey),
       ])
       if (projectKey !== activeProjectRef.current || sequence !== connectionCheckSequence.current) return
       if (res?.code === 0) setCodeartsCfg(res.data || {})
     } catch {
-      if (projectKey !== activeProjectRef.current || sequence !== connectionCheckSequence.current) return
-      setCodeartsConnected(false)
-      setCodeartsConnectionDetail('CodeArts 连接检测失败')
-      setCodeartsStatusCheckedAt(Date.now())
+      // The connection probe reports CodeArts reachability separately.
     }
   }
 
-  const ensureFreshCodeartsConnection = async (force = false, projectKey = currentProjectKey): Promise<boolean> => {
-    if (!projectKey) {
-      setCodeartsConnected(false)
-      setCodeartsConnectionDetail('请先选择项目')
-      setCodeartsStatusCheckedAt(Date.now())
-      return false
-    }
-    const now = Date.now()
-    if (!force && now - codeartsStatusCheckedAt < CODEARTS_CONNECTION_STATUS_TTL_MS) {
-      return codeartsConnected
-    }
+  const checkCodeartsConnection = useCallback(async (projectKey = currentProjectKey): Promise<boolean> => {
+    if (!projectKey || projectKey !== activeProjectRef.current || !navigator.onLine) return false
     const pending = connectionCheckInFlight.current
     if (pending?.projectKey === projectKey) return pending.promise
-    const requestId = {}
+    pending?.controller.abort()
+    const controller = new AbortController()
+    const { signal } = controller
     const promise: Promise<boolean> = (async () => {
       try {
-        const statusRes: any = await repositoryApi.getCodeartsStatus({ project_key: projectKey })
-        if (projectKey !== activeProjectRef.current || connectionCheckInFlight.current?.requestId !== requestId) return false
+        const statusRes: any = await repositoryApi.getCodeartsStatus({ project_key: projectKey }, signal)
+        if (signal.aborted || projectKey !== activeProjectRef.current) return false
         const connected = statusRes?.code === 0 && statusRes?.data?.connected === true
         setCodeartsConnected(connected)
         setCodeartsConnectionDetail(String(statusRes?.data?.detail || ''))
-        setCodeartsStatusCheckedAt(Date.now())
         return connected
       } catch (error: any) {
-        if (projectKey !== activeProjectRef.current || connectionCheckInFlight.current?.requestId !== requestId) return false
+        if (signal.aborted || projectKey !== activeProjectRef.current) return false
         const detail = String(error?.response?.data?.detail || 'CodeArts 连接检测失败').trim()
         setCodeartsConnected(false)
         setCodeartsConnectionDetail(detail)
-        setCodeartsStatusCheckedAt(Date.now())
         return false
       }
     })()
-    connectionCheckInFlight.current = { projectKey, promise, requestId }
+    connectionCheckInFlight.current = { projectKey, promise, controller }
     try {
       return await promise
     } finally {
       if (connectionCheckInFlight.current?.promise === promise) connectionCheckInFlight.current = null
     }
-  }
+  }, [currentProjectKey])
 
   const inferRegionFromRepoId = (repoId?: string) => {
     const text = String(repoId || '').trim()
@@ -674,19 +669,44 @@ const Repository: React.FC = () => {
 
   useEffect(() => {
     setCodeartsConnected(false)
-    setCodeartsStatusCheckedAt(0)
+    setCodeartsConnectionDetail(navigator.onLine ? '' : '当前网络已断开，恢复后会自动检测 CodeArts')
     void refreshCodeartsConfig()
-    const recheck = () => {
+    if (!currentProjectKey) return
+    const cancelProbe = () => {
+      const pending = connectionCheckInFlight.current
+      if (pending?.projectKey !== currentProjectKey) return
+      pending.controller.abort()
+      connectionCheckInFlight.current = null
+    }
+    const recheck = () => { void checkCodeartsConnection() }
+    const handleOffline = () => {
+      cancelProbe()
       setCodeartsConnected(false)
-      void refreshCodeartsConfig()
+      setCodeartsConnectionDetail('当前网络已断开，恢复后会自动检测 CodeArts')
     }
-    const timer = window.setInterval(recheck, CODEARTS_CONNECTION_STATUS_TTL_MS)
+    const handleOnline = () => {
+      cancelProbe()
+      recheck()
+    }
     window.addEventListener('focus', recheck)
+    window.addEventListener('offline', handleOffline)
+    window.addEventListener('online', handleOnline)
     return () => {
-      window.clearInterval(timer)
+      cancelProbe()
       window.removeEventListener('focus', recheck)
+      window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('online', handleOnline)
     }
-  }, [currentProjectKey])
+  }, [currentProjectKey, checkCodeartsConnection])
+
+  useEffect(() => {
+    if (!currentProjectKey) return
+    const intervalMs = codeartsConnected ? CODEARTS_STATUS_INTERVAL_MS : CODEARTS_RETRY_INTERVAL_MS
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void checkCodeartsConnection()
+    }, intervalMs)
+    return () => window.clearInterval(timer)
+  }, [currentProjectKey, codeartsConnected, checkCodeartsConnection])
 
   useEffect(() => {
     refreshTree()
@@ -985,7 +1005,11 @@ const Repository: React.FC = () => {
         message.open({ key: messageKey, type: 'error', content: errorText, duration: 5 })
       }
     } catch (e: any) {
-      if (consumeBackendServiceError(e)) return
+      if (consumeBackendServiceError(e)) {
+        message.destroy(messageKey)
+        setSyncTaskNotice(null)
+        return
+      }
       const detail = String(e?.response?.data?.detail || '').trim()
       if (e?.response?.status === 409 && detail) {
         setSyncTaskNotice({ type: 'error', message: detail })
@@ -995,90 +1019,92 @@ const Repository: React.FC = () => {
         const errorText = detail || '同步当前项目失败'
         setSyncTaskNotice({ type: 'error', message: errorText })
         message.open({ key: messageKey, type: 'error', content: errorText, duration: 5 })
+        void checkCodeartsConnection(projectKey)
       }
     } finally {
       setSyncingCodearts(false)
     }
   }
 
-  const handleDownloadArtifact = async (target: DownloadTarget, node: AnyNode, jumpAfterDownload = false) => {
-    if (!node?.project_id || !node?.download_uri) return
-    const connected = await ensureFreshCodeartsConnection(true)
-    if (!connected) {
-      message.warning(codeartsConnectionDetail || 'CodeArts 当前无法连接，请稍后重试或改用离线副本')
-      setDownloadTaskNotice({ type: 'error', message: codeartsConnectionDetail || 'CodeArts 当前无法连接' })
-      return
+  const activeDownloadId = download?.status === 'active' ? download.id : undefined
+  useEffect(() => {
+    if (!activeDownloadId) return
+    const controller = new AbortController()
+    let timer: number | undefined
+    const poll = async () => {
+      try {
+        const { data } = await repositoryApi.getDownloadProgress(activeDownloadId, controller.signal) as unknown as {
+          data: DownloadSnapshot | null
+        }
+        if (data && !controller.signal.aborted) {
+          setDownload((current) => current?.id === activeDownloadId && current.status === 'active'
+            ? { ...current, ...data }
+            : current)
+        }
+      } catch { /* The download request remains authoritative if polling is temporarily unavailable. */ }
+      finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(poll, 500)
+      }
     }
-    const messageKey = `repository-download-${node.repo_id || node.key}-${target}`
-    message.open({
-      key: messageKey,
-      type: 'loading',
-      content: target === 'server' ? '正在下载制品并传输到服务器，请稍候...' : '正在下载制品到本地，请稍候...',
-      duration: 0,
-    })
-    setDownloadTaskNotice({
-      type: 'info',
-      message: target === 'server' ? '正在下载 CodeArts 制品并传输到服务器...' : '正在下载 CodeArts 制品到本地...',
-    })
+    void poll()
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [activeDownloadId])
+
+  const handleDownloadArtifact = async (target: DownloadTarget, node: AnyNode, jumpAfterDownload = false) => {
+    if (!node?.project_id || !node?.download_uri || downloadInFlight.current) return
+    const progressId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+    downloadInFlight.current = true
     setDownloading(true)
+    setDownload({
+      id: progressId, target, filename: String(node.title || 'CodeArts 制品'), status: 'active', stage: 'connecting',
+      received_bytes: 0, total_bytes: null, estimated_total: false,
+    })
+    const finishDownload = (status: 'success' | 'error', detail: string, savedTarget = target) => {
+      setDownload((current) => current?.id === progressId
+        ? { ...current, status, detail, target: savedTarget }
+        : current)
+    }
     try {
+      const connected = await checkCodeartsConnection()
+      if (!connected) {
+        finishDownload('error', codeartsConnectionDetail || 'CodeArts 当前无法连接')
+        return
+      }
       const res: any = await repositoryApi.downloadCodeartsArtifactToServer({
         project_id: String(node.project_id),
         download_uri: String(node.download_uri || ''),
         name: String(node.title || 'CodeArts制品'),
         id: node.repo_id ? Number(node.repo_id) : undefined,
-        target
+        target,
+        progress_id: progressId,
       })
       if (res?.code === 0) {
         const responseLocationState = res?.data?.location_state || {}
         if (node.repo_id && Object.keys(responseLocationState).length > 0) {
           patchTreeNodeByRepoId(node.repo_id, (item) => mergeLocationStateIntoNode(item, responseLocationState))
         }
-        const localPath = String(responseLocationState?.local_path || res?.data?.local_path || '').trim()
-        const serverPath = String(responseLocationState?.server_path || res?.data?.server_path || '').trim()
-        const serverTarget = String(responseLocationState?.server_target || res?.data?.server_target || '').trim()
-        const locationLines = [
-          localPath ? `本地： ${localPath}` : '',
-          serverPath ? `服务器： ${serverPath}` : (serverTarget ? `服务器： ${serverTarget}` : ''),
-        ].filter(Boolean)
-        const locationText = locationLines.join('\n')
-        if (target === 'server') {
-          const targetServer = res?.data?.target_server
-          if (targetServer && targetServer !== 'local') {
-            message.open({ key: messageKey, type: 'success', content: `已下载并传输到目标服务器：${targetServer}`, duration: 5 })
-          } else {
-            const savedPath = String(serverPath || res?.data?.saved_path || '').trim()
-            message.open({ key: messageKey, type: 'success', content: savedPath ? `已下载到服务器：${savedPath}` : '已下载到服务器', duration: 5 })
-          }
-        } else {
-          const savedPath = String(localPath || res?.data?.saved_path || '').trim()
-          message.open({ key: messageKey, type: 'success', content: savedPath ? `已下载到本地：${savedPath}` : '已下载到本地', duration: 5 })
-        }
-        setDownloadTaskNotice({
-          type: 'success',
-          message: locationText || (target === 'server'
-            ? `制品已成功传输到服务器：${String(res?.data?.saved_path || res?.data?.target_server || '')}`
-            : `制品已成功下载到本地：${String(res?.data?.saved_path || '')}`),
-        })
+        const targetServer = res.data?.target_server
+        const savedTarget = targetServer && targetServer !== 'local' ? 'server' : 'local'
+        const savedPath = String(res.data?.saved_path || '').trim()
+        finishDownload('success', savedPath, savedTarget)
         await refreshTree()
         const idToJump = node.repo_id ? Number(node.repo_id) : undefined
         if (jumpAfterDownload && idToJump) {
-          jumpToWizard(idToJump, String(node.title || ''), target)
+          jumpToWizard(idToJump, String(node.title || ''), savedTarget)
         }
+      } else {
+        throw new Error(res?.message || '下载制品失败')
       }
     } catch (e: any) {
       const errorText = e?.response?.data?.detail || (target === 'server' ? '下载到服务器失败' : '下载到本地失败')
       setCodeartsConnected(false)
       setCodeartsConnectionDetail(String(errorText || 'CodeArts 下载失败'))
-      setCodeartsStatusCheckedAt(Date.now())
-      message.open({
-        key: messageKey,
-        type: 'error',
-        content: '下载制品失败',
-        duration: 4,
-      })
-      setDownloadTaskNotice({ type: 'error', message: `下载制品失败：${errorText}` })
+      finishDownload('error', String(errorText))
     } finally {
+      downloadInFlight.current = false
       setDownloading(false)
     }
   }
@@ -1187,17 +1213,27 @@ const Repository: React.FC = () => {
   }, [isCodeartsConnected, selectedNode])
 
   const handleOnlineInstallClick = async (node: AnyNode) => {
-    const locationState = getNodeLocationState(node)
-    const connected = await ensureFreshCodeartsConnection(true)
-    if (!connected) {
-      message.warning(codeartsConnectionDetail || 'CodeArts 当前无法连接，请使用已下载到本地的制品进行离线安装')
-      return
-    }
-    if (!locationState.remoteDownloadable) {
+    if (onlineInstallInFlight.current) return
+    if (!getNodeLocationState(node).remoteDownloadable) {
       message.warning('当前制品没有可用的 CodeArts 下载地址')
       return
     }
-    jumpToWizard(Number(node.repo_id), String(node.title || ''), 'codearts')
+    onlineInstallInFlight.current = true
+    setOnlineInstalling(true)
+    try {
+      const connected = await checkCodeartsConnection()
+      if (!onlineInstallInFlight.current || selectedNodeKeyRef.current !== String(node.key)) return
+      if (!connected) {
+        message.warning(codeartsConnectionDetail || 'CodeArts 当前无法连接，请使用已下载到本地的制品进行离线安装')
+        return
+      }
+      jumpToWizard(Number(node.repo_id), String(node.title || ''), 'codearts')
+    } finally {
+      if (onlineInstallInFlight.current) {
+        onlineInstallInFlight.current = false
+        setOnlineInstalling(false)
+      }
+    }
   }
 
   const moreMenuItems = useMemo(() => {
@@ -1210,6 +1246,7 @@ const Repository: React.FC = () => {
   }, [canDeleteCurrentProject, canInviteProjectMembers, canManageProjectPermissionsEffective, canSyncRepository, currentProjectKey])
 
   const handleMoreMenuClick = async ({ key }: { key: string }) => {
+    if (loadingProjectConfig) return
     if (key === 'create-project') {
       createProjectForm.resetFields()
       setProjectConfigIntent('create')
@@ -1222,12 +1259,18 @@ const Repository: React.FC = () => {
         message.error('请先选择项目')
         return
       }
-      createProjectForm.resetFields()
-      await refreshCodeartsConfig(currentProjectKey)
-      setProjectConfigIntent('edit')
-      setConfigurationModeOverride(null)
-      setCreateProjectError('')
-      setIsCreateProjectOpen(true)
+      setLoadingProjectConfig(true)
+      try {
+        await refreshCodeartsConfig(currentProjectKey)
+        if (activeProjectRef.current !== currentProjectKey) return
+        createProjectForm.resetFields()
+        setProjectConfigIntent('edit')
+        setConfigurationModeOverride(null)
+        setCreateProjectError('')
+        setIsCreateProjectOpen(true)
+      } finally {
+        setLoadingProjectConfig(false)
+      }
     }
     if (key === 'member-permission') {
       if (!currentProjectKey) {
@@ -1972,12 +2015,12 @@ const Repository: React.FC = () => {
         {
           label: '发布版本',
           value: firstFilled(
+            selectedNode.version,
             fileDetail.version,
             fileDetail.versionName,
             fileDetail.version_name,
             fileDetail.build_version,
             firstLeafDetail.version,
-            selectedNode.version,
             '-',
           ),
         },
@@ -2060,10 +2103,13 @@ const Repository: React.FC = () => {
             <Dropdown
               menu={{ items: moreMenuItems as any, onClick: handleMoreMenuClick as any }}
               trigger={['click']}
+              disabled={loadingProjectConfig}
             >
               <Button
                 type="text"
                 aria-label="更多项目操作"
+                aria-busy={loadingProjectConfig}
+                loading={loadingProjectConfig}
                 icon={<EllipsisOutlined style={{ fontSize: 22 }} />}
                 style={{ width: 36, height: 36, padding: 0, boxShadow: 'none' }}
               />
@@ -2176,7 +2222,11 @@ const Repository: React.FC = () => {
                 {selectedNode.repo_id && (
                   <Space size={16}>
                     {actionState.showOnlineInstall && canDownloadProjectArtifact && canInstallProjectArtifact ? (
-                      <PagePrimaryButton loading={downloading} onClick={() => handleOnlineInstallClick(selectedNode)}>
+                      <PagePrimaryButton
+                        loading={onlineInstalling}
+                        aria-busy={onlineInstalling}
+                        onClick={() => handleOnlineInstallClick(selectedNode)}
+                      >
                         在线安装
                       </PagePrimaryButton>
                     ) : null}
@@ -2208,8 +2258,8 @@ const Repository: React.FC = () => {
                         trigger={['click']}
                         disabled={downloading}
                       >
-                        <ActionLinkButton>
-                          下载 <DownOutlined />
+                        <ActionLinkButton loading={downloading} aria-busy={downloading}>
+                          下载 {!downloading && <DownOutlined />}
                         </ActionLinkButton>
                       </Dropdown>
                     ) : null}
@@ -2229,16 +2279,7 @@ const Repository: React.FC = () => {
                   </Space>
                 )}
               </div>
-              {downloadTaskNotice ? (
-                <Alert
-                  showIcon
-                  closable
-                  type={downloadTaskNotice.type}
-                  message={downloadTaskNotice.message}
-                  onClose={() => setDownloadTaskNotice(null)}
-                  style={{ marginBottom: 20 }}
-                />
-              ) : null}
+              {download && <DownloadProgressCard download={download} onDismiss={() => setDownload(null)} />}
               <div style={{ display: 'grid', gridTemplateColumns: '180px 1fr', rowGap: 16, columnGap: 16 }}>
                 {detailPairs.map((p) => (
                   <div key={p.label} style={{ display: 'contents' }}>
@@ -2492,14 +2533,20 @@ const Repository: React.FC = () => {
         open={isRoleChangeOpen}
         okText="确 定"
         cancelText="取 消"
+        confirmLoading={roleSubmitting}
+        okButtonProps={{ 'aria-busy': roleSubmitting }}
+        cancelButtonProps={{ disabled: roleSubmitting }}
         onOk={() => roleForm.submit()}
-        onCancel={() => setIsRoleChangeOpen(false)}
+        onCancel={() => {
+          if (!roleSubmitting) setIsRoleChangeOpen(false)
+        }}
       >
         <Form
           layout="vertical"
           form={roleForm}
           onFinish={async (values) => {
-            if (!roleChangingUser) return
+            if (!roleChangingUser || roleSubmitting) return
+            setRoleSubmitting(true)
             try {
               const res: any = await repositoryApi.updateProjectMemberRole(currentProjectKey, Number(roleChangingUser.user_id), { role: values.role })
               if (res?.code === 0) {
@@ -2509,6 +2556,8 @@ const Repository: React.FC = () => {
               }
             } catch {
               message.error('更新失败')
+            } finally {
+              setRoleSubmitting(false)
             }
           }}
         >

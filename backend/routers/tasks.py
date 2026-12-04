@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, HTTPException, Query, Request, Response as FastAPIResponse, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
-from sqlalchemy import or_, text
+from sqlalchemy import case, func, or_, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from jose import JWTError, jwt
@@ -385,6 +385,15 @@ def _should_restore_burner_environment(script_name: Optional[str], env: Mapping[
     if script_succeeded:
         return True
     return str(env.get("PCIDS_FINAL_ATTEMPT") or "1").strip() == "1"
+
+
+def _should_stream_local_script_output(script_name: str, script_type: Optional[str], is_burning_task: bool) -> bool:
+    # The AL321 wrapper writes each Vitis log line to stdout as it runs.
+    return (
+        not is_burning_task
+        or _normalize_script_type(script_type) != "bat"
+        or script_name.strip().lower() == "al321_fpga_mcu_flash"
+    )
 
 
 async def _run_subprocess_command(
@@ -2426,13 +2435,63 @@ def _normalize_checksum(v: Optional[str]) -> Optional[str]:
     return "".join(str(v).strip().split()).lower()
 
 
-def _repository_baseline(db: Session, repository_id: Optional[int]) -> tuple[Optional[int], Optional[str]]:
-    baseline = (db.query(BurningTask)
-                .filter(BurningTask.repository_id == repository_id, BurningTask.status == int(TaskStatus.SUCCESS))
-                .order_by(BurningTask.finished_at.desc(), BurningTask.id.desc()).first()) if repository_id else None
-    checksum = (_normalize_checksum(getattr(baseline, "current_sha256", None))
-                or _normalize_checksum(getattr(baseline, "current_md5", None)))
-    return getattr(baseline, "id", None), checksum
+@dataclass(frozen=True)
+class _RepositoryBaseline:
+    task_id: Optional[int] = None
+    checksum: Optional[str] = None
+    version: str = ""
+
+    @property
+    def available(self) -> bool:
+        return bool(self.checksum or self.version)
+
+    def matches(self, version: str, md5: Optional[str], sha256: Optional[str]) -> bool:
+        if not self.available or (self.version and self.version != version):
+            return False
+        if not self.checksum:
+            return True
+        current = md5 if len(self.checksum) == 32 else sha256
+        return evaluate_version_consistency(self.checksum, current) == 1
+
+
+def _repository_baseline(db: Session, repo: Optional[Repository]) -> _RepositoryBaseline:
+    if repo is None:
+        return _RepositoryBaseline()
+    artifact_match = BurningTask.repository_id == repo.id
+    valid_log = case((func.json_valid(Record.log_data) == 1, Record.log_data))
+    recorded_task_id = func.json_extract(valid_log, "$.task_id")
+    if repo.project_key:
+        matching_repositories = select(Repository.id).where(
+            Repository.project_key == repo.project_key,
+            Repository.name == repo.name,
+        )
+        # Removing a repository row detaches task and record references.
+        detached_tasks = select(recorded_task_id).where(
+            Record.repository_id.is_(None),
+            Record.project_key == repo.project_key,
+            Record.software_name == repo.name,
+        )
+        artifact_match = or_(BurningTask.repository_id.in_(matching_repositories), BurningTask.id.in_(detached_tasks))
+    baseline = (
+        db.query(BurningTask)
+        .filter(artifact_match, BurningTask.status == int(TaskStatus.SUCCESS))
+        .order_by(BurningTask.finished_at.desc(), BurningTask.id.desc())
+        .first()
+    )
+    if baseline is None:
+        return _RepositoryBaseline()
+    snapshot = _safe_json_loads(baseline.report_snapshot_json)
+    version = _first_text(snapshot.get("software_version"))
+    if not version:
+        record = db.query(Record.log_data).filter(recorded_task_id == baseline.id).order_by(Record.id.desc()).first()
+        if record:
+            log_data = _safe_json_loads(record.log_data)
+            version = _first_text(log_data.get("software_version"), log_data.get("artifact_version"))
+    return _RepositoryBaseline(
+        baseline.id,
+        _normalize_checksum(baseline.current_sha256) or _normalize_checksum(baseline.current_md5),
+        version,
+    )
 
 
 def _override_binding(task: BurningTask, config: dict) -> str:
@@ -2506,9 +2565,11 @@ async def _submission_checks(db: Session, task: BurningTask, repo: Repository, c
     task.expected_checksum = _get_repository_checksum(repo) or None
     config["expected_checksum"] = task.expected_checksum
     config["_execution_revision"] = _execution_revision(db, task)
-    baseline_id, baseline = _repository_baseline(db, task.repository_id)
-    task.history_checksum = baseline
-    config["history_checksum"] = baseline
+    baseline = _repository_baseline(db, repo)
+    if task.version_check and not baseline.available:
+        raise HTTPException(status_code=400, detail="当前软件暂无历史烧录基线，无法启用版本校验")
+    task.history_checksum = baseline.checksum
+    config["history_checksum"] = baseline.checksum
     preparation_config = {**config, "keep_local": False} if preflight_only else config
     repo, cleanup_plan = await asyncio.to_thread(
         _ensure_repository_file_available_for_execution, db, repo, user, burner=burner, config=preparation_config,
@@ -2530,15 +2591,17 @@ async def _submission_checks(db: Session, task: BurningTask, repo: Repository, c
     finally:
         if preflight_only:
             _cleanup_repository_artifacts_after_execution(db, repo, None, cleanup_plan)
-    baseline_id, baseline = _repository_baseline(db, task.repository_id)
-    task.history_checksum = baseline
-    config["history_checksum"] = baseline
-    if task.version_check and not baseline:
+    baseline = _repository_baseline(db, repo)
+    current_version = _get_repository_version_text(repo)
+    task.history_checksum = baseline.checksum
+    config["history_checksum"] = baseline.checksum
+    config["_consistency_versions"] = {"history": baseline.version, "current": current_version}
+    if task.version_check and not baseline.available:
         raise HTTPException(status_code=409, detail="版本一致性比对失败：最新成功烧录基线已不可用")
     integrity_passed = (not task.integrity or task.expected_checksum in {md5v, sha256v})
-    current = md5v if baseline and len(baseline) == 32 else sha256v
-    mismatch = bool(task.version_check and baseline and baseline != current)
-    return {"baseline_id": baseline_id, "baseline": baseline, "md5": md5v, "sha256": sha256v,
+    mismatch = bool(task.version_check and not baseline.matches(current_version, md5v, sha256v))
+    return {"baseline_id": baseline.task_id, "baseline": baseline.checksum, "md5": md5v, "sha256": sha256v,
+            "history_version": baseline.version, "current_version": current_version,
             "integrity_passed": integrity_passed, "version_mismatch": mismatch}
 
 
@@ -3112,8 +3175,6 @@ def _validate_task_creation_payload(
 
     if config.get("integrity") and not _get_repository_checksum(repo):
         raise HTTPException(status_code=400, detail="当前软件缺少MD5/SHA256校验值，无法启用完整性校验")
-    if config.get("version_check") and not str(config.get("history_checksum") or "").strip():
-        raise HTTPException(status_code=400, detail="当前软件版本暂无历史烧录基线，无法启用版本校验")
 
     task_type = _get_task_type(task, config)
     product = db.query(Product).filter(Product.id == task.product_id).first() if getattr(task, "product_id", None) else None
@@ -3283,16 +3344,19 @@ async def get_task_wizard_context(
 async def get_version_baseline_status(
     repository_id: int = Query(..., ge=1),
     db: Session = Depends(get_db),
-    _current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
 ):
-    baseline_id, baseline_checksum = _repository_baseline(db, repository_id)
+    repo = db.get(Repository, repository_id)
+    if repo and repo.project_key:
+        _require_project_permission(db, repo.project_key, current_user, "mark_flash_file")
+    baseline = _repository_baseline(db, repo)
     return {
         "code": 0,
         "message": "success",
         "data": {
-            "has_baseline": bool(baseline_id and baseline_checksum),
-            "history_checksum": baseline_checksum or None,
-            "baseline_task_id": baseline_id,
+            "has_baseline": baseline.available,
+            "history_checksum": baseline.checksum,
+            "baseline_task_id": baseline.task_id,
         },
     }
 
@@ -6939,11 +7003,15 @@ async def simulate_burning_process(
                 execution_monitor.record("integrity", "skipped", "INTEGRITY CHECK OFF")
 
             if task.version_check:
-                baseline_id, hist = _repository_baseline(db, task.repository_id)
-                task.history_checksum = hist
-                curr = (_normalize_checksum(task.current_md5) if hist and len(hist) == 32
-                        else _normalize_checksum(task.current_sha256))
-                task.consistency_passed = evaluate_version_consistency(hist, curr) if hist and curr else 0
+                baseline = _repository_baseline(db, repo)
+                current_version = _get_repository_version_text(repo)
+                task.history_checksum = baseline.checksum
+                task.consistency_passed = int(baseline.matches(current_version, task.current_md5, task.current_sha256))
+                config["_consistency_versions"] = {"history": baseline.version, "current": current_version}
+                task.report_snapshot_json = json.dumps({
+                    **_safe_json_loads(task.report_snapshot_json),
+                    "history_version": baseline.version,
+                }, ensure_ascii=False)
                 task.override_confirmed = 0
                 config["_execution_revision"] = _execution_revision(db, task)
                 if operator_user and config.get("_override_token"):
@@ -6954,7 +7022,7 @@ async def simulate_burning_process(
                             db.expire(operator_user.role, ["permissions"])
                         _require_override_permission(operator_user)
                         task.override_confirmed = int(_verify_override_token(
-                            config["_override_token"], task, config, operator_user, baseline_id, hist,
+                            config["_override_token"], task, config, operator_user, baseline.task_id, baseline.checksum,
                             task.current_md5, task.current_sha256,
                         ))
                     except HTTPException:
@@ -7276,15 +7344,12 @@ async def simulate_burning_process(
                         else:
                             live_script_chunks: list[str] = []
                             last_live_commit_at = 0.0
-                            normalized_script_type = _normalize_script_type(getattr(resolved_script, "type", None))
-                            allow_live_script_output = not (
-                                is_burning_task and normalized_script_type == "bat"
+                            allow_live_script_output = _should_stream_local_script_output(
+                                resolved_script.name or "", resolved_script.type, is_burning_task,
                             )
 
                             async def _append_live_script_output(_stream_name: str, text: str) -> None:
                                 nonlocal last_live_commit_at
-                                if not allow_live_script_output:
-                                    return
                                 live_script_chunks.append(text)
                                 now = time.monotonic()
                                 if now - last_live_commit_at < 0.7:
@@ -8143,6 +8208,7 @@ def task_to_dict(
         "integrity_passed": t.integrity_passed,
         "version_check": t.version_check,
         "history_checksum": t.history_checksum,
+        "history_version": normalize_text(snapshot.get("history_version")),
         "consistency_passed": t.consistency_passed,
         "override_confirmed": t.override_confirmed,
         "product_id": t.product_id,
@@ -8455,7 +8521,6 @@ def _prepare_submission_config(db: Session, task: BurningTask, current_user: Use
     config = _parse_task_config(task)
     config.pop("_override_token", None)
     config.pop("_write_verify_result", None)
-    config["history_checksum"] = _repository_baseline(db, task.repository_id)[1]
     selected_burner = _resolve_missing_task_burner(db, task, config)
     if selected_burner and selected_burner.agent_url:
         task.agent_url = selected_burner.agent_url

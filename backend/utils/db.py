@@ -225,13 +225,13 @@ DEFAULT_PRODUCT_CATALOG = [
     {
         "name": "HDSC MCU开发板",
         "chip_type": "ARM",
-        "chip_model": "HDSC MCU",
+        "chip_model": "HC32L130J8TA",
         "serial_number": "HDSCMCU0001",
         "voltage": "DC 5V",
         "temp_range": "-40~85",
         "burn_interface": ["SWD"],
         "interface": ["USB"],
-        "config_description": "HDSC MCU 开发板，适配 HDSC ISP/HDSC CCID 烧录流程",
+        "config_description": "HDSC HC32L130J8TA 开发板，适配 HDSC ISP/HDSC CCID 烧录流程",
     },
     {
         "name": "Gowin FPGA",
@@ -287,6 +287,24 @@ DEFAULT_PRODUCT_CATALOG = [
         "burn_interface": ["UART"],
         "interface": ["以太网", "UART"],
         "config_description": "bspls2kpcm2k01 板卡，默认目标文件为 /media/hdd0/bspls2kpcm2k01.elf",
+    },
+    {
+        "name": "STM32F103C8T6开发板1",
+        "chip_type": "ARM",
+        "chip_model": "STM32F103C8T6",
+        "serial_number": "STM32F103C8T6-001",
+        "burn_interface": ["JTAG", "SWD"],
+        "interface": ["USB"],
+        "config_description": "STM32F103C8T6 开发板，支持 JTAG/SWD 烧录",
+    },
+    {
+        "name": "STM32F107VCT6",
+        "chip_type": "ARM",
+        "chip_model": "STM32F107VCT6",
+        "serial_number": "STM32F107VCT6-001",
+        "burn_interface": ["SWD"],
+        "interface": ["CAN"],
+        "config_description": "STM32F107VCT6 板卡，支持 SWD 烧录及 CAN 通信",
     },
 ]
 

@@ -53,6 +53,17 @@ class TaskExecutionRuleTests(unittest.TestCase):
         self.assertEqual(get_task_timeout_seconds({"timeout_minutes": 2}, default=120), 120)
         self.assertEqual(get_task_timeout_seconds({"timeout_minutes": 120}, default=120), 7200)
 
+    def test_hdsc_requires_a_specific_chip_model(self):
+        script = build_script({}, name="hdsc_ccid_arm_mcu_flash")
+        for target in ("", "HDSC MCU", "HDSC MCU开发板"):
+            with self.subTest(target=target), self.assertRaises(HTTPException) as context:
+                validate_script_execution_config({"target_chip": target}, script, artifact_name="Project.hex")
+            self.assertEqual(context.exception.status_code, 400)
+            self.assertIn("实际芯片型号", context.exception.detail)
+
+        config = validate_script_execution_config({"chip_model": "HC32L130J8TA"}, script, artifact_name="Project.hex")
+        self.assertEqual(config["chip_model"], "HC32L130J8TA")
+
     def test_hex_artifact_allows_empty_start_address(self):
         script = build_script(
             {

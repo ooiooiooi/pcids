@@ -2036,7 +2036,8 @@ const extractPayloadDisplayText = (value: any) => {
 
   useEffect(() => {
     if (activeTab !== 'test' || shouldHydrateCurrentProtocolForm) return
-    let cancelled = false
+    const controller = new AbortController()
+    const { signal } = controller
 
     const scanAvailableChannels = async () => {
       setChannelScanLoadingMap((prev) => ({ ...prev, [currentModuleKind]: true }))
@@ -2044,20 +2045,19 @@ const extractPayloadDisplayText = (value: any) => {
         const currentValues = protocolForm.getFieldsValue()
         const requestedConfig = pickConnectionConfig(currentModuleKind, currentValues)
         const res: any = await protocolTestApi.scanChannel({
-          target: selectedTargetLabel || undefined,
           protocol: currentModuleKind,
           config: requestedConfig,
-        })
-        if (cancelled || res?.code !== 0) return
+        }, signal)
+        if (signal.aborted || res?.code !== 0) return
         const resolvedKind = normalizeModuleKind(res.data?.protocol || currentModuleKind)
         const mergedConfig = mergeConnectionConfig(resolvedKind, res.data?.config, requestedConfig)
         setScannedChannelConfigs((prev) => ({ ...prev, [resolvedKind]: mergedConfig }))
       } catch (error: any) {
-        if (cancelled) return
+        if (signal.aborted) return
         if (consumeBackendServiceError(error)) return
         message.warning(getErrorMessage(error, '自动扫描可用通道失败，请确认后端服务已重启并可访问当前设备'))
       } finally {
-        if (!cancelled) {
+        if (!signal.aborted) {
           setChannelScanLoadingMap((prev) => ({ ...prev, [currentModuleKind]: false }))
         }
       }
@@ -2065,10 +2065,8 @@ const extractPayloadDisplayText = (value: any) => {
 
     void scanAvailableChannels()
 
-    return () => {
-      cancelled = true
-    }
-  }, [activeTab, currentModuleKind, protocolForm, selectedTargetLabel, shouldHydrateCurrentProtocolForm])
+    return () => controller.abort()
+  }, [activeTab, currentModuleKind, protocolForm, shouldHydrateCurrentProtocolForm])
 
   useEffect(() => {
     if (activeModule !== 'gpio') return
@@ -2641,7 +2639,6 @@ const extractPayloadDisplayText = (value: any) => {
       const currentValues = protocolForm.getFieldsValue()
       const requestedConfig = pickConnectionConfig(gpioModuleKey, currentValues)
       const res: any = await protocolTestApi.scanChannel({
-        target: selectedTargetLabel || undefined,
         protocol: gpioModuleKey,
         config: requestedConfig,
       })

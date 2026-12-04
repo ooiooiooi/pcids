@@ -1,27 +1,28 @@
-import React from 'react'
+import React, { lazy } from 'react'
 import ReactDOM from 'react-dom/client'
-import { HashRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { HashRouter, Routes, Route, Navigate, useOutletContext } from 'react-router-dom'
 import { ConfigProvider, App as AntdApp, message } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import App from './App'
 import Login from './pages/Login'
-import Workbench from './pages/Workbench'
-import Repository from './pages/Repository'
-import Burning from './pages/Burning'
-import Injection from './pages/Injection'
-import Protocol from './pages/Protocol'
-import Record from './pages/Record'
-import Product from './pages/Product'
-import Burner from './pages/Burner'
-import Script from './pages/Script'
-import LoginLog from './pages/LoginLog'
-import OperationLog from './pages/OperationLog'
-import User from './pages/User'
-import Role from './pages/Role'
 import BackendServiceErrorNotice from './components/BackendServiceErrorNotice'
 import LicenseGate from './components/LicenseGate'
 import { installGlobalBackendFetchGuard, installGlobalBackendMessageGuard } from './services/backendErrorCenter'
 import './styles/index.css'
+
+const Workbench = lazy(() => import('./pages/Workbench'))
+const Repository = lazy(() => import('./pages/Repository'))
+const Burning = lazy(() => import('./pages/Burning'))
+const Injection = lazy(() => import('./pages/Injection'))
+const Protocol = lazy(() => import('./pages/Protocol'))
+const Record = lazy(() => import('./pages/Record'))
+const Product = lazy(() => import('./pages/Product'))
+const Burner = lazy(() => import('./pages/Burner'))
+const Script = lazy(() => import('./pages/Script'))
+const LoginLog = lazy(() => import('./pages/LoginLog'))
+const OperationLog = lazy(() => import('./pages/OperationLog'))
+const User = lazy(() => import('./pages/User'))
+const Role = lazy(() => import('./pages/Role'))
 
 // 配置 Ant Design 主题
 const theme = {
@@ -56,12 +57,9 @@ const theme = {
   },
 }
 
-import { useOutletContext } from 'react-router-dom'
-
-// Workbench 包装组件，用于传递 context
 const WorkbenchWrapper = () => {
-  const context = useOutletContext<any>()
-  return <Workbench onOpenMessage={context?.openMessage} />
+  const { openMessage } = useOutletContext<{ openMessage: () => void }>()
+  return <Workbench onOpenMessage={openMessage} />
 }
 
 installGlobalBackendFetchGuard()

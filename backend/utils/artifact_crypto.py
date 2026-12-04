@@ -11,7 +11,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Iterator, Optional
+from typing import BinaryIO, Callable, Iterator, Optional
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -163,6 +163,7 @@ def store_encrypted_artifact(
     *,
     original_name: Optional[str] = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    on_progress: Optional[Callable[[int], None]] = None,
 ) -> StoredArtifact:
     destination = Path(destination_path).expanduser().resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -211,6 +212,8 @@ def store_encrypted_artifact(
                 encrypted_file.write(struct.pack(">I", len(encrypted_chunk)))
                 encrypted_file.write(encrypted_chunk)
                 chunk_index += 1
+                if on_progress is not None:
+                    on_progress(plaintext_size)
 
         os.replace(temp_destination, destination)
         encrypted_size = os.path.getsize(destination)

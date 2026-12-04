@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from backend.models import Base, BurningTask, Repository
+from backend.models import Base, BurningTask, Record, Repository
 from backend.routers import tasks
 from backend.routers.auth import get_current_user
 from backend.utils.db import get_db
@@ -50,14 +50,63 @@ def context(tmp_path, monkeypatch):
                            payload=payload, user=user, repo_id=repo_id, actual=actual)
 
 
-def token(context):
+def token(context, baseline_checksum="a" * 64):
     response = context.client.post("/api/tasks/preflight", json=context.payload)
     assert response.status_code == 200, response.text
     checks = response.json()["data"]
     assert checks["sha256"] == context.actual
-    assert checks["baseline"] == "a" * 64
+    assert checks["baseline"] == baseline_checksum
     assert checks["version_mismatch"] and checks["integrity_passed"]
     return checks["override_token"]
+
+
+@pytest.mark.parametrize("history_source", ["same_row", "same_name", "detached_record", "version_only"])
+def test_same_name_version_change_requires_confirmation_even_with_unchanged_file(context, history_source):
+    with context.sessions() as db:
+        repo = db.get(Repository, context.repo_id)
+        repo.project_key = "proj-local"
+        repo.version = "2.0"
+        baseline = db.query(BurningTask).one()
+        baseline.current_sha256 = None if history_source == "version_only" else context.actual
+        if history_source == "detached_record":
+            baseline.repository_id = None
+            db.add(Record(project_key=repo.project_key, software_name=repo.name, result="成功",
+                          operation_time=datetime.now(),
+                          log_data=json.dumps({"task_id": baseline.id, "software_version": "1.0"})))
+        else:
+            baseline.report_snapshot_json = json.dumps({"software_version": "1.0"})
+        if history_source == "same_name":
+            old_repo = Repository(name=repo.name, project_key=repo.project_key, version="1.0")
+            db.add(old_repo)
+            db.flush()
+            baseline.repository_id = old_repo.id
+        unrelated = Repository(name=repo.name, project_key="proj-other", version="2.0")
+        db.add(unrelated)
+        db.flush()
+        db.add(BurningTask(software_name=repo.name, repository_id=unrelated.id, status=2,
+                           current_sha256=context.actual, finished_at=datetime.now(),
+                           report_snapshot_json=json.dumps({"software_version": "2.0"})))
+        db.commit()
+
+    baseline_status = context.client.get("/api/tasks/version-baseline", params={"repository_id": context.repo_id})
+    assert baseline_status.json()["data"]["has_baseline"] is True
+    preflight = context.client.post("/api/tasks/preflight", json=context.payload)
+    assert preflight.status_code == 200, preflight.text
+    checks = preflight.json()["data"]
+    assert checks["history_version"] == "1.0" and checks["current_version"] == "2.0"
+    assert checks["version_mismatch"] and checks["integrity_passed"]
+    assert context.client.post("/api/tasks", json=context.payload).status_code == 409
+
+    with context.sessions() as db:
+        db.get(Repository, context.repo_id).version = "3.0"
+        db.commit()
+    rejected = context.client.post("/api/tasks", json={**context.payload, "override_token": checks["override_token"]})
+    assert rejected.status_code == 409
+    with context.sessions() as db:
+        db.get(Repository, context.repo_id).version = "1.0"
+        db.commit()
+    unchanged = context.client.post("/api/tasks/preflight", json=context.payload).json()["data"]
+    assert not unchanged["version_mismatch"]
 
 
 def test_confirmation_creates_one_task_without_failed_draft(context):
@@ -266,7 +315,7 @@ def test_missing_runtime_local_source_never_falls_back_to_server(context, monkey
 
 
 @pytest.mark.parametrize("change", [
-    "unchanged", "file", "baseline", "revision", "hash", "permission", "disabled", "token_version",
+    "unchanged", "version_only", "changed_version", "file", "baseline", "revision", "hash", "permission", "disabled", "token_version",
 ])
 def test_execution_rechecks_confirmation_and_never_retries_deterministic_failure(context, monkeypatch, change):
     import asyncio
@@ -275,7 +324,15 @@ def test_execution_rechecks_confirmation_and_never_retries_deterministic_failure
     config = json.loads(context.payload["config_json"])
     config["retries"] = 3
     context.payload["config_json"] = json.dumps(config)
-    confirmation = token(context)
+    if change in {"version_only", "changed_version"}:
+        with context.sessions() as db:
+            baseline = db.query(BurningTask).one()
+            baseline.current_sha256 = context.actual
+            baseline.report_snapshot_json = json.dumps({"software_version": "0.9"})
+            db.commit()
+        confirmation = token(context, context.actual)
+    else:
+        confirmation = token(context)
     created = context.client.post("/api/tasks", json={**context.payload, "override_token": confirmation})
     task_id = created.json()["data"]["id"]
     with context.sessions() as db:
@@ -288,6 +345,8 @@ def test_execution_rechecks_confirmation_and_never_retries_deterministic_failure
         if change == "baseline":
             db.add(BurningTask(software_name="firmware", repository_id=context.repo_id,
                                status=2, current_sha256="b" * 64, finished_at=datetime.utcnow()))
+        elif change == "changed_version":
+            db.get(Repository, context.repo_id).version = "2.0"
         elif change == "permission":
             role.permissions = []
         elif change == "disabled":
@@ -320,9 +379,10 @@ def test_execution_rechecks_confirmation_and_never_retries_deterministic_failure
         tasks.TASK_ACTIVE_RUN_TOKENS.pop(task_id, None)
     with context.sessions() as db:
         task = db.get(BurningTask, task_id)
-        assert task.status == (2 if change == "unchanged" else 3), task.result
+        should_execute = change in {"unchanged", "version_only"}
+        assert task.status == (2 if should_execute else 3), task.result
         assert task.attempt_count == 1
         assert not task.rollback_count
-        assert calls == (["execute"] if change == "unchanged" else [])
-        if change != "unchanged":
+        assert calls == (["execute"] if should_execute else [])
+        if not should_execute:
             assert task.last_error == ("制品校验值计算失败" if change == "hash" else "版本一致性比对失败")

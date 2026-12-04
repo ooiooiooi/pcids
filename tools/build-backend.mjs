@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
@@ -13,6 +14,10 @@ const backendSourcePath = path.join(projectRoot, 'backend')
 const backendEntryPath = path.join(backendSourcePath, 'run_backend.py')
 const agentConfigPath = path.join(backendSourcePath, 'config', 'agent.json')
 const licensePublicKeyPath = path.join(backendSourcePath, 'config', 'license_public_key.pem')
+const repositoryIntranetConfigPath = path.join(backendSourcePath, 'config', 'repository_download.intranet.json')
+const stm32f1PackName = 'Keil.STM32F1xx_DFP.2.4.1.pack'
+const stm32f1PackPath = path.join(backendSourcePath, 'config', 'pyocd-packs', stm32f1PackName)
+const stm32f1PackSha256 = '807ea15da5b172b916bbc47b2b87f1e621240ad208d38e82a417a2ef8191e9d1'
 const projectIssuerPublicKey = path.join(projectRoot, 'license_tool', 'local', 'license_public_key.pem')
 const isWindows = process.platform === 'win32'
 const execName = isWindows ? 'pcids_backend.exe' : 'pcids_backend'
@@ -59,6 +64,27 @@ function ensurePyInstaller(pythonBin) {
   }
 }
 
+function ensureStm32f1Pack() {
+  const matchesHash = (file) => fs.existsSync(file)
+    && createHash('sha256').update(fs.readFileSync(file)).digest('hex') === stm32f1PackSha256
+  if (matchesHash(stm32f1PackPath)) return
+
+  fs.mkdirSync(path.dirname(stm32f1PackPath), { recursive: true })
+  const staging = fs.mkdtempSync(path.join(path.dirname(stm32f1PackPath), '.stm32f1-'))
+  const downloaded = path.join(staging, stm32f1PackName)
+  try {
+    console.log('>>> 下载 PWLINK STM32F1 离线器件包...')
+    const url = 'https://www.keil.com/pack/' + stm32f1PackName
+    if (!run('curl', ['--fail', '--location', '--max-time', '420', '--output', downloaded, url]) || !matchesHash(downloaded)) {
+      throw new Error(`无法取得已校验的 STM32F1 器件包，请将 ${stm32f1PackName} 放到 ${path.dirname(stm32f1PackPath)}`)
+    }
+    fs.renameSync(downloaded, stm32f1PackPath)
+  } finally {
+    if (fs.existsSync(downloaded)) fs.unlinkSync(downloaded)
+    fs.rmdirSync(staging)
+  }
+}
+
 function main() {
   if (!fs.existsSync(agentConfigPath)) {
     throw new Error(
@@ -70,8 +96,12 @@ function main() {
       'backend/config/license_public_key.pem is missing. Refusing to build a package without offline license verification.',
     )
   }
+  if (!fs.existsSync(repositoryIntranetConfigPath)) {
+    throw new Error('缺少 backend/config/repository_download.intranet.json，无法构建内网版后端。')
+  }
   const pythonBin = resolvePython()
   ensurePyInstaller(pythonBin)
+  ensureStm32f1Pack()
 
   fs.mkdirSync(buildRoot, { recursive: true })
   fs.mkdirSync(distRoot, { recursive: true })
@@ -130,7 +160,7 @@ function main() {
     )
   }
 
-  console.log('>>> 打包 Python 后端...')
+  console.log('>>> 打包 Python 后端（CodeArts 内网配置）...')
   if (!run(pythonBin, pyinstallerArgs)) {
     throw new Error('Python 后端打包失败')
   }
