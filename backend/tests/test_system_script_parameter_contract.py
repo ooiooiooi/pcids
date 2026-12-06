@@ -1,4 +1,7 @@
 import unittest
+import base64
+import gzip
+import re
 from pathlib import Path
 
 from backend.utils.burner_automation import (
@@ -138,7 +141,8 @@ class SystemScriptParameterContractTests(unittest.TestCase):
 
     def test_stream_helper_is_written_as_utf8_with_bom_for_windows_powershell(self):
         content = build_system_script_content("gowin_usb_cable_fpga_flash", "Gowin USB Cable")
-        self.assertIn("powershell -NoProfile -EncodedCommand", content)
+        payload = re.search(r"FromBase64String\('([^']+)'\)", content).group(1)
+        self.assertEqual(gzip.decompress(base64.b64decode(payload)), _stream_command_helper_source().encode('utf-8-sig'))
         self.assertIn("ReadToEndAsync", _stream_command_helper_source())
 
     def test_gowin_batch_is_included_in_the_cmd_ascii_safety_contract(self):

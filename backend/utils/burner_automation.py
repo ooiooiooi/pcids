@@ -6,6 +6,23 @@ import json
 from textwrap import dedent
 
 
+def _write_compressed_helper(source: bytes, environment_variable: str) -> str:
+    """Preserve script bytes while staying within cmd.exe's line limit."""
+    if not environment_variable or not all(c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_' for c in environment_variable):
+        raise ValueError('Invalid helper environment variable')
+    payload = base64.b64encode(gzip.compress(source, mtime=0)).decode('ascii')
+    command = (
+        "powershell -NoProfile -Command \"$ErrorActionPreference='Stop'; "
+        "$m=New-Object IO.MemoryStream(,[Convert]::FromBase64String('" + payload + "')); "
+        "$g=New-Object IO.Compression.GZipStream($m,[IO.Compression.CompressionMode]::Decompress); "
+        "$f=[IO.File]::Create($env:" + environment_variable + "); "
+        "try { $g.CopyTo($f) } finally { $f.Dispose(); $g.Dispose(); $m.Dispose() }\""
+    )
+    if len(command) > 8000:
+        raise ValueError('Compressed helper exceeds the Windows command line limit')
+    return command
+
+
 COMMON_ACTIONS = ["复位运行", "仅复位", "不处理"]
 ERASE_OPTIONS = ["全片擦除", "扇区擦除", "不擦除"]
 FPGA_ERASE_OPTIONS = ["默认自动擦除", "全片擦除", "扇区擦除", "不擦除"]
@@ -614,7 +631,7 @@ def _pyocd_preflight_helper_source() -> str:
 
 
 def _pyocd_preflight_script_setup() -> str:
-    helper_base64 = base64.b64encode(_pyocd_preflight_helper_source().encode("utf-8")).decode("ascii")
+    write_command = _write_compressed_helper(_pyocd_preflight_helper_source().encode('utf-8'), 'PYOCD_HELPER')
     return dedent(
         f"""\
         if "%PYOCD_PYTHON%"=="" (
@@ -633,7 +650,7 @@ def _pyocd_preflight_script_setup() -> str:
         )
         set "PYOCD_HELPER=%TEMP%\\pcids_pyocd_preflight_%TASK_ID%.py"
         if "%TASK_ID%"=="" set "PYOCD_HELPER=%TEMP%\\pcids_pyocd_preflight.py"
-        powershell -NoProfile -Command "$bytes=[System.Convert]::FromBase64String('{helper_base64}'); [System.IO.File]::WriteAllBytes($env:PYOCD_HELPER, $bytes)"
+        {write_command}
         set "PYOCD_HELPER_WRITE_EXIT=!ERRORLEVEL!"
         if not "!PYOCD_HELPER_WRITE_EXIT!"=="0" (
           echo [ERROR] 无法生成 pyOCD 安全预检辅助脚本。
@@ -749,18 +766,12 @@ def _stream_command_helper_setup() -> str:
     # Windows PowerShell 5.1 reads script files using the active ANSI code page
     # when no BOM is present.  The helper includes Chinese diagnostics, so emit a
     # UTF-8 BOM to keep it valid on every supported Windows locale.
-    helper_base64 = base64.b64encode(_stream_command_helper_source().encode("utf-8-sig")).decode("ascii")
-    write_command = (
-        "$bytes=[System.Convert]::FromBase64String('"
-        + helper_base64
-        + "');[System.IO.File]::WriteAllBytes($env:PCIDS_STREAM_HELPER,$bytes)"
-    )
-    encoded_write_command = base64.b64encode(write_command.encode("utf-16le")).decode("ascii")
+    write_command = _write_compressed_helper(_stream_command_helper_source().encode('utf-8-sig'), 'PCIDS_STREAM_HELPER')
     return dedent(
         f"""\
         set "PCIDS_STREAM_HELPER=%TEMP%\\pcids_stream_cmd_%TASK_ID%.ps1"
         if "%TASK_ID%"=="" set "PCIDS_STREAM_HELPER=%TEMP%\\pcids_stream_cmd.ps1"
-        powershell -NoProfile -EncodedCommand {encoded_write_command}
+        {write_command}
         set "PCIDS_STREAM_HELPER_WRITE_EXIT=!ERRORLEVEL!"
         if not "!PCIDS_STREAM_HELPER_WRITE_EXIT!"=="0" (
           echo [ERROR] 无法生成命令实时流包装脚本。
@@ -1007,12 +1018,12 @@ def _xds510plus_usb_preflight_source() -> str:
 
 
 def _xds510plus_usb_preflight_setup() -> str:
-    helper_base64 = base64.b64encode(_xds510plus_usb_preflight_source().encode("utf-8")).decode("ascii")
+    write_command = _write_compressed_helper(_xds510plus_usb_preflight_source().encode('utf-8-sig'), 'XDS510_PREFLIGHT_HELPER')
     return dedent(
         f"""\
         set "XDS510_PREFLIGHT_HELPER=%TEMP%\\pcids_xds510plus_usb_preflight_%TASK_ID%.ps1"
         if "%TASK_ID%"=="" set "XDS510_PREFLIGHT_HELPER=%TEMP%\\pcids_xds510plus_usb_preflight.ps1"
-        powershell -NoProfile -Command "$bytes=[System.Convert]::FromBase64String('{helper_base64}'); $bom=[byte[]](0xEF,0xBB,0xBF); [System.IO.File]::WriteAllBytes($env:XDS510_PREFLIGHT_HELPER, $bom + $bytes)"
+        {write_command}
         set "XDS510_PREFLIGHT_WRITE_EXIT=!ERRORLEVEL!"
         if not "!XDS510_PREFLIGHT_WRITE_EXIT!"=="0" (
           echo [ERROR] 无法生成 XDS510plus USB 预检查脚本。
@@ -1115,12 +1126,12 @@ def _xds510plus_dss_source() -> str:
 
 
 def _xds510plus_dss_setup() -> str:
-    helper_base64 = base64.b64encode(_xds510plus_dss_source().encode("utf-8")).decode("ascii")
+    write_command = _write_compressed_helper(_xds510plus_dss_source().encode('utf-8'), 'XDS510_DSS_HELPER')
     return dedent(
         f"""\
         set "XDS510_DSS_HELPER=%TEMP%\\pcids_seed_xds510plus_%TASK_ID%.js"
         if "%TASK_ID%"=="" set "XDS510_DSS_HELPER=%TEMP%\\pcids_seed_xds510plus.js"
-        powershell -NoProfile -Command "$bytes=[System.Convert]::FromBase64String('{helper_base64}'); [System.IO.File]::WriteAllBytes($env:XDS510_DSS_HELPER, $bytes)"
+        {write_command}
         set "XDS510_DSS_WRITE_EXIT=!ERRORLEVEL!"
         if not "!XDS510_DSS_WRITE_EXIT!"=="0" (
           echo [ERROR] 无法生成 SEED XDS510Plus DSS 脚本。
@@ -1220,18 +1231,12 @@ def _al321_xsdb_scan_script_source() -> str:
 
 
 def _al321_xsdb_scan_script_setup() -> str:
-    helper_base64 = base64.b64encode(_al321_xsdb_scan_script_source().encode("utf-8")).decode("ascii")
-    write_command = (
-        "$bytes=[System.Convert]::FromBase64String('"
-        + helper_base64
-        + "');[System.IO.File]::WriteAllBytes($env:AL321_XSDB_SCRIPT,$bytes)"
-    )
-    encoded_write_command = base64.b64encode(write_command.encode("utf-16le")).decode("ascii")
+    write_command = _write_compressed_helper(_al321_xsdb_scan_script_source().encode('utf-8'), 'AL321_XSDB_SCRIPT')
     return dedent(
         f"""\
         set "AL321_XSDB_SCRIPT=%TEMP%\\pcids_al321_xsdb_%TASK_ID%.tcl"
         if "%TASK_ID%"=="" set "AL321_XSDB_SCRIPT=%TEMP%\\pcids_al321_xsdb.tcl"
-        powershell -NoProfile -EncodedCommand {encoded_write_command}
+        {write_command}
         set "AL321_XSDB_SCRIPT_WRITE_EXIT=!ERRORLEVEL!"
         if not "!AL321_XSDB_SCRIPT_WRITE_EXIT!"=="0" (
           echo [ERROR] 无法生成 AL321 xsdb 只读枚举脚本。
@@ -1346,18 +1351,12 @@ def _al321_xsdb_sram_script_source() -> str:
 
 
 def _al321_xsdb_sram_script_setup() -> str:
-    helper_base64 = base64.b64encode(_al321_xsdb_sram_script_source().encode("utf-8")).decode("ascii")
-    write_command = (
-        "$bytes=[System.Convert]::FromBase64String('"
-        + helper_base64
-        + "');[System.IO.File]::WriteAllBytes($env:AL321_SRAM_XSDB_SCRIPT,$bytes)"
-    )
-    encoded_write_command = base64.b64encode(write_command.encode("utf-16le")).decode("ascii")
+    write_command = _write_compressed_helper(_al321_xsdb_sram_script_source().encode('utf-8'), 'AL321_SRAM_XSDB_SCRIPT')
     return dedent(
         f"""\
         set "AL321_SRAM_XSDB_SCRIPT=%TEMP%\\pcids_al321_sram_%TASK_ID%.tcl"
         if "%TASK_ID%"=="" set "AL321_SRAM_XSDB_SCRIPT=%TEMP%\\pcids_al321_sram.tcl"
-        powershell -NoProfile -EncodedCommand {encoded_write_command}
+        {write_command}
         set "AL321_SRAM_XSDB_SCRIPT_WRITE_EXIT=!ERRORLEVEL!"
         if not "!AL321_SRAM_XSDB_SCRIPT_WRITE_EXIT!"=="0" (
           echo [ERROR] 无法生成 AL321 AMD xsdb SRAM 下载脚本。
@@ -1700,12 +1699,11 @@ def _legacy_pyocd_runner(probe_label: str, require_probe: bool = True) -> str:
 
 def _readback_setup(backend: str) -> str:
     from pathlib import Path
-    # Keep the standalone helper below cmd.exe's 8191-character line limit.
-    payload = base64.b64encode(gzip.compress(Path(__file__).with_name("flash_readback.py").read_bytes(), mtime=0)).decode("ascii")
+    write_command = _write_compressed_helper(Path(__file__).with_name('flash_readback.py').read_bytes(), 'PCIDS_VERIFY_HELPER')
     return dedent(fr'''
         set "PCIDS_VERIFY_BACKEND={backend}"
         set "PCIDS_VERIFY_HELPER=%TEMP%\pcids_verify_%TASK_ID%.py"
-        powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $m=New-Object IO.MemoryStream(,[Convert]::FromBase64String('{payload}')); $g=New-Object IO.Compression.GZipStream($m,[IO.Compression.CompressionMode]::Decompress); $f=[IO.File]::Create($env:PCIDS_VERIFY_HELPER); try {{ $g.CopyTo($f) }} finally {{ $f.Dispose(); $g.Dispose(); $m.Dispose() }}"
+        {write_command}
         if errorlevel 1 exit /b 3
     ''')
 
