@@ -1,44 +1,13 @@
 /**
  * 权限管理 Hook
  */
-import { useCallback } from 'react'
-import { create } from 'zustand'
+import { useCallback, useSyncExternalStore } from 'react'
+import { permissionState } from '../services/permissionState'
 
-// 权限 Store
-interface PermissionStore {
-  permissions: string[]
-  menus: any[]
-  setPermissions: (permissions: string[]) => void
-  setMenus: (menus: any[]) => void
-  hasPermission: (code: string) => boolean
-  hasMenu: (path: string) => boolean
-  clear: () => void
-}
-
-const usePermissionStore = create<PermissionStore>((set, get) => ({
-  permissions: [],
-  menus: [],
-  setPermissions: (permissions) => set({ permissions }),
-  setMenus: (menus) => set({ menus }),
-  hasPermission: (code) => {
-    const { permissions } = get()
-    // 管理员拥有所有权限
-    if (permissions.includes('all')) return true
-    return permissions.includes(code)
-  },
-  hasMenu: (path) => {
-    const { menus } = get()
-    const checkMenu = (menuList: any[]): boolean => {
-      for (const menu of menuList) {
-        if (menu.path === path) return true
-        if (menu.children && checkMenu(menu.children)) return true
-      }
-      return false
-    }
-    return checkMenu(menus)
-  },
-  clear: () => set({ permissions: [], menus: [] }),
-}))
+const usePermissionStore = Object.assign(
+  () => useSyncExternalStore(permissionState.subscribe, permissionState.getState, permissionState.getState),
+  permissionState,
+)
 
 // 权限 Hook
 export const usePermission = () => {

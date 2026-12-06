@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 from textwrap import dedent
 
@@ -1699,11 +1700,12 @@ def _legacy_pyocd_runner(probe_label: str, require_probe: bool = True) -> str:
 
 def _readback_setup(backend: str) -> str:
     from pathlib import Path
-    payload = base64.b64encode(Path(__file__).with_name("flash_readback.py").read_bytes()).decode("ascii")
+    # Keep the standalone helper below cmd.exe's 8191-character line limit.
+    payload = base64.b64encode(gzip.compress(Path(__file__).with_name("flash_readback.py").read_bytes(), mtime=0)).decode("ascii")
     return dedent(fr'''
         set "PCIDS_VERIFY_BACKEND={backend}"
         set "PCIDS_VERIFY_HELPER=%TEMP%\pcids_verify_%TASK_ID%.py"
-        powershell -NoProfile -Command "[IO.File]::WriteAllBytes($env:PCIDS_VERIFY_HELPER,[Convert]::FromBase64String('{payload}'))"
+        powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $m=New-Object IO.MemoryStream(,[Convert]::FromBase64String('{payload}')); $g=New-Object IO.Compression.GZipStream($m,[IO.Compression.CompressionMode]::Decompress); $f=[IO.File]::Create($env:PCIDS_VERIFY_HELPER); try {{ $g.CopyTo($f) }} finally {{ $f.Dispose(); $g.Dispose(); $m.Dispose() }}"
         if errorlevel 1 exit /b 3
     ''')
 

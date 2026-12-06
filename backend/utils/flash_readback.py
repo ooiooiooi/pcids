@@ -4,6 +4,103 @@ import os
 import subprocess
 import tempfile
 import sys
+import binascii
+import struct
+
+
+def _occupied_ranges(parts, address_bits):
+    """Join adjacent bytes without allocating the holes in a sparse image."""
+    result = []
+    for address, data in sorted(parts):
+        if not data:
+            continue
+        if address < 0 or address + len(data) > 1 << address_bits:
+            raise ValueError('Firmware address exceeds %d bits' % address_bits)
+        if result and address < result[-1][0] + len(result[-1][1]):
+            raise ValueError('Overlapping firmware ranges at 0x%x' % address)
+        if result and address == result[-1][0] + len(result[-1][1]):
+            result[-1][1].extend(data)
+        else:
+            result.append((address, bytearray(data)))
+    if not result:
+        raise ValueError('Firmware contains no data')
+    return [(address, bytes(data)) for address, data in result]
+
+
+def _hex_ranges(path):
+    # Format specification: https://www.keil.com/support/docs/1584/default.htm
+    parts, base, ended = [], 0, False
+    with path.open('rb') as stream:
+        for number, line in enumerate(stream, 1):
+            line = line.strip()
+            if not line:
+                continue
+            if ended:
+                raise ValueError('HEX data after EOF at line %d' % number)
+            try:
+                if not line.startswith(b':') or len(line) > 521:
+                    raise ValueError('Invalid HEX record')
+                record = binascii.unhexlify(line[1:])
+                if len(record) < 5 or len(record) != record[0] + 5 or sum(record) % 256:
+                    raise ValueError('Invalid HEX length or checksum')
+                offset = int.from_bytes(record[1:3], 'big')
+                kind, data = record[3], record[4:-1]
+                if kind == 0:
+                    parts.append((base + offset, data))
+                elif kind in (1, 2, 3, 4, 5):
+                    expected = {1: 0, 2: 2, 3: 4, 4: 2, 5: 4}[kind]
+                    if offset or len(data) != expected:
+                        raise ValueError('Invalid HEX control record')
+                    if kind == 1:
+                        ended = True
+                    elif kind in (2, 4):
+                        base = int.from_bytes(data, 'big') << (4 if kind == 2 else 16)
+                    # Start-address records describe execution, not bytes to verify.
+                else:
+                    raise ValueError('Unsupported HEX record type')
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError('HEX line %d: %s' % (number, exc)) from exc
+    if not ended:
+        raise ValueError('HEX EOF record is missing')
+    return _occupied_ranges(parts, 32)
+
+
+def _elf_ranges(path):
+    # System V ABI: https://www.sco.com/developers/gabi/latest/ch5.pheader.html
+    image = path.read_bytes()
+    if len(image) < 16 or image[:4] != b'\x7fELF' or image[4] not in (1, 2) or image[5] not in (1, 2) or image[6] != 1:
+        raise ValueError('Invalid ELF identification')
+    bits = 32 if image[4] == 1 else 64
+    endian = '<' if image[5] == 1 else '>'
+    header_format = endian + ('HHIIIIIHHHHHH' if bits == 32 else 'HHIQQQIHHHHHH')
+    header_size = 16 + struct.calcsize(header_format)
+    if len(image) < header_size:
+        raise ValueError('Truncated ELF header')
+    header = struct.unpack_from(header_format, image, 16)
+    if header[2] != 1 or header[7] < header_size or header[7] > len(image):
+        raise ValueError('Invalid ELF header version or size')
+    offset, entry_size, count = header[4], header[8], header[9]
+    if count == 0xffff:
+        section_format = endian + ('IIIIIIIIII' if bits == 32 else 'IIQQQQIIQQ')
+        section_size = struct.calcsize(section_format)
+        if header[5] < header[7] or header[10] < section_size or header[5] + header[10] > len(image):
+            raise ValueError('Invalid ELF extended program count')
+        count = struct.unpack_from(section_format, image, header[5])[7]
+    program_format = endian + ('IIIIIIII' if bits == 32 else 'IIQQQQQQ')
+    if not count or offset < header[7] or entry_size < struct.calcsize(program_format) or offset + count * entry_size > len(image):
+        raise ValueError('Invalid ELF program header table')
+    parts = []
+    for index in range(count):
+        entry = struct.unpack_from(program_format, image, offset + index * entry_size)
+        if entry[0] != 1:  # Only PT_LOAD contains the programming image.
+            continue
+        start, address, size, memory_size = (entry[1], entry[3], entry[4], entry[5]) if bits == 32 else (entry[2], entry[4], entry[5], entry[6])
+        if size > memory_size or start + size > len(image):
+            raise ValueError('Invalid ELF load segment bounds')
+        if size:
+            # BSS (p_memsz - p_filesz) is initialized by the loader, not in flash.
+            parts.append((address, image[start:start + size]))
+    return _occupied_ranges(parts, bits)
 
 
 def firmware_ranges(path, address=None):
@@ -11,17 +108,11 @@ def firmware_ranges(path, address=None):
     if path.suffix.lower() == '.bin':
         if address is None or str(address).strip() == '':
             raise ValueError('Binary firmware requires a start address')
-        return [(int(str(address), 16 if str(address).lower().startswith('0x') else 10), path.read_bytes())]
+        return _occupied_ranges([(int(str(address), 16 if str(address).lower().startswith('0x') else 10), path.read_bytes())], 64)
     if path.suffix.lower() in {'.hex', '.ihex'}:
-        from intelhex import IntelHex
-        image = IntelHex(str(path))
-        return [(start, bytes(image.tobinarray(start=start, end=end - 1))) for start, end in image.segments()]
+        return _hex_ranges(path)
     if path.suffix.lower() in {'.elf', '.axf'}:
-        from elftools.elf.elffile import ELFFile
-        with path.open('rb') as stream:
-            image = ELFFile(stream)
-            return [(int(seg['p_paddr']), seg.data()) for seg in image.iter_segments()
-                    if seg['p_type'] == 'PT_LOAD' and seg['p_filesz'] > 0]
+        return _elf_ranges(path)
     raise ValueError('Unsupported firmware format for readback')
 
 
