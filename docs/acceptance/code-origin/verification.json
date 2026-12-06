@@ -1,0 +1,189 @@
+{
+  "revision": "2f38f14374f35842a5b2a6178beb431df691f936",
+  "base_revision": "63ab14a",
+  "branch": "codex/domestic-code-self-audit",
+  "audit_date": "2026-12-07",
+  "environment": {
+    "python": "3.9.6",
+    "system": "Darwin",
+    "machine": "x86_64",
+    "node": "v25.2.1"
+  },
+  "checks": [
+    {
+      "name": "后端全量",
+      "command": "PCIDS_REFERENCE_PARSERS=/tmp/pcids-origin-oracle npm run test:backend -- backend/tests -q",
+      "result": "PASS",
+      "detail": "986 通过，22 跳过；10 条现有 Pydantic 弃用警告。"
+    },
+    {
+      "name": "脚本与解析、审计专项",
+      "command": "PCIDS_REFERENCE_PARSERS=/tmp/pcids-origin-oracle npm run test:backend -- backend/tests/test_embedded_helpers.py backend/tests/test_system_script_parameter_contract.py backend/tests/test_firmware_formats.py backend/tests/test_code_origin_audit.py -q",
+      "result": "PASS",
+      "detail": "83 通过；解压字节与原脚本一致，UTF-8 BOM 保留。已包含在最终全量中。"
+    },
+    {
+      "name": "前端单元全量",
+      "command": "npm run test:unit",
+      "result": "BASELINE_FAILURES",
+      "detail": "101 通过、2 失败。两项源码文字断言在未修改的 63ab14a 上同样失败，本次未修改这些页面及断言。"
+    },
+    {
+      "name": "权限状态单元",
+      "command": "./node_modules/.bin/tsx --test tests/permission-state.test.ts",
+      "result": "PASS",
+      "detail": "3 通过，已包含在前端全量的 101 项通过中。"
+    },
+    {
+      "name": "浏览器权限回归",
+      "command": "./node_modules/.bin/playwright test e2e/permission-state-regression.spec.ts --workers=1 --reporter=line --output=/tmp/pcids-origin-browser-results",
+      "result": "PASS",
+      "detail": "1 通过：组件订阅、权限授予、菜单刷新、退出撤权及刷新后默认拒绝。"
+    },
+    {
+      "name": "浏览器烧录向导及设备回归",
+      "command": "./node_modules/.bin/playwright test e2e/wizard-submission-regression.spec.ts --grep 'wizard submits|device page removes' --workers=1 --reporter=line --output=/tmp/pcids-origin-wizard-results",
+      "result": "PASS",
+      "detail": "3 通过，API 模拟，未连接硬件。"
+    },
+    {
+      "name": "TypeScript",
+      "command": "./node_modules/.bin/tsc --noEmit",
+      "result": "PASS",
+      "detail": "退出码 0。"
+    },
+    {
+      "name": "前端生产构建",
+      "command": "./node_modules/.bin/vite build",
+      "result": "PASS",
+      "detail": "构建成功；保留现有大分块体积提示。不是 Windows 安装包构建或验收。"
+    },
+    {
+      "name": "新旧解析器对照",
+      "command": "PCIDS_REFERENCE_PARSERS=/tmp/pcids-origin-oracle npm run test:backend -- backend/tests/test_firmware_formats.py -k differential -q",
+      "result": "PASS",
+      "detail": "100 组稀疏 HEX 与 intelhex 2.3.0 完全一致；现有 SylixOS ELF 及 4 个 32/64 位、大小端样本与 pyelftools 0.32 的占用地址及字节一致。参考包仅安装于临时测试目录。"
+    },
+    {
+      "name": "独立解析器运行",
+      "command": "python3 -I -S <extracted-helper.py> --check",
+      "result": "PASS",
+      "detail": "隔离模式禁用第三方包，HEX/ELF 正常输入返回 0，损坏输入返回 3；已纳入自动测试。"
+    },
+    {
+      "name": "系统脚本物理命令行",
+      "command": "backend/tests/test_embedded_helpers.py",
+      "result": "PASS",
+      "detail": "13 类系统脚本最大单行 4317 字符，低于 8191 上限；不可压缩的超长载荷在生成时拒绝。"
+    },
+    {
+      "name": "Windows 与硬件",
+      "command": null,
+      "result": "NOT_RUN",
+      "detail": "未执行 Windows PowerShell 实机解压、厂商工具、真实设备烧录，以及国产 CPU/操作系统实机兼容验收。按用户安排由其他环境完成。"
+    },
+    {
+      "name": "自研率 80% 目标",
+      "command": null,
+      "result": "NOT_VERIFIED",
+      "detail": "缺少评审统计口径、核心范围、相似度明细与组织权属证明。未生成推定的达标比例。"
+    }
+  ],
+  "log_digests": {
+    "backend": {
+      "sha256": "e9f5b88b41263b2e3437f9a62563f75fe5030a04817505174769b0f1c75ee8ed",
+      "bytes": 2114,
+      "retention": "Raw logs were generated in the local temporary directory; commands and summaries are retained here."
+    },
+    "unit": {
+      "sha256": "fd0cd8ef64a324214388d3f7f550829653b8be7418594454179e0dba5a92f127",
+      "bytes": 57572,
+      "retention": "Raw logs were generated in the local temporary directory; commands and summaries are retained here."
+    },
+    "permission_unit": {
+      "sha256": "116fe68d3874fd76ce52e8a0c3348fd3b61607ba8ad505c3ceb916e274ac9ba7",
+      "bytes": 382,
+      "retention": "Raw logs were generated in the local temporary directory; commands and summaries are retained here."
+    },
+    "browser_permissions": {
+      "sha256": "1787c92dd777285b7c56a59061ea6595e9a58c27c0016b290b37942a334abae0",
+      "bytes": 538,
+      "retention": "Raw logs were generated in the local temporary directory; commands and summaries are retained here."
+    },
+    "browser_wizard": {
+      "sha256": "44bfa5dd23c107295e833d6525bfc824b976578c509ce7296b5e469a5a7d27ce",
+      "bytes": 779,
+      "retention": "Raw logs were generated in the local temporary directory; commands and summaries are retained here."
+    },
+    "types": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "retention": "Raw logs were generated in the local temporary directory; commands and summaries are retained here."
+    },
+    "build": {
+      "sha256": "241f867e1fa5c35c6bc66e24f0187648840b9e4f3be196de6a5eff7ed35e9b71",
+      "bytes": 3602,
+      "retention": "Raw logs were generated in the local temporary directory; commands and summaries are retained here."
+    },
+    "oracle": {
+      "sha256": "67f9aa58aa7de2baaa1798e08e307deb99b3a4d41833a60df3637bf8cc9d34d8",
+      "bytes": 874,
+      "retention": "Raw logs were generated in the local temporary directory; commands and summaries are retained here."
+    },
+    "focused": {
+      "sha256": "460312f41e93de39e9ddee48355424416a995ea3817ff11cab1956281da425c0",
+      "bytes": 654,
+      "retention": "Raw logs were generated in the local temporary directory; commands and summaries are retained here."
+    },
+    "baseline_unit_reproduction": {
+      "sha256": "7d0f2bc86d58a07e84f987354488a0c982b755ab85b470b84c9324b491660b70",
+      "bytes": 49799,
+      "retention": "Raw logs were generated in the local temporary directory; commands and summaries are retained here."
+    }
+  },
+  "system_script_max_line_lengths": {
+    "stlink_stm32_mcu_flash": 268,
+    "jlink_v4_arm_mcu_flash": 4317,
+    "pwlink_v2_arm_mcu_flash": 4317,
+    "gdlink_arm_mcu_flash": 4317,
+    "al321_fpga_mcu_flash": 2224,
+    "hdsc_ccid_arm_mcu_flash": 210,
+    "xds510plus_dsp_flash": 3617,
+    "mplab_icd3_pic_flash": 1700,
+    "altera_blaster_ii_fpga_flash": 127,
+    "altera_blaster_ii_cpld_flash": 127,
+    "gowin_usb_cable_fpga_flash": 1417,
+    "sd_card_zynq7000_boot_update": 69,
+    "sylixos_ls2k_ftp_serial_flash": 214
+  },
+  "existing_unit_failures": [
+    {
+      "test": "artifact paging uses the server total and preserves manual navigation",
+      "file": "tests/burning-task-artifact-regressions.test.ts",
+      "baseline_reproduced": true
+    },
+    {
+      "test": "Web 页面库展示详情版本和时间，并在下载失败时给出轻提示",
+      "file": "tests/repository-web-project.test.ts",
+      "baseline_reproduced": true
+    }
+  ],
+  "implementation_evidence": {
+    "new_implementations": [
+      "backend/utils/flash_readback.py: _hex_ranges / _elf_ranges / _occupied_ranges",
+      "src/services/permissionState.ts: application permission snapshots and subscriptions"
+    ],
+    "removed_direct_dependencies": [
+      "intelhex",
+      "pyelftools",
+      "zustand"
+    ],
+    "retained_external_dependencies_note": "pyOCD or other external environments may still transitively use removed direct packages. React, Electron, FastAPI, SQLAlchemy, cryptographic libraries and vendor tools remain third-party dependencies.",
+    "design_references": [
+      "https://www.keil.com/support/docs/1584/default.htm",
+      "https://www.sco.com/developers/gabi/latest/ch5.pheader.html"
+    ],
+    "source_origin_note": "Implemented in this branch against the format layouts and validated by independent reference-package output; organization ownership attestation and external similarity evaluation remain outstanding."
+  },
+  "reproduce_audit": "python3 scripts/audit-code-origin.py --revision 2f38f14374f35842a5b2a6178beb431df691f936 --verification docs/acceptance/code-origin/verification.json"
+}

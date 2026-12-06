@@ -1,0 +1,56 @@
+PCIDS audit validation
+Date: 2026-12-07
+Revision: 2f38f14374f35842a5b2a6178beb431df691f936
+Branch: codex/domestic-code-self-audit
+
+后端全量 — PASS
+986 通过，22 跳过；10 条现有 Pydantic 弃用警告。
+Command: PCIDS_REFERENCE_PARSERS=/tmp/pcids-origin-oracle npm run test:backend -- backend/tests -q
+
+脚本与解析、审计专项 — PASS
+83 通过；解压字节与原脚本一致，UTF-8 BOM 保留。已包含在最终全量中。
+Command: PCIDS_REFERENCE_PARSERS=/tmp/pcids-origin-oracle npm run test:backend -- backend/tests/test_embedded_helpers.py backend/tests/test_system_script_parameter_contract.py backend/tests/test_firmware_formats.py backend/tests/test_code_origin_audit.py -q
+
+前端单元全量 — BASELINE_FAILURES
+101 通过、2 失败。两项源码文字断言在未修改的 63ab14a 上同样失败，本次未修改这些页面及断言。
+Command: npm run test:unit
+
+权限状态单元 — PASS
+3 通过，已包含在前端全量的 101 项通过中。
+Command: ./node_modules/.bin/tsx --test tests/permission-state.test.ts
+
+浏览器权限回归 — PASS
+1 通过：组件订阅、权限授予、菜单刷新、退出撤权及刷新后默认拒绝。
+Command: ./node_modules/.bin/playwright test e2e/permission-state-regression.spec.ts --workers=1 --reporter=line --output=/tmp/pcids-origin-browser-results
+
+浏览器烧录向导及设备回归 — PASS
+3 通过，API 模拟，未连接硬件。
+Command: ./node_modules/.bin/playwright test e2e/wizard-submission-regression.spec.ts --grep 'wizard submits|device page removes' --workers=1 --reporter=line --output=/tmp/pcids-origin-wizard-results
+
+TypeScript — PASS
+退出码 0。
+Command: ./node_modules/.bin/tsc --noEmit
+
+前端生产构建 — PASS
+构建成功；保留现有大分块体积提示。不是 Windows 安装包构建或验收。
+Command: ./node_modules/.bin/vite build
+
+新旧解析器对照 — PASS
+100 组稀疏 HEX 与 intelhex 2.3.0 完全一致；现有 SylixOS ELF 及 4 个 32/64 位、大小端样本与 pyelftools 0.32 的占用地址及字节一致。参考包仅安装于临时测试目录。
+Command: PCIDS_REFERENCE_PARSERS=/tmp/pcids-origin-oracle npm run test:backend -- backend/tests/test_firmware_formats.py -k differential -q
+
+独立解析器运行 — PASS
+隔离模式禁用第三方包，HEX/ELF 正常输入返回 0，损坏输入返回 3；已纳入自动测试。
+Command: python3 -I -S <extracted-helper.py> --check
+
+系统脚本物理命令行 — PASS
+13 类系统脚本最大单行 4317 字符，低于 8191 上限；不可压缩的超长载荷在生成时拒绝。
+Command: backend/tests/test_embedded_helpers.py
+
+Windows 与硬件 — NOT_RUN
+未执行 Windows PowerShell 实机解压、厂商工具、真实设备烧录，以及国产 CPU/操作系统实机兼容验收。按用户安排由其他环境完成。
+Command: None
+
+自研率 80% 目标 — NOT_VERIFIED
+缺少评审统计口径、核心范围、相似度明细与组织权属证明。未生成推定的达标比例。
+Command: None

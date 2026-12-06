@@ -197,7 +197,7 @@ def main():
     (args.output / 'code-origin-audit.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     fields = list(report['files'][0])
     with (args.output / 'code-origin-files.csv').open('w', encoding='utf-8-sig', newline='') as output:
-        writer = csv.DictWriter(output, fieldnames=fields)
+        writer = csv.DictWriter(output, fieldnames=fields, lineterminator='\n')
         writer.writeheader()
         writer.writerows(report['files'])
     (args.output / 'code-origin-audit.html').write_text(render(report), encoding='utf-8')
