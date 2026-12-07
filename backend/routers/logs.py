@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
@@ -8,7 +9,7 @@ from backend.models.user import User
 from backend.models.log import LoginLog, OperationLog
 from backend.schemas import Response, PaginatedResponse
 from backend.routers.auth import get_current_user
-from backend.utils.datetime_utils import database_time_to_local
+from backend.utils.datetime_utils import database_time_to_local, local_time_to_database
 from backend.utils.permission import require_any_permission
 from backend.utils.user_identity import user_identity
 
@@ -28,7 +29,7 @@ def login_log_to_dict(log, db: Session, users_by_id: Optional[dict[int, User]] =
         "username": user.username if user else "未知用户",
         "ip_address": log.ip_address,
         "log_type": log.log_type,
-        "login_time": log.login_time,
+        "login_time": database_time_to_local(log.login_time),
         "result": log.result,
         "created_at": database_time_to_local(log.created_at),
         "updated_at": database_time_to_local(log.updated_at),
@@ -50,7 +51,7 @@ def operation_log_to_dict(log, db: Session, users_by_id: Optional[dict[int, User
         "module": log.module,
         "action": log.action,
         "content": log.content,
-        "operation_time": log.operation_time,
+        "operation_time": database_time_to_local(log.operation_time),
         "result": log.result,
         "created_at": database_time_to_local(log.created_at),
         "updated_at": database_time_to_local(log.updated_at),
@@ -65,8 +66,8 @@ def get_login_logs(
     keyword: Optional[str] = None,
     log_type: Optional[str] = Query(None, alias="type"),
     result: Optional[str] = None,
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_any_permission("log/login:view", "log:view")),
@@ -88,9 +89,9 @@ def get_login_logs(
     if result:
         query = query.filter(LoginLog.result == result)
     if start_date:
-        query = query.filter(LoginLog.login_time >= start_date)
+        query = query.filter(LoginLog.login_time >= local_time_to_database(start_date))
     if end_date:
-        query = query.filter(LoginLog.login_time <= end_date)
+        query = query.filter(LoginLog.login_time <= local_time_to_database(end_date))
 
     total = query.order_by(None).count()
     logs = (
@@ -135,8 +136,8 @@ def get_operation_logs(
     keyword: Optional[str] = None,
     module: Optional[str] = None,
     result: Optional[str] = None,
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_any_permission("log/operation:view", "log:view")),
@@ -160,9 +161,9 @@ def get_operation_logs(
     if result:
         query = query.filter(OperationLog.result == result)
     if start_date:
-        query = query.filter(OperationLog.operation_time >= start_date)
+        query = query.filter(OperationLog.operation_time >= local_time_to_database(start_date))
     if end_date:
-        query = query.filter(OperationLog.operation_time <= end_date)
+        query = query.filter(OperationLog.operation_time <= local_time_to_database(end_date))
 
     total = query.order_by(None).count()
     logs = (

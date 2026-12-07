@@ -60,7 +60,8 @@ from backend.utils.wch_gpio import (
     open_wch_gpio_connection,
     run_wch_gpio_action,
 )
-from backend.utils.permission import require_permission
+from backend.utils.permission import require_permission, scope_execution_records
+from backend.utils.datetime_utils import database_time_to_local
 from backend.utils.notifications import create_structured_message, format_duration
 
 try:
@@ -659,9 +660,20 @@ def _shutdown_can_runtime(runtime: CanSessionRuntime) -> None:
     if runtime.worker is not None and runtime.worker.is_alive() and runtime.worker is not threading.current_thread():
         runtime.worker.join(timeout=1.0)
     try:
-        close_can_adapter_connection(runtime.connection)
+        with runtime.io_lock:
+            close_can_adapter_connection(runtime.connection)
     except Exception:
         pass
+
+
+def _transmit_can_frame(runtime: CanSessionRuntime, backend, frame: CanFrame) -> None:
+    with runtime.io_lock:
+        if runtime.stop_event.is_set():
+            raise CanAdapterError("channel_error", "CAN 通道已断开，请重新连接")
+        try:
+            backend.transmit(runtime.connection, frame)
+        except OSError as exc:
+            raise CanAdapterError("channel_error", f"CAN 适配器驱动发送异常，请重新连接通道（{exc}）") from exc
 
 
 def _format_can_log_frame_id(frame: CanFrame) -> str:
@@ -753,8 +765,11 @@ def _can_listener_worker(session_id: int, runtime: CanSessionRuntime) -> None:
     try:
         while not runtime.stop_event.is_set():
             with runtime.io_lock:
+                if runtime.stop_event.is_set():
+                    break
                 frames = backend.receive(runtime.connection, timeout_ms=_CAN_RECEIVE_POLL_TIMEOUT_MS)
             if not frames:
+                runtime.stop_event.wait(0.005)
                 continue
             frame_entries: list[tuple[int, CanFrame]] = []
             with runtime.rx_condition:
@@ -1371,7 +1386,7 @@ def _resolve_session_end_time(session: ProtocolSession, logs: list[ProtocolLog],
         latest_log = max((log.timestamp for log in logs if getattr(log, "timestamp", None)), default=None)
         if latest_log:
             return latest_log
-    return getattr(session, "updated_at", None) or getattr(session, "created_at", None)
+    return database_time_to_local(getattr(session, "updated_at", None)) or getattr(session, "created_at", None)
 
 
 def _safe_text(value) -> str:
@@ -2152,18 +2167,23 @@ body {{
 </html>"""
 
 
+def _get_owned_protocol_session(db: Session, session_id: int, user: User, detail: str = "会话不存在") -> ProtocolSession:
+    session = scope_execution_records(db.query(ProtocolSession), ProtocolSession, user).filter(ProtocolSession.id == session_id).first()
+    if session is None:
+        raise HTTPException(status_code=404, detail=detail)
+    return session
+
+
 @router.get("/{session_id}/report/html")
 async def download_protocol_report_html(
     session_id: int,
     print: int = 0,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("protocol:view")),
+    _: None = Depends(require_permission("protocol:export")),
 ):
     ensure_schema()
-    session = db.query(ProtocolSession).filter(ProtocolSession.id == session_id).first()
-    if not session:
-        raise HTTPException(status_code=404, detail="测试记录不存在")
+    session = _get_owned_protocol_session(db, session_id, current_user, "测试记录不存在")
         
     logs = db.query(ProtocolLog).filter(ProtocolLog.session_id == session_id).order_by(ProtocolLog.timestamp.asc()).all()
     html = _build_protocol_report_html(session, logs, bool(print))
@@ -2178,16 +2198,14 @@ def download_protocol_report_pdf(
     session_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("protocol:view")),
+    _: None = Depends(require_permission("protocol:export")),
 ):
     if not PDF_EXPORT_SLOTS.acquire(blocking=False):
         raise HTTPException(status_code=429, detail="PDF 导出繁忙，请稍后重试", headers={"Retry-After": "2"})
     try:
         from backend.utils.report_pdf import render_report_pdf
         ensure_schema()
-        session = db.query(ProtocolSession).filter(ProtocolSession.id == session_id).first()
-        if not session:
-            raise HTTPException(status_code=404, detail="测试记录不存在")
+        session = _get_owned_protocol_session(db, session_id, current_user, "测试记录不存在")
         logs = db.query(ProtocolLog).filter(ProtocolLog.session_id == session_id).order_by(ProtocolLog.timestamp.asc()).all()
         content = render_report_pdf(_build_protocol_report_html(session, logs, False))
         return FastAPIResponse(content=content, media_type="application/pdf", headers={
@@ -2202,14 +2220,12 @@ async def download_protocol_report_csv(
     session_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("protocol:view")),
+    _: None = Depends(require_permission("protocol:export")),
 ):
     ensure_schema()
     import csv
     import io
-    session = db.query(ProtocolSession).filter(ProtocolSession.id == session_id).first()
-    if not session:
-        raise HTTPException(status_code=404, detail="测试记录不存在")
+    session = _get_owned_protocol_session(db, session_id, current_user, "测试记录不存在")
         
     logs = db.query(ProtocolLog).filter(ProtocolLog.session_id == session_id).order_by(ProtocolLog.timestamp.asc()).all()
     
@@ -2462,8 +2478,7 @@ async def _execute_gpio_can_transport(
     backend = CAN_ADAPTER_BACKENDS.get(connection.backend_key)
     if backend is None:
         raise RuntimeError("GPIO CAN 适配器后端不可用，请重新连接")
-    with runtime.io_lock:
-        await asyncio.to_thread(backend.transmit, connection, frame)
+    await asyncio.to_thread(_transmit_can_frame, runtime, backend, frame)
     require_reply = bool(reply_config.get("required"))
     if not require_reply:
         return "", 0
@@ -3868,7 +3883,7 @@ def session_to_dict(s: ProtocolSession, user=None):
         } if user else None,
         "ip_address": s.ip_address,
         "created_at": s.created_at,
-        "updated_at": s.updated_at,
+        "updated_at": database_time_to_local(s.updated_at),
     }
 
 
@@ -4225,16 +4240,14 @@ async def disconnect_device(
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("protocol:execute")),
 ):
-    session = db.query(ProtocolSession).filter(ProtocolSession.id == session_id).first()
-    if not session:
-        raise HTTPException(status_code=404, detail="会话不存在")
+    session = _get_owned_protocol_session(db, session_id, current_user)
     normalized_protocol = _normalize_protocol_kind(session.protocol)
     session_config = _load_session_config(session)
     gpio_transport_kind = str(session_config.get("gpio_transport_kind") or "").strip().lower()
     if normalized_protocol == "serial" or (normalized_protocol in {"gpio", "gpio_io"} and gpio_transport_kind == "serial"):
         _close_serial_session_connection(session.id)
     if normalized_protocol in {"can", "canfd"} or (normalized_protocol in {"gpio", "gpio_io"} and gpio_transport_kind in {"can", "canfd"}):
-        _close_can_session_connection(session.id)
+        await asyncio.to_thread(_close_can_session_connection, session.id)
     if normalized_protocol in {"gpio", "gpio_io"} and gpio_transport_kind in {"wch_gpio", "wch"}:
         _close_wch_gpio_session_connection(session.id)
     if normalized_protocol == "ethernet":
@@ -4327,11 +4340,10 @@ async def _send_can_protocol_frame(
         backend = CAN_ADAPTER_BACKENDS.get(connection.backend_key)
         if backend is None:
             raise CanAdapterError("channel_error", "CAN 适配器后端已丢失，请重新连接通道")
-        with runtime.io_lock:
-            await asyncio.to_thread(backend.transmit, connection, frame)
+        await asyncio.to_thread(_transmit_can_frame, runtime, backend, frame)
     except CanDependencyMissingError as exc:
         if _should_invalidate_can_session_on_send_error(exc):
-            _close_can_session_connection(session.id)
+            await asyncio.to_thread(_close_can_session_connection, session.id)
             session.status = 2
         _raise_protocol_validation_error(
             db,
@@ -4343,7 +4355,7 @@ async def _send_can_protocol_frame(
         )
     except CanAdapterError as exc:
         if _should_invalidate_can_session_on_send_error(exc):
-            _close_can_session_connection(session.id)
+            await asyncio.to_thread(_close_can_session_connection, session.id)
             session.status = 2
         _raise_protocol_validation_error(
             db,
@@ -4481,9 +4493,7 @@ async def send_frame(
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("protocol:execute")),
 ):
-    session = db.query(ProtocolSession).filter(ProtocolSession.id == session_id).first()
-    if not session:
-        raise HTTPException(status_code=404, detail="会话不存在")
+    session = _get_owned_protocol_session(db, session_id, current_user)
     if session.status != 1:
         raise HTTPException(status_code=400, detail="设备未连接")
 
@@ -4669,9 +4679,7 @@ async def get_session_logs(
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("protocol:view")),
 ):
-    session = db.query(ProtocolSession).filter(ProtocolSession.id == session_id).first()
-    if not session:
-        raise HTTPException(status_code=404, detail="会话不存在")
+    session = _get_owned_protocol_session(db, session_id, current_user)
 
     page = max(int(page or 1), 1)
     page_size = min(max(int(page_size or 50), 1), 500)
@@ -4727,9 +4735,7 @@ async def clear_session_logs(
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("protocol:execute")),
 ):
-    session = db.query(ProtocolSession).filter(ProtocolSession.id == session_id).first()
-    if not session:
-        raise HTTPException(status_code=404, detail="会话不存在")
+    _get_owned_protocol_session(db, session_id, current_user)
     latest_log_id = (
         db.query(func.max(ProtocolLog.id))
         .filter(ProtocolLog.session_id == session_id)
@@ -4754,7 +4760,8 @@ async def list_records(
     _: None = Depends(require_permission("protocol:view")),
 ):
     ensure_schema()
-    query = db.query(ProtocolSession)
+    visible_records = scope_execution_records(db.query(ProtocolSession), ProtocolSession, current_user)
+    query = visible_records
     if keyword:
         query = query.filter(ProtocolSession.target.like(f"%{keyword}%"))
     if protocol:
@@ -4770,7 +4777,7 @@ async def list_records(
         .all()
     )
     executor_rows = (
-        db.query(ProtocolSession.executor)
+        visible_records.with_entities(ProtocolSession.executor)
         .filter(ProtocolSession.executor.isnot(None))
         .distinct()
         .all()
@@ -4798,11 +4805,7 @@ async def get_record_detail(
     _: None = Depends(require_permission("protocol:view")),
 ):
     ensure_schema()
-    session = db.query(ProtocolSession).filter(ProtocolSession.id == record_id).first()
-    if not session:
-        raise HTTPException(status_code=404, detail="记录不存在")
-    if _normalize_protocol_kind(session.protocol) == "ethernet":
-        _close_ethernet_session_runtime(session.id)
+    session = _get_owned_protocol_session(db, record_id, current_user, "记录不存在")
     user = (db.get(User, session.created_by_user_id) if session.created_by_user_id
             else db.query(User).filter(User.username == session.executor).first())
     return {"code": 0, "message": "success", "data": session_to_dict(session, user)}
@@ -4815,9 +4818,7 @@ async def delete_record(
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("protocol:delete")),
 ):
-    session = db.query(ProtocolSession).filter(ProtocolSession.id == record_id).first()
-    if not session:
-        raise HTTPException(status_code=404, detail="记录不存在")
+    session = _get_owned_protocol_session(db, record_id, current_user, "记录不存在")
     db.query(ProtocolLog).filter(ProtocolLog.session_id == record_id).delete()
     db.delete(session)
     db.commit()

@@ -20,7 +20,7 @@ from backend.models.task import BurningTask
 from backend.schemas import ProductCreate, ProductUpdate, Response, PaginatedResponse
 from backend.routers.auth import get_current_user
 from backend.utils.datetime_utils import database_time_to_local
-from backend.utils.permission import require_permission
+from backend.utils.permission import require_catalog_permission, require_permission
 from backend.utils.app_paths import get_product_upload_root
 
 router = APIRouter()
@@ -141,7 +141,7 @@ def get_products(
     sort_order: Optional[str] = "desc",
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("product:view")),
+    _: None = Depends(require_catalog_permission("product:view", protocol=True)),
 ):
     """获取产品列表"""
     ensure_schema()

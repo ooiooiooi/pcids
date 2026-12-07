@@ -18,5 +18,5 @@ def local_time_to_database(value: datetime | None) -> datetime | None:
     """Convert a local wall-clock boundary to the UTC-naive database convention."""
     if value is None:
         return None
-    local_value = value.astimezone() if value.tzinfo is None else value
+    local_value = value.replace(tzinfo=LOCAL_TIMEZONE) if value.tzinfo is None else value
     return local_value.astimezone(timezone.utc).replace(tzinfo=None)

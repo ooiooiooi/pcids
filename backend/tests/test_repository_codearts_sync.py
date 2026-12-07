@@ -14,6 +14,8 @@ from backend.models.log import Record
 from backend.models.repository import RepositoryProjectSetting
 from backend.models.task import BurningTask
 from backend.routers.repositories import (
+    _apply_project_auto_sync_entry_to_local,
+    _canonical_repository_sync_payload,
     _filter_repositories_for_active_codearts_mode,
     _list_codearts_project_files,
     repository_to_dict,
@@ -89,6 +91,53 @@ class RepositoryCodeartsSyncTests(unittest.TestCase):
         self.assertEqual(visible["version"], "2.0.0")
         self.assertEqual(visible["file_detail"]["version"], "2.0.0")
         self.assertEqual(json.loads(self.db.query(RepositorySyncChange).one().payload_json)["version"], "2.0.0")
+
+    def test_image_reference_checksum_is_only_from_remote_metadata_and_replicates(self):
+        project_id = "image-project"
+        project_key = f"proj_{project_id}"
+        checksum = "c" * 64
+        tree_file = {
+            "name": "application.img", "display_path": "/application.img", "remote_repo_id": "image-repo",
+            "download_uri": "https://example.test/application.img",
+        }
+        self.db.add(RepositoryProjectSetting(
+            project_key=project_key, updated_by_user_id=self.user.id, codearts_config_json=json.dumps({
+                "project_id": project_id, "region": "cn-east-3", "enabled": True,
+                "domain_name": "tenant", "username": "demo-user", "password": "demo-password",
+            }),
+        ))
+        self.db.commit()
+
+        with (
+            patch("backend.routers.repositories.ensure_schema"),
+            patch("backend.routers.repositories._get_iam_token", return_value="token"),
+            patch("backend.routers.repositories._get_codearts_project_list", return_value=[{"project_id": project_id}]),
+            patch("backend.routers.repositories._list_codearts_project_files", return_value=[tree_file]),
+            patch("backend.routers.repositories._get_codearts_file_info") as details,
+        ):
+            for remote_reference in (checksum.upper(), None):
+                details.return_value = {"sha256": remote_reference} if remote_reference else {}
+                result = asyncio.run(sync_codearts_project({"project_id": project_id}, self.db, self.user, None))
+                self.assertEqual(result["code"], 0)
+                row = self.db.query(Repository).filter_by(project_key=project_key).one()
+                self.assertEqual(row.sha256, checksum)
+                expected = checksum if remote_reference else None
+                self.assertEqual(json.loads(row.file_detail_json).get("repository_reference_sha256"), expected)
+
+                change = self.db.query(RepositorySyncChange).order_by(RepositorySyncChange.id.desc()).first()
+                entry = _canonical_repository_sync_payload(
+                    json.loads(change.payload_json), project_key=project_key, sync_uuid=row.sync_uuid,
+                )
+                self.assertEqual(entry["repository_reference_sha256"], expected)
+                replica_project = "proj_replica"
+                existing = {r.sync_uuid: r for r in self.db.query(Repository).filter_by(project_key=replica_project)}
+                self.assertEqual(_apply_project_auto_sync_entry_to_local(
+                    self.db, project_key=replica_project, sync_uuid=row.sync_uuid, entry=entry,
+                    fallback_user_id=self.user.id, existing_by_sync_uuid=existing,
+                ), 1)
+                self.db.commit()
+                replica = self.db.query(Repository).filter_by(project_key=replica_project).one()
+                self.assertEqual(json.loads(replica.file_detail_json).get("repository_reference_sha256"), expected)
 
     def test_full_refresh_keeps_sync_working_when_local_cleanup_fails(self):
         project_id = "project-1"

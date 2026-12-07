@@ -14,7 +14,7 @@ test('loading the default board does not repeat a CAN scan or its warning', asyn
     switch (path) {
       case '/api/license/status': data = { valid: true }; break
       case '/api/auth/me': data = { id: 1, username: 'admin' }; break
-      case '/api/permissions/my': data = ['all']; break
+      case '/api/permissions/session': data = { permissions: ['all'], menus: [] }; break
       case '/api/products':
         await productsReady
         data = [{ id: 1, name: 'STM32 测试板' }]

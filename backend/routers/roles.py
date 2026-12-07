@@ -8,7 +8,6 @@ from sqlalchemy.orm import Session
 from backend.utils.db import get_db
 from backend.models.user import User
 from backend.models.role import Role
-from backend.models.permission import RolePermission
 from backend.schemas import RoleCreate, RoleUpdate, Response, PaginatedResponse
 from backend.routers.auth import get_current_user
 from backend.utils.datetime_utils import database_time_to_local
@@ -16,6 +15,8 @@ from backend.utils.permission import (
     ensure_data_scope_assignable,
     ensure_permission_ids_assignable,
     ensure_role_assignable,
+    replace_role_permissions,
+    require_any_permission,
     require_permission,
 )
 from backend.utils.notifications import create_structured_message
@@ -34,13 +35,6 @@ def _role_to_dict(role: Role) -> dict:
         "created_at": database_time_to_local(role.created_at),
         "updated_at": database_time_to_local(role.updated_at),
     }
-
-
-def _assign_permissions(db: Session, role: Role, permission_ids: List[int]):
-    """清空并重新分配角色权限"""
-    db.query(RolePermission).filter(RolePermission.role_id == role.id).delete()
-    for pid in permission_ids:
-        db.add(RolePermission(role_id=role.id, permission_id=pid))
 
 
 def _validate_role_permissions(
@@ -105,7 +99,7 @@ async def create_role(
     db.add(role)
     db.flush()
 
-    _assign_permissions(db, role, permission_ids)
+    replace_role_permissions(db, role.id, permission_ids)
     create_structured_message(
         db,
         user_id=current_user.id,
@@ -120,6 +114,17 @@ async def create_role(
     db.refresh(role)
 
     return {"code": 0, "message": "创建成功", "data": {"id": role.id}}
+
+
+@router.get("/options", response_model=Response)
+def get_role_options(
+    db: Session = Depends(get_db),
+    _: None = Depends(require_any_permission("user:view", "user:add", "user:edit", "role:view")),
+):
+    roles = db.query(Role.id, Role.name, Role.status).order_by(Role.id).all()
+    return {"code": 0, "message": "success", "data": [
+        {"id": role.id, "name": role.name, "status": role.status} for role in roles
+    ]}
 
 
 @router.get("/{role_id}", response_model=Response)
@@ -165,7 +170,7 @@ async def update_role(
         ensure_data_scope_assignable(current_user, role_data.data_scope)
         role.data_scope = role_data.data_scope
     if role_data.permission_ids is not None:
-        _assign_permissions(db, role, _validate_role_permissions(db, current_user, role_data.permission_ids))
+        replace_role_permissions(db, role.id, _validate_role_permissions(db, current_user, role_data.permission_ids))
 
     db.commit()
     db.refresh(role)

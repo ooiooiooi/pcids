@@ -500,13 +500,20 @@ def _pyocd_preflight_helper_source() -> str:
 
         TARGET_ALIASES = {alias_json}
         TARGET_REGEX_RULES = {regex_rules_json}
+        OFFLINE_TARGETS = (
+            (r"stm32f103c8(?:[a-z][0-9])?", "stm32f103c8", "PCIDS_PYOCD_STM32F1_PACK"),
+            (r"stm32f407vg(?:t[0-9x])?", "stm32f407vgtx", "PCIDS_PYOCD_STM32F4_PACK"),
+        )
 
 
         def _resolve_target(target_chip):
             raw = str(target_chip or "").strip()
             normalized_input = normalise_target_type_name(raw) if raw else ""
-            stm32f103c8 = bool(re.fullmatch(r"stm32f103c8(?:[a-z][0-9])?", normalized_input))
-            pack = os.environ.get("PCIDS_PYOCD_STM32F1_PACK", "") if stm32f103c8 else ""
+            offline_target, pack_env = next(
+                ((target, env) for pattern, target, env in OFFLINE_TARGETS if re.fullmatch(pattern, normalized_input)),
+                ("", ""),
+            )
+            pack = os.environ.get(pack_env, "") if pack_env else ""
             use_pack = bool(pack and os.path.isfile(pack))
             if use_pack:
                 PackTargets.populate_targets_from_pack(pack)
@@ -526,7 +533,7 @@ def _pyocd_preflight_helper_source() -> str:
                 resolved = exact_candidate
             else:
                 resolved = ""
-            alias_target = "stm32f103c8" if stm32f103c8 else TARGET_ALIASES.get(raw.upper())
+            alias_target = offline_target or TARGET_ALIASES.get(raw.upper())
             if not resolved and alias_target:
                 normalized_alias = _append_candidate(alias_target)
                 if normalized_alias and normalized_alias in TARGET:
@@ -548,8 +555,8 @@ def _pyocd_preflight_helper_source() -> str:
                 "candidates": candidates,
                 "resolved_target": resolved,
                 "target_supported": bool(resolved),
-                "use_stm32f1_pack": use_pack,
-                "stm32f1_pack_missing": stm32f103c8 and not use_pack and not resolved,
+                "pack_env": pack_env if use_pack else "",
+                "device_pack_missing": bool(pack_env and not use_pack and not resolved),
                 "matched_by": matched_by,
                 "resolution_reason": matched_by,
                 "close_matches": close_matches,
@@ -1418,8 +1425,8 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         set "PYOCD_PROBE_MATCH_COUNT="
         set "PYOCD_RUNTIME_VERSION="
         set "PYOCD_ACTIVE_PACK="
-        set "PYOCD_STM32F1_PACK_MISSING="
-        for /f "usebackq tokens=1,* delims==" %%A in (`powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $data=Get-Content -Raw -LiteralPath $env:PYOCD_PREFLIGHT_LOG | ConvertFrom-Json -ErrorAction Stop; Write-Output ('PYOCD_TARGET=' + [string]$data.resolved_target); Write-Output ('PYOCD_TARGET_SUPPORTED=' + $(if ($data.target_supported) {{ '1' }} else {{ '0' }})); Write-Output ('PYOCD_PROBE_MATCH_COUNT=' + [string]$data.exact_match_count); Write-Output ('PYOCD_RUNTIME_VERSION=' + [string]$data.pyocd_version); if ($data.target.use_stm32f1_pack) {{ Write-Output ('PYOCD_ACTIVE_PACK=' + $env:PCIDS_PYOCD_STM32F1_PACK) }}; if ($data.target.stm32f1_pack_missing) {{ Write-Output 'PYOCD_STM32F1_PACK_MISSING=1' }}"`) do set "%%A=%%B"
+        set "PYOCD_DEVICE_PACK_MISSING="
+        for /f "usebackq tokens=1,* delims==" %%A in (`powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $data=Get-Content -Raw -LiteralPath $env:PYOCD_PREFLIGHT_LOG | ConvertFrom-Json -ErrorAction Stop; Write-Output ('PYOCD_TARGET=' + [string]$data.resolved_target); Write-Output ('PYOCD_TARGET_SUPPORTED=' + $(if ($data.target_supported) {{ '1' }} else {{ '0' }})); Write-Output ('PYOCD_PROBE_MATCH_COUNT=' + [string]$data.exact_match_count); Write-Output ('PYOCD_RUNTIME_VERSION=' + [string]$data.pyocd_version); if ($data.target.pack_env) {{ Write-Output ('PYOCD_ACTIVE_PACK=' + [Environment]::GetEnvironmentVariable($data.target.pack_env)) }}; if ($data.target.device_pack_missing) {{ Write-Output 'PYOCD_DEVICE_PACK_MISSING=1' }}"`) do set "%%A=%%B"
         set "PYOCD_PREFLIGHT_PARSE_EXIT=!ERRORLEVEL!"
         del /f /q "!PYOCD_PREFLIGHT_LOG!" >nul 2>nul
         del /f /q "%PYOCD_HELPER%" >nul 2>nul
@@ -1429,7 +1436,7 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         )
         echo [INFO] pyOCD runtime version: !PYOCD_RUNTIME_VERSION!
         if not "!PYOCD_TARGET_SUPPORTED!"=="1" (
-          if "!PYOCD_STM32F1_PACK_MISSING!"=="1" echo [ERROR] STM32F103C8T6 缺少 STM32F1 离线器件包。
+          if "!PYOCD_DEVICE_PACK_MISSING!"=="1" echo [ERROR] 缺少目标型号 %TARGET_CHIP% 的离线器件包。
           echo [ERROR] 不支持的 pyOCD target: %TARGET_CHIP%
           exit /b 2
         )

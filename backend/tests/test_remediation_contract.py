@@ -95,7 +95,7 @@ def test_pdf_endpoint_downloads_without_print_window(tmp_path, monkeypatch):
         with sessions() as db:
             yield db
     app.dependency_overrides[get_db] = database
-    user = SimpleNamespace(get_permissions=lambda: ['protocol:view'])
+    user = SimpleNamespace(id=7, username="admin", get_permissions=lambda: ['protocol:view', 'protocol:export'])
     app.dependency_overrides[get_current_user] = lambda: user
     monkeypatch.setattr(protocol_tests, 'ensure_schema', lambda: None)
     with TestClient(app) as client:

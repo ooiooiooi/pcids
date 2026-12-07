@@ -26,7 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.utils.app_paths import get_app_data_root
 from backend.utils.runtime_dependencies import configure_bundled_tools
-from backend.utils.ssh_client import SSHClientSession, remote_shell_command
+from backend.utils.ssh_client import SSHClientSession, remote_shell_command, upload_ssh_install_files
 
 
 EXIT_INVALID_REQUEST = 2
@@ -251,8 +251,11 @@ def _run_remote_script(
     logger: EventLogger,
 ) -> int:
     install_dir = str(args.install_dir or "/opt/pcids-app").strip() or "/opt/pcids-app"
-    remote_artifact = f"{install_dir.rstrip('/')}/{artifact.name}"
-    remote_script = f"/tmp/pcids-install-{args.run_id}.sh"
+    is_image = env.get("PCIDS_ARTIFACT_NAME", "").lower().endswith(".img")
+    transfer_id = uuid.uuid4().hex if is_image else args.run_id
+    remote_name = f"pcids-image-{transfer_id}.img" if is_image else artifact.name
+    remote_artifact = f"{install_dir.rstrip('/')}/{remote_name}"
+    remote_script = f"/tmp/pcids-install-{transfer_id}.sh"
     remote_env = {
         **env,
         "PCIDS_ARTIFACT_PATH": remote_artifact,
@@ -260,29 +263,31 @@ def _run_remote_script(
         "INSTALL_DIR": install_dir,
     }
     logger.emit("ssh-connect", host=args.target_host, port=args.target_port, username=args.username)
-    with SSHClientSession(
-        args.target_host,
-        args.target_port,
-        args.username,
-        password,
-        args.auth_type,
-        private_key_path=args.private_key,
-    ) as session:
+    def connect() -> SSHClientSession:
+        return SSHClientSession(
+            args.target_host, args.target_port, args.username, password, args.auth_type,
+            private_key_path=args.private_key,
+        )
+
+    with connect() as session:
         prepare = session.run(remote_shell_command(f"mkdir -p {shlex.quote(install_dir)} /tmp"), timeout=30)
         if not prepare.success:
             logger.emit("tool-output", status="error", message=prepare.reason)
             return EXIT_EXECUTION_FAILED
-        session.upload(str(artifact), remote_artifact)
-        session.upload(str(script), remote_script)
+        if is_image:
+            upload_ssh_install_files(session, [(str(artifact), remote_artifact), (str(script), remote_script)], connect)
+        else:
+            session.upload(str(artifact), remote_artifact)
+            session.upload(str(script), remote_script)
         logger.emit("artifact-uploaded", artifact=remote_artifact, script=remote_script)
+        cleanup = f"rm -f -- {shlex.quote(remote_script)}"
+        if is_image:
+            cleanup += f" {shlex.quote(remote_artifact)}"
         command = "\n".join(
             [
+                f"trap {shlex.quote(cleanup)} EXIT",
                 _remote_exports(remote_env),
-                f"chmod 700 {shlex.quote(remote_script)}",
                 f"sh {shlex.quote(remote_script)}",
-                "status=$?",
-                f"rm -f {shlex.quote(remote_script)}",
-                "exit $status",
             ]
         )
         result = session.run(remote_shell_command(command), timeout=args.timeout_seconds)
@@ -303,6 +308,18 @@ def _resolve_request(args: argparse.Namespace) -> tuple[dict[str, str], Path, Pa
     if not script.is_file():
         raise ValueError(f"install script not found: {script}")
     config = _parse_config(args.config_json)
+    artifact_name = str(args.artifact_name or artifact.name).strip()
+    image_sha256 = ""
+    if artifact_name.lower().endswith(".img"):
+        if os_type not in {"kylin", "uos"}:
+            raise ValueError(".img installation requires Kylin or UOS over SSH")
+        if args.install_script:
+            raise ValueError(".img installation requires the bundled Linux install script")
+        image_sha256 = str(
+            args.artifact_sha256 or config.get("artifact_sha256") or os.environ.get("PCIDS_ARTIFACT_SHA256") or ""
+        ).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", image_sha256):
+            raise ValueError(".img installation requires a repository SHA-256 (--artifact-sha256)")
     if args.boot_autostart:
         config["boot_autostart"] = True
     configured_os = str(config.get("os_type") or "").strip()
@@ -343,6 +360,7 @@ def _resolve_request(args: argparse.Namespace) -> tuple[dict[str, str], Path, Pa
         "PCIDS_INSTALLER": item["name"],
         "PCIDS_RUN_ID": args.run_id,
         "PCIDS_ARTIFACT_PATH": str(artifact),
+        "PCIDS_ARTIFACT_NAME": artifact_name,
         "FIRMWARE_PATH": str(artifact),
         "INSTALL_DIR": args.install_dir,
         "PCIDS_TARGET_HOST": args.target_host,
@@ -350,6 +368,8 @@ def _resolve_request(args: argparse.Namespace) -> tuple[dict[str, str], Path, Pa
         "PCIDS_TARGET_USERNAME": args.username,
         "PCIDS_DEVICE_ID": args.device_id,
     }
+    if image_sha256:
+        env["PCIDS_ARTIFACT_SHA256"] = image_sha256
     env.update({key: str(value) for key, value in configure_bundled_tools().items()})
 
     if item["scope"] == "remote":
@@ -432,6 +452,8 @@ def main(argv: list[str] | None = None) -> int:
     run_parser = subparsers.add_parser("run", help="run an OS application install script")
     run_parser.add_argument("--os", required=True, help="kylin, uos, harmony, or yinghui")
     run_parser.add_argument("--artifact", required=True, help="package downloaded by the CodeArts Artifact step")
+    run_parser.add_argument("--artifact-name", help="original repository filename when the downloaded file was renamed")
+    run_parser.add_argument("--artifact-sha256", help="repository reference SHA-256 (required for .img)")
     run_parser.add_argument("--install-script", default="", help="optional custom script; otherwise use the bundled example")
     run_parser.add_argument("--target-host", default="", help="SSH/FTP target address")
     run_parser.add_argument("--target-port", type=int, default=0, help="SSH/FTP port; defaults to 22 or 21")

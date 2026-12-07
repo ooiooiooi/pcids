@@ -623,6 +623,7 @@ const Burning: React.FC = () => {
     const location = { '本地': 'local', '服务器': 'server', CodeArts: 'codearts' }[artifactLocationFilter]
     const focusId = locateRequestedArtifact.current ? requestedArtifactId : null
     repositoryApi.getList({
+      catalog: 'burning',
       project_key: projectKey,
       page: artifactPage,
       page_size: artifactPageSize,
@@ -783,9 +784,9 @@ const Burning: React.FC = () => {
   const fetchWizardData = async (openSequence: number) => {
     try {
       const [prodRes, burnerRes, scriptRes]: any[] = await Promise.all([
-        productApi.getList({ page: 1, page_size: 100 }),
-        burnerApi.getList({ page: 1, page_size: 100, include_runtime_status: false }),
-        scriptApi.getList({ page: 1, page_size: 100 }),
+        productApi.getList({ page: 1, page_size: 100, catalog: 'burning' }),
+        burnerApi.getList({ page: 1, page_size: 100, include_runtime_status: false, catalog: 'burning' }),
+        scriptApi.getList({ page: 1, page_size: 100, catalog: 'burning' }),
       ])
       if (wizardOpenSequence.current !== openSequence) return []
       const nextBoards = (prodRes?.data || []).map((item: any) => ({
@@ -885,6 +886,7 @@ const Burning: React.FC = () => {
     setBurnerScanError('')
     try {
       const res: any = await burnerApi.getList({
+        catalog: 'burning',
         page: 1,
         page_size: Math.max(targetIds.length, 1),
         ids: scanKey,
@@ -1467,7 +1469,7 @@ const Burning: React.FC = () => {
   const refreshSelectedRepositoryForSubmit = async () => {
     if (!selectedRepository?.id) return selectedRepository
     try {
-      const res: any = await repositoryApi.getById(Number(selectedRepository.id))
+      const res: any = await repositoryApi.getById(Number(selectedRepository.id), 'burning')
       const refreshed = repositoryFromSubmitResponse(res, Number(selectedRepository.id))
       if (refreshed.project_key !== currentProject.projectKey ||
           getRepositoryProjectContext().projectKey !== currentProject.projectKey) throw new Error()
@@ -2284,7 +2286,7 @@ const Burning: React.FC = () => {
     let cancelled = false
     ;(async () => {
       try {
-        const res: any = await scriptApi.getById(scriptId)
+        const res: any = await scriptApi.getById(scriptId, 'burning')
         const nextScript = res?.data
         if (!cancelled && nextScript?.id) {
           setScriptDetailsMap((prev) => ({ ...prev, [nextScript.id]: nextScript }))

@@ -1109,6 +1109,7 @@ const Burner: React.FC = () => {
                     autoComplete="off"
                     placeholder="例如：37FF71064E573436F2FC1443"
                     suffix={(
+                      <Permission code="burner:scan">
                       <Button
                         type="link"
                         size="small"
@@ -1119,6 +1120,7 @@ const Burner: React.FC = () => {
                       >
                         获取标识码
                       </Button>
+                      </Permission>
                     )}
                   />
                 </Form.Item>
@@ -1139,6 +1141,7 @@ const Burner: React.FC = () => {
                   autoComplete="off"
                   placeholder="例如：Port_#0003.Hub_#0001"
                   suffix={(
+                    <Permission code="burner:scan">
                     <Button
                       type="link"
                       size="small"
@@ -1149,6 +1152,7 @@ const Burner: React.FC = () => {
                     >
                       获取当前位置
                     </Button>
+                    </Permission>
                   )}
                 />
               </Form.Item>

@@ -37,6 +37,6 @@ class User(Base, TimestampMixin):
         """获取用户所有权限编码"""
         if self.username == "admin":
             return ["all"]
-        if not self.role:
+        if not self.role or self.role.status == 0:
             return []
         return [p.code for p in self.role.permissions]

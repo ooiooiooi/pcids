@@ -33,7 +33,7 @@ test('Web 页面库展示详情版本和时间，并在下载失败时给出轻�
   assert.match(source, /fileDetail\.versionName/)
   assert.match(source, /fileDetail\.created_time/)
   assert.match(source, /fileDetail\.modified_time/)
-  assert.match(source, /content: '下载制品失败'/)
+  assert.match(source, /finishDownload\('error', String\(errorText\)\)/)
 })
 
 test('CodeArts 项目同步完成后触发数据仓库同步', () => {

@@ -118,13 +118,14 @@ const Role: React.FC = () => {
         data_scope: values.data_scope,
         permission_ids: checkedPermIds,
       }
-      await roleApi.update(editingRole.id, payload)
+      const res: any = await roleApi.update(editingRole.id, payload)
+      if (res?.code !== 0) throw new Error(res?.message || '更新失败')
       message.success('更新成功')
       setIsEditModalOpen(false)
       setEditPermissionError(false)
       fetchRoles()
     } catch (e: any) {
-      if (!e?.errorFields) message.error(e?.response?.data?.detail || '更新失败')
+      if (!e?.errorFields) message.error(e?.response?.data?.detail || e?.message || '更新失败')
     }
   }
 
@@ -167,7 +168,7 @@ const Role: React.FC = () => {
     const build = (menus: any[]): AnyNode[] => {
       return (menus || []).map((m: any) => {
         const menuId = Number(m.id)
-        const perms = (permByMenuId.get(menuId) || []).filter((p: any) => p.type === 'button')
+        const perms = (permByMenuId.get(menuId) || []).filter((p: any) => p.type === 'button' || p.type === 'api')
         const viewPerm = (permByMenuId.get(menuId) || []).find((p: any) => p.type === 'menu')
         const childrenMenus = Array.isArray(m.children) ? m.children : []
 

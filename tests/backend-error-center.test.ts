@@ -54,6 +54,22 @@ test.beforeEach(() => {
   setBackendServiceNoticeActive(false)
 })
 
+test('a background request suppresses the restart notice even when handled by a page', () => {
+  testLocation.protocol = 'file:'
+  const events: unknown[] = []
+  const unsubscribe = subscribeBackendServiceError((payload: unknown) => events.push(payload))
+  try {
+    assert.equal(consumeBackendServiceError({
+      config: { baseURL: '/api', url: '/protocol-tests/1/logs', suppressBackendServiceError: true },
+      code: 'ERR_NETWORK',
+      message: 'Network Error',
+    }), false)
+    assert.deepEqual(events, [])
+  } finally {
+    unsubscribe()
+  }
+})
+
 test('axios 5xx keeps the normal toast path', () => {
   const payload = resolveBackendServiceErrorFromAxios({
     config: {

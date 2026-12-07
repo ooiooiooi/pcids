@@ -79,6 +79,7 @@ request.interceptors.response.use(
     return response.data
   },
   (error) => {
+    if (axios.isCancel(error) || error.config?.signal?.aborted) return Promise.reject(error)
     const backendServiceError = resolveBackendServiceErrorFromAxios(error)
     const suppressBackendServiceError = Boolean((error.config as any)?.suppressBackendServiceError)
     if (backendServiceError && !suppressBackendServiceError) {
@@ -208,6 +209,33 @@ export const userApi = {
 
 // 角色服务
 export const roleApi = {
+  getOptions: async () => {
+    const optionsConfig = { skipAutoErrorMessage: true } as any
+    try {
+      return await request.get('/roles/options', optionsConfig)
+    } catch (error: any) {
+      const { status, data } = error?.response || {}
+      // Older FastAPI servers can match "options" as an invalid numeric role_id.
+      const legacyRoute = status === 422 && Array.isArray(data?.detail) && data.detail.some(
+        (item: any) => item?.loc?.[0] === 'path' && item?.loc?.[1] === 'role_id',
+      )
+      if (status !== 404 && !legacyRoute) throw error
+    }
+
+    const roles: unknown[] = []
+    const pageSize = 100
+    for (let page = 1; ; page += 1) {
+      const result: any = await request.get('/roles', {
+        ...optionsConfig,
+        params: { page, page_size: pageSize },
+      })
+      if (result?.code !== 0 || !Array.isArray(result.data)) return result
+      roles.push(...result.data)
+      if (result.data.length < pageSize || !Number.isInteger(result.total) || roles.length >= result.total) {
+        return { code: 0, data: roles }
+      }
+    }
+  },
   getList: (params?: { page?: number; page_size?: number; keyword?: string }) =>
     request.get('/roles', { params }),
   create: (data: { name: string; description?: string; status?: number; data_scope?: string; permission_ids?: number[] }) =>
@@ -219,7 +247,7 @@ export const roleApi = {
 
 // 产品服务
 export const productApi = {
-  getList: (params?: { page?: number; page_size?: number; keyword?: string; chip_type?: string; sort_field?: string; sort_order?: string }) =>
+  getList: (params?: { page?: number; page_size?: number; keyword?: string; chip_type?: string; sort_field?: string; sort_order?: string; catalog?: 'burning' | 'protocol' }) =>
     request.get('/products', { params }),
   create: (data: {
     name: string
@@ -245,7 +273,7 @@ export const productApi = {
 
 // 烧录器服务
 export const burnerApi = {
-  getList: (params?: { page?: number; page_size?: number; keyword?: string; status?: number; node_scope?: string; device_categories?: string; ids?: string; include_runtime_status?: boolean; sort_field?: string; sort_order?: string }) =>
+  getList: (params?: { page?: number; page_size?: number; keyword?: string; status?: number; node_scope?: string; device_categories?: string; ids?: string; include_runtime_status?: boolean; sort_field?: string; sort_order?: string; catalog?: 'burning' }) =>
     request.get('/burners', { params }),
   create: (data: Record<string, any>, config?: Record<string, any>) =>
     request.post('/burners', data, config),
@@ -259,9 +287,9 @@ export const burnerApi = {
 
 // 脚本服务
 export const scriptApi = {
-  getList: (params?: { page?: number; page_size?: number; keyword?: string; script_type?: string; script_source?: string; task_type?: string; sort_field?: string; sort_order?: string }) =>
+  getList: (params?: { page?: number; page_size?: number; keyword?: string; script_type?: string; script_source?: string; task_type?: string; sort_field?: string; sort_order?: string; catalog?: 'burning' }) =>
     request.get('/scripts', { params }),
-  getById: (id: number) => request.get(`/scripts/${id}`),
+  getById: (id: number, catalog?: 'burning') => request.get(`/scripts/${id}`, { params: { catalog } }),
   create: (data: { name: string; type: string; content: string; task_type?: string }) =>
     request.post('/scripts', data),
   update: (id: number, data: Record<string, any>) =>
@@ -350,7 +378,7 @@ export const businessSyncApi = {
 
 // 制品仓库服务
 export const repositoryApi = {
-  getList: (params?: { page?: number; page_size?: number; keyword?: string; _ts?: number; project_key?: string; artifact_location?: string; focus_id?: number }) =>
+  getList: (params?: { page?: number; page_size?: number; keyword?: string; _ts?: number; project_key?: string; artifact_location?: string; focus_id?: number; catalog?: 'burning' }) =>
     request.get('/repositories', { params }),
   create: (data: { name: string; repo_id?: string; tenant?: string; description?: string; version?: string; file_url?: string; size?: number; md5?: string; sha256?: string; project_key?: string }) =>
     request.post('/repositories', data),
@@ -359,7 +387,7 @@ export const repositoryApi = {
   delete: (id: number) => request.delete(`/repositories/${id}`),
   deleteArtifact: (id: number, scope: 'local' | 'server' | 'all') =>
     request.delete(`/repositories/${id}/artifact`, { params: { scope } }),
-  getById: (id: number) => request.get(`/repositories/${id}`),
+  getById: (id: number, catalog?: 'burning') => request.get(`/repositories/${id}`, { params: { catalog } }),
   uploadFile: (file: File) => {
     const form = new FormData()
     form.append('file', file)
@@ -380,7 +408,7 @@ export const repositoryApi = {
     request.delete(`/repositories/codearts/config/${encodeURIComponent(projectId)}/rollback`, {
       skipAutoErrorMessage: true,
     } as any),
-  syncCodeartsProject: (data: { project_id: string; full_refresh?: boolean }) => request.post('/repositories/codearts/sync', data, {
+  syncCodeartsProject: (data: { project_id: string; full_refresh?: boolean; initial_sync?: boolean }) => request.post('/repositories/codearts/sync', data, {
     skipAutoErrorMessage: true,
     timeout: 31 * 60 * 1000,
   } as any),
@@ -400,6 +428,8 @@ export const repositoryApi = {
   downloadLocalRepositoryFile: (id: number) =>
     request.get(`/repositories/${id}/download`, { responseType: 'blob' }),
   listProjectMembers: (projectKey: string) => request.get(`/repositories/projects/${projectKey}/members`),
+  listProjectInviteCandidates: (projectKey: string, keyword: string) =>
+    request.get(`/repositories/projects/${projectKey}/invite-candidates`, { params: { keyword: keyword || undefined } }),
   inviteProjectMember: (projectKey: string, data: { username: string; role?: 'admin' | 'member' }) =>
     request.post(`/repositories/projects/${projectKey}/members`, data),
   updateProjectMemberRole: (projectKey: string, userId: number, data: { role: 'admin' | 'member' }) =>
@@ -440,7 +470,11 @@ export const injectionApi = {
       skipAutoErrorMessage: true,
       suppressBackendServiceError: true,
     } as any),
-  getRunDetail: (runId: number) => request.get(`/injections/runs/${runId}`),
+  revealPassword: (id: number, signal: AbortSignal) =>
+    request.post(`/injections/${id}/credentials/reveal`, undefined, { signal, skipAutoErrorMessage: true } as any),
+  getRunDetail: (runId: number, signal?: AbortSignal) => request.get(`/injections/runs/${runId}`, signal
+    ? { signal, skipAutoErrorMessage: true, suppressBackendServiceError: true } as any
+    : undefined),
   recoverRun: (runId: number) => request.post(`/injections/runs/${runId}/recover`),
   deleteRun: (runId: number) => request.delete(`/injections/runs/${runId}`),
 }
@@ -458,15 +492,15 @@ export const protocolTestApi = {
   connect: (data: { target: string; protocol: string; config?: Record<string, any> }) =>
     request.post('/protocol-tests/connect', data),
   scanChannel: (data: { protocol: string; config?: Record<string, any> }, signal?: AbortSignal) =>
-    request.post('/protocol-tests/channel/scan', data, { signal, skipAutoErrorMessage: true } as any),
+    request.post('/protocol-tests/channel/scan', data, { signal, skipAutoErrorMessage: true, suppressBackendServiceError: Boolean(signal) } as any),
   connectChannel: (data: { target: string; protocol: string; config?: Record<string, any> }) =>
     request.post('/protocol-tests/channel/connect', data),
   disconnect: (sessionId: number) =>
     request.post(`/protocol-tests/${sessionId}/disconnect`),
   send: (sessionId: number, data: { frame_id?: string; dlc?: number; data?: string; config?: Record<string, any> }) =>
     request.post(`/protocol-tests/${sessionId}/send`, data),
-  getLogs: (sessionId: number, params?: { page?: number; page_size?: number; after_id?: number; include_summary?: boolean }) =>
-    request.get(`/protocol-tests/${sessionId}/logs`, { params }),
+  getLogs: (sessionId: number, params?: { page?: number; page_size?: number; after_id?: number; include_summary?: boolean }, signal?: AbortSignal) =>
+    request.get(`/protocol-tests/${sessionId}/logs`, { params, signal, ...(signal ? { skipAutoErrorMessage: true, suppressBackendServiceError: true } : {}) } as any),
   clearLogs: (sessionId: number) =>
     request.post(`/protocol-tests/${sessionId}/logs/clear`),
   getRecords: (params?: { page?: number; page_size?: number; keyword?: string; protocol?: string; executor?: string }) =>

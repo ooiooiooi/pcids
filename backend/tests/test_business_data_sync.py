@@ -28,6 +28,7 @@ from backend.models import (
     User,
 )
 from backend.utils import business_data_sync as sync
+from backend.utils.permission import replace_role_permissions
 
 
 class BusinessDataSyncTests(unittest.TestCase):
@@ -251,6 +252,106 @@ class BusinessDataSyncTests(unittest.TestCase):
             self.client_b.query(BurningTask).filter(BurningTask.task_no == "TASK-SYNC-001").one().result,
             "offline-reviewed",
         )
+
+    def test_role_permission_grant_revoke_and_regrant_reaches_other_client(self):
+        self.server.add_all([
+            Role(name="delegated", data_scope="self"),
+            Permission(name="scan", code="burner:scan", type="button"),
+        ])
+        self.server.commit()
+        sync.publish_authoritative_changes(self.server)
+        for client in (self.client_a, self.client_b):
+            _, errors = sync.apply_canonical_states(client, self._states(self.server))
+            self.assertEqual(errors, [])
+            client.commit()
+
+        origin = self.client_a
+        role = origin.query(Role).one()
+        permission = origin.query(Permission).one()
+        seen_local_ids = []
+        for granted in (True, False, True):
+            replace_role_permissions(origin, role.id, [permission.id] if granted else [])
+            origin.commit()
+            if granted:
+                seen_local_ids.append(origin.query(RolePermission).one().id)
+                replace_role_permissions(origin, role.id, [permission.id])
+                origin.commit()
+                self.assertEqual(origin.query(RolePermission).one().id, seen_local_ids[-1])
+            with patch.object(sync, "get_repository_sync_node_id", return_value="client-a"):
+                sync.capture_local_business_changes(origin)
+            pending = origin.query(BusinessSyncChange).filter_by(status="pending").all()
+            changes = [sync.change_wire_payload(change) for change in pending]
+            self.assertEqual(len(changes), 1)
+            results = sync.apply_changes_to_authority(self.server, origin_node_id="client-a", changes=changes)
+            states = [result["canonical"] for result in results if result.get("canonical")]
+            self.assertEqual(len(states), 1)
+            for client in (self.server, self.client_b):
+                _, errors = sync.apply_canonical_states(client, states)
+                self.assertEqual(errors, [])
+                client.commit()
+                self.assertEqual(client.query(RolePermission).count(), int(granted))
+            self.assertEqual(sync.mark_push_results(origin, results), (1, 0, 0))
+            origin.commit()
+        self.assertGreater(seen_local_ids[1], seen_local_ids[0])
+
+    def _assert_offline_role_permission_regrant(self, already_granted):
+        role = Role(name="delegated", data_scope="self")
+        permission = Permission(name="scan", code="burner:scan", type="button")
+        self.server.add_all([role, permission])
+        self.server.commit()
+        if already_granted:
+            replace_role_permissions(self.server, role.id, [permission.id])
+            self.server.commit()
+        sync.publish_authoritative_changes(self.server)
+        for client in (self.client_a, self.client_b):
+            _, errors = sync.apply_canonical_states(client, self._states(self.server))
+            self.assertEqual(errors, [])
+            client.commit()
+        baseline = sync.current_server_revision(self.server)
+
+        origin = self.client_a
+        role = origin.query(Role).one()
+        permission = origin.query(Permission).one()
+        transitions = (False, True) if already_granted else (True, False, True)
+        for granted in transitions:
+            replace_role_permissions(origin, role.id, [permission.id] if granted else [])
+            origin.commit()
+            with patch.object(sync, "get_repository_sync_node_id", return_value="client-a"):
+                self.assertEqual(sync.capture_local_business_changes(origin), 1)
+
+        previous_revision = baseline if already_granted else 0
+        for granted in transitions:
+            batch = sync.pending_business_batch(origin, 500)
+            self.assertEqual(len(batch), 1)
+            change = sync.change_wire_payload(batch[0])
+            self.assertEqual(change["base_revision"], previous_revision)
+            self.assertEqual(change["operation"], "upsert" if granted else "delete")
+            result = sync.apply_changes_to_authority(self.server, origin_node_id="client-a", changes=[change])
+            self.assertEqual(result[0]["outcome"], "applied")
+            _, errors = sync.apply_canonical_states(self.server, [result[0]["canonical"]])
+            self.assertEqual(errors, [])
+            self.server.commit()
+
+            # Simulate a lost response and retry the exact request.
+            receipt = sync.apply_changes_to_authority(self.server, origin_node_id="client-a", changes=[change])
+            self.assertEqual(receipt[0]["outcome"], "already_applied")
+            self.assertEqual(sync.mark_push_results(origin, receipt), (1, 0, 0))
+            origin.commit()
+            previous_revision = receipt[0]["server_revision"]
+
+        self.assertEqual(sync.pending_business_batch(origin, 500), [])
+        states = [state for state in self._states(self.server) if state["revision"] > baseline]
+        _, errors = sync.apply_canonical_states(self.client_b, states)
+        self.assertEqual(errors, [])
+        self.client_b.commit()
+        for client in (self.server, self.client_a, self.client_b):
+            self.assertEqual(client.query(RolePermission).count(), 1)
+
+    def test_offline_revoke_regrant_of_existing_role_permission(self):
+        self._assert_offline_role_permission_regrant(already_granted=True)
+
+    def test_offline_grant_revoke_and_identical_regrant_of_new_role_permission(self):
+        self._assert_offline_role_permission_regrant(already_granted=False)
 
     def test_concurrent_offline_edit_is_resolved_by_server_revision(self):
         self._seed_full_business_graph()

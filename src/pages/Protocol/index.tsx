@@ -38,7 +38,7 @@ import { renderListPaginationTotal } from '../../utils/pagination'
 import { formatDateTime, formatDateTimeWithMs, formatTimeWithMs } from '../../utils/dateTime'
 import { ActionButtonGroup, ActionLinkButton } from '../../components/ActionButton'
 import UserIdentity from '../../components/UserIdentity'
-import { Permission } from '../../hooks'
+import { Permission, usePermission } from '../../hooks'
 import {
   canFdAllowedLengths,
   canFdLengthToDlc,
@@ -1165,6 +1165,8 @@ const snapshotDateTimeKeys = new Set([
 ])
 
 const Protocol: React.FC = () => {
+  const { hasPermission } = usePermission()
+  const canExecute = hasPermission('protocol:execute')
   const { message } = AntdApp.useApp()
   const [isDetailOpen, setIsDetailOpen] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -1180,6 +1182,7 @@ const Protocol: React.FC = () => {
   const [products, setProducts] = useState<any[]>([])
   const [selectedTarget, setSelectedTarget] = useState<string>('')
   const [currentSession, setCurrentSession] = useState<any>(null)
+  const [logRefreshFailed, setLogRefreshFailed] = useState(false)
   const [selectedRecord, setSelectedRecord] = useState<any>(null)
   const [activeTab, setActiveTab] = useState<'test' | 'record'>('test')
   const [detailTab, setDetailTab] = useState<'summary' | 'logs' | 'config'>('summary')
@@ -1894,7 +1897,7 @@ const extractPayloadDisplayText = (value: any) => {
 
   const fetchProducts = async () => {
     try {
-      const res: any = await productApi.getList({ page: 1, page_size: 100 })
+      const res: any = await productApi.getList({ page: 1, page_size: 100, catalog: 'protocol' })
       const rows = res?.data || []
       setProducts(rows)
       if (!selectedTarget && rows[0]?.id) {
@@ -1905,7 +1908,7 @@ const extractPayloadDisplayText = (value: any) => {
     }
   }
 
-  const fetchSessionLogs = async (sessionId: number, silent = false) => {
+  const fetchSessionLogs = async (sessionId: number, silent = false, signal?: AbortSignal) => {
     if (!silent) setLoading(true)
     try {
       const clearCutoff = liveLogClearCutoffRef.current[sessionId]
@@ -1913,14 +1916,15 @@ const extractPayloadDisplayText = (value: any) => {
         page: 1,
         page_size: 200,
         after_id: clearCutoff > 0 ? clearCutoff : undefined,
-      })
-      if (res?.code === 0) {
+      }, signal)
+      if (!signal?.aborted && res?.code === 0) {
+        setLogRefreshFailed(false)
         setDataSource(res.data || [])
         setTotal(res.total || 0)
         setTxCount(res.tx || 0)
         setRxCount(res.rx || 0)
         setCurrentSession((prev: any) =>
-          prev
+          prev?.id === sessionId
             ? {
                 ...prev,
                 status: res.status,
@@ -1933,7 +1937,7 @@ const extractPayloadDisplayText = (value: any) => {
         )
       }
     } catch {
-      /* interceptor handles it */
+      if (signal && !signal.aborted) setLogRefreshFailed(true)
     } finally {
       if (!silent) setLoading(false)
     }
@@ -1999,8 +2003,8 @@ const extractPayloadDisplayText = (value: any) => {
   }
 
   useEffect(() => {
-    fetchProducts()
-  }, [])
+    if (canExecute) void fetchProducts()
+  }, [canExecute])
 
   useEffect(() => {
     if (activeTab === 'test') {
@@ -2019,10 +2023,17 @@ const extractPayloadDisplayText = (value: any) => {
 
   useEffect(() => {
     if (activeTab !== 'test' || !currentSession?.id || currentSession.status !== 1) return
-    const timer = window.setInterval(() => {
-      fetchSessionLogs(currentSession.id, true)
-    }, 2000)
-    return () => window.clearInterval(timer)
+    const controller = new AbortController()
+    let timer: number
+    const refresh = async () => {
+      await fetchSessionLogs(currentSession.id, true, controller.signal)
+      if (!controller.signal.aborted) timer = window.setTimeout(refresh, 2000)
+    }
+    timer = window.setTimeout(refresh, 2000)
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
   }, [activeTab, currentSession?.id, currentSession?.status])
 
   useEffect(() => {
@@ -3595,6 +3606,7 @@ const extractPayloadDisplayText = (value: any) => {
                   </Space>
                 </div>
                 <div className="pcids-protocol-log-body">
+                  {logRefreshFailed && currentSession?.status === 1 && <div role="status" style={{ color: '#ad6800', padding: '8px 12px' }}>通信日志暂时无法更新，正在重试</div>}
                   {renderLogTable()}
                 </div>
               </div>
@@ -3687,7 +3699,7 @@ const extractPayloadDisplayText = (value: any) => {
         closable
         extra={
           selectedRecord ? (
-            <Dropdown
+            <Permission code="protocol:export"><Dropdown
               menu={{
                 items: [
                   { key: 'html-preview', label: '预览 HTML' },
@@ -3706,7 +3718,7 @@ const extractPayloadDisplayText = (value: any) => {
               <Button type="text" loading={reportLoading}>
                 导出 <DownOutlined style={{ fontSize: 10 }} />
               </Button>
-            </Dropdown>
+            </Dropdown></Permission>
           ) : null
         }
         styles={{ body: { padding: 0, background: '#fff' } }}

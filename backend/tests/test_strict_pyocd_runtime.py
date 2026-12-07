@@ -13,6 +13,7 @@ from backend.utils.burner_automation import _pyocd_preflight_helper_source, buil
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BUNDLED_PYOCD_ROOT = PROJECT_ROOT / "tools" / "burners" / "SWD_Downloader" / "pyocd-runtime"
 STM32F1_PACK = PROJECT_ROOT / "backend" / "config" / "pyocd-packs" / "Keil.STM32F1xx_DFP.2.4.1.pack"
+STM32F4_PACK = STM32F1_PACK.with_name("Keil.STM32F4xx_DFP.3.1.1.pack")
 
 
 @unittest.skipUnless(os.name == "nt", "Windows batch runtime tests require cmd.exe")
@@ -186,19 +187,26 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
 
     @unittest.skipUnless(STM32F1_PACK.is_file(), "Offline STM32F1 device pack is prepared by the backend build")
     def test_pwlink_resolves_stm32f103c8t6_with_the_offline_pack(self):
+        self._assert_pwlink_offline_target("STM32F103C8T6", "stm32f103c8", "PCIDS_PYOCD_STM32F1_PACK", STM32F1_PACK)
+
+    @unittest.skipUnless(STM32F4_PACK.is_file(), "Offline STM32F4 device pack is prepared by the backend build")
+    def test_pwlink_resolves_stm32f407vgt6_with_the_offline_pack(self):
+        self._assert_pwlink_offline_target("STM32F407VGT6", "stm32f407vgtx", "PCIDS_PYOCD_STM32F4_PACK", STM32F4_PACK)
+
+    def _assert_pwlink_offline_target(self, chip, resolved_target, pack_env, pack_path):
         with tempfile.TemporaryDirectory() as temp_name:
             temp_dir = Path(temp_name)
             helper_path = self._write_preflight_helper(temp_dir)
-            env = {"PCIDS_PYOCD_STM32F1_PACK": str(STM32F1_PACK)}
-            argv = [str(self.python_exe), str(helper_path), "preflight", "--target-chip", "STM32F103C8T6",
+            env = {pack_env: str(pack_path)}
+            argv = [str(self.python_exe), str(helper_path), "preflight", "--target-chip", chip,
                     "--probe-unique-id", "NO_SUCH_PROBE_001"]
             result = self._run_process(argv, cwd=temp_dir, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             payload = json.loads(result.stdout)
-            self.assertEqual(payload["resolved_target"], "stm32f103c8")
-            self.assertTrue(payload["target"]["use_stm32f1_pack"])
+            self.assertEqual(payload["resolved_target"], resolved_target)
+            self.assertEqual(payload["target"]["pack_env"], pack_env)
 
-            missing_pack = self._run_process(argv, cwd=temp_dir, env={"PCIDS_PYOCD_STM32F1_PACK": ""})
+            missing_pack = self._run_process(argv, cwd=temp_dir, env={pack_env: ""})
             self.assertEqual(missing_pack.returncode, 0, missing_pack.stdout + missing_pack.stderr)
             self.assertFalse(json.loads(missing_pack.stdout)["target_supported"])
 
@@ -209,9 +217,9 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
                 **env,
                 "PYOCD_EXE": str(self.pyocd_exe),
                 "PYOCD_PYTHON": str(self.python_exe),
-                "TASK_ID": "runtime-pwlink-stm32f103c8",
+                "TASK_ID": f"runtime-pwlink-{resolved_target}",
                 "FIRMWARE_PATH": str(firmware_path),
-                "TARGET_CHIP": "STM32F103C8T6",
+                "TARGET_CHIP": chip,
                 "BURNER_SN": "NO_SUCH_PROBE_001",
                 "INTERFACE_TYPE": "SWD",
             }, temp_dir)

@@ -164,6 +164,9 @@ test('incorrect CodeArts credentials show a sync error without leaving the repos
         { key: repo.project_key, title: '回归项目', node_type: 'project', project_id: 'test', children: [] },
       ] } })
     }
+    if (pathname === `/api/repositories/projects/${repo.project_key}/permissions`) {
+      return route.fulfill({ json: { code: 0, data: { _current_role: 'admin', _can_manage_permissions: true } } })
+    }
     return route.fulfill({ json: { code: 0, data: {} } })
   })
   await page.goto('/e2e/fixtures/burning-regression.html?repository')
@@ -186,6 +189,9 @@ test('editing a project accepts an empty name and displays the synced name', asy
     if (pathname === '/api/repositories/tree') data = [
       { key: repo.project_key, title: projectName, node_type: 'project', project_id: 'test', children: [] },
     ]
+    if (pathname === `/api/repositories/projects/${repo.project_key}/permissions`) {
+      data = { _current_role: 'admin', _can_manage_permissions: true }
+    }
     if (pathname === '/api/repositories/codearts/config') {
       if (request.method() === 'POST') {
         saved.push(request.postDataJSON())

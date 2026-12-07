@@ -118,6 +118,7 @@ export function notifyBackendServiceError(payload: BackendServiceErrorPayload) {
 }
 
 export function consumeBackendServiceError(error: any) {
+  if (error?.config?.suppressBackendServiceError || error?.config?.signal?.aborted) return false
   const payload = resolveBackendServiceErrorFromAxios(error as AxiosError<any>)
   if (!payload) return false
 

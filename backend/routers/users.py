@@ -26,7 +26,7 @@ from backend.schemas import (
 from backend.routers.auth import get_current_user
 from backend.models.role import Role
 from backend.utils.datetime_utils import database_time_to_local
-from backend.utils.permission import ensure_role_assignable, require_permission
+from backend.utils.permission import ensure_role_assignable, is_super_admin, require_permission
 from backend.utils.notifications import create_structured_message
 from backend.utils.user_identity import user_identity
 
@@ -240,6 +240,7 @@ async def get_users(
                 "display_name": u.display_name,
                 "email": u.email,
                 "role_id": u.role_id,
+                "role_name": u.role.name if u.role else None,
                 "status": u.status,
                 "created_at": database_time_to_local(u.created_at),
                 "updated_at": database_time_to_local(u.updated_at),
@@ -477,6 +478,11 @@ async def reset_password(
 
     if user.id == current_user.id:
         raise HTTPException(status_code=400, detail="不能重置自己的密码")
+
+    if is_super_admin(user):
+        raise HTTPException(status_code=403, detail="不能重置系统管理员密码")
+    if not is_super_admin(current_user) and user.role is not None:
+        ensure_role_assignable(db, current_user, user.role)
 
     reset_password_value = _ensure_reset_password_constant()
     user.password_hash = pwd_context.hash(reset_password_value)

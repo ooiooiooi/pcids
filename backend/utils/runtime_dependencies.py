@@ -343,9 +343,14 @@ def _seed_xds510plus_driver_is_bound() -> bool:
 def configure_bundled_tools() -> dict[str, str]:
     root = get_bundled_tools_dir()
     configured: dict[str, str] = {}
-    stm32f1_pack = Path(__file__).resolve().parents[1] / "config" / "pyocd-packs" / "Keil.STM32F1xx_DFP.2.4.1.pack"
-    if stm32f1_pack.is_file():
-        configured["PCIDS_PYOCD_STM32F1_PACK"] = str(stm32f1_pack)
+    pack_root = Path(__file__).resolve().parents[1] / "config" / "pyocd-packs"
+    for env_name, filename in (
+        ("PCIDS_PYOCD_STM32F1_PACK", "Keil.STM32F1xx_DFP.2.4.1.pack"),
+        ("PCIDS_PYOCD_STM32F4_PACK", "Keil.STM32F4xx_DFP.3.1.1.pack"),
+    ):
+        pack_path = pack_root / filename
+        if pack_path.is_file():
+            configured[env_name] = str(pack_path)
     if not root or not root.exists():
         root = None
     for env_name, patterns in TOOL_EXECUTABLES.items():

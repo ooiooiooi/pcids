@@ -15,7 +15,7 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from backend.models import Base, ProtocolLog, ProtocolSession
+from backend.models import Base, ProtocolLog, ProtocolSession, User
 from backend.routers import protocol_tests
 from backend.utils import can_adapters
 from backend.utils.can_adapters import (
@@ -1077,7 +1077,7 @@ class CanProtocolBackendTests(unittest.TestCase):
 
         with patch.dict(CAN_ADAPTER_BACKENDS, {"fake_can": backend}, clear=True):
             protocol_tests._store_can_session_connection(session.id, connection)
-            asyncio.run(protocol_tests.disconnect_device(session.id, db=self.db, current_user=None, _=None))
+            asyncio.run(protocol_tests.disconnect_device(session.id, db=self.db, current_user=User(id=1, username="tester"), _=None))
 
         self.assertEqual(backend.stopped, ["channel:CAN0"])
         self.assertEqual(backend.closed, ["device:fake_can:abc"])
@@ -1705,6 +1705,25 @@ class CanProtocolBackendTests(unittest.TestCase):
         self.assertEqual(sum(1 for item in logs if item.direction == "Rx"), 1)
         self.assertTrue(any("收到真实回复帧" in str(item.data or "") for item in logs if item.direction == "System"))
         self.assertGreater(backend.receive_calls, 0)
+
+    def test_canfd_driver_error_returns_actionable_response_and_disconnects(self):
+        adapter = FakeCanBackend([make_device("fake_can:abc", "ABC123", ["CAN0"])], transmit_error=OSError("driver rejected transmit"))
+        session = self._create_session(protocol="canfd", config={"data_type": "HEX", "data_length": 2, "physical_channel": "CAN0"})
+        connection = CanAdapterConnection(
+            backend_key="fake_can", device=adapter.enumerate_devices()[0], device_handle="device",
+            channel_handle="channel", channel_name="CAN0", protocol="canfd",
+        )
+        with patch.dict(CAN_ADAPTER_BACKENDS, {"fake_can": adapter}, clear=True), patch.object(protocol_tests, "_notify_protocol_result"):
+            protocol_tests._store_can_session_connection(session.id, connection)
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(protocol_tests._send_can_protocol_frame(
+                    db=self.db, session=session, payload=protocol_tests.SendRequest(frame_id="0x123"),
+                    protocol="canfd", merged_config=json.loads(session.config_json), payload_data="AA BB",
+                ))
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIn("驱动发送异常，请重新连接通道", raised.exception.detail)
+        self.assertEqual(session.status, 2)
+        self.assertIsNone(protocol_tests._get_can_session_runtime(session.id))
 
     def test_close_can_session_connection_stops_listener_thread(self):
         backend = FakeCanBackend([make_device("fake_can:abc", "ABC123", ["CAN0"])])

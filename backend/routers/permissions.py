@@ -14,6 +14,7 @@ from backend.utils.permission import (
     ensure_permission_ids_assignable,
     ensure_role_assignable,
     is_super_admin,
+    replace_role_permissions,
     require_permission,
     require_super_admin,
 )
@@ -43,6 +44,22 @@ def get_menus(
     current_user: User = Depends(get_current_user)
 ):
     """获取所有菜单（带权限过滤）"""
+    return {"code": 0, "message": "success", "data": _visible_menus(db, current_user.get_permissions())}
+
+
+@router.get("/session", response_model=Response)
+def get_session_permissions(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    permissions = current_user.get_permissions()
+    return {"code": 0, "message": "success", "data": {
+        "permissions": permissions,
+        "menus": _visible_menus(db, permissions),
+    }}
+
+
+def _visible_menus(db: Session, permissions: list[str]) -> list[dict]:
     menus = (
         db.query(Menu)
         .filter(Menu.parent_id == None)
@@ -55,7 +72,7 @@ def get_menus(
         .all()
     )
 
-    user_permissions = set(current_user.get_permissions())
+    user_permissions = set(permissions)
     is_admin = "all" in user_permissions
 
     def has_menu_permission(menu: Menu) -> bool:
@@ -90,11 +107,7 @@ def get_menus(
             "children": children,
         }
 
-    return {
-        "code": 0,
-        "message": "success",
-        "data": [item for item in (menu_to_dict(m) for m in menus) if item]
-    }
+    return [item for item in (menu_to_dict(m) for m in menus) if item]
 
 
 @router.post("/menus", response_model=Response)
@@ -265,8 +278,6 @@ async def assign_permissions(
 ):
     """分配权限给角色"""
     from backend.models.role import Role
-    from backend.models.permission import RolePermission
-
     role = db.query(Role).filter(Role.id == role_id).first()
     if not role:
         raise HTTPException(status_code=404, detail="角色不存在")
@@ -274,14 +285,7 @@ async def assign_permissions(
     ensure_role_assignable(db, current_user, role)
     normalized_permission_ids = ensure_permission_ids_assignable(db, current_user, permission_ids)
 
-    # 删除现有权限
-    db.query(RolePermission).filter(RolePermission.role_id == role_id).delete()
-
-    # 添加新权限
-    for pid in normalized_permission_ids:
-        rp = RolePermission(role_id=role_id, permission_id=pid)
-        db.add(rp)
-
+    replace_role_permissions(db, role_id, normalized_permission_ids)
     db.commit()
     return {"code": 0, "message": "权限分配成功"}
 

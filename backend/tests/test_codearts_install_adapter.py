@@ -129,6 +129,26 @@ class CodeArtsInstallAdapterTests(unittest.TestCase):
             event = json.loads(result.stdout.splitlines()[-1])
             self.assertIn("--device-id", event["message"])
 
+    def test_linux_image_uses_original_filename_and_requires_reference_sha256(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            artifact = Path(temp_dir) / "download.tmp"
+            artifact.write_bytes(b"image")
+            command = [
+                sys.executable, str(ADAPTER), "run", "--os", "kylin", "--artifact", str(artifact),
+                "--artifact-name", "application.IMG", "--target-host", "192.0.2.10",
+                "--username", "pcids", "--log-dir", temp_dir, "--dry-run",
+            ]
+            env = {**os.environ, "PCIDS_ARTIFACT_SHA256": ""}
+            missing = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("--artifact-sha256", missing.stdout)
+            ready = subprocess.run(
+                [*command, "--artifact-sha256", "a" * 64],
+                cwd=ROOT, env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(ready.returncode, 0, ready.stdout + ready.stderr)
+            self.assertIn("dry run completed", ready.stdout)
+
     def test_harmony_accepts_the_existing_system_install_config_fields(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             artifact = Path(temp_dir) / "demo.hap"

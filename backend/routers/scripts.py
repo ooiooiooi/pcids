@@ -14,7 +14,7 @@ from backend.models.task import BurningTask
 from backend.schemas import ScriptCreate, ScriptUpdate, Response, PaginatedResponse
 from backend.routers.auth import get_current_user
 from backend.utils.datetime_utils import database_time_to_local
-from backend.utils.permission import require_permission
+from backend.utils.permission import require_catalog_permission, require_permission
 from backend.utils.script_binding import validate_script_binding_payload
 from backend.utils.user_identity import user_identity
 
@@ -208,8 +208,8 @@ async def execute_script(
     return {"code": 0, "message": "脚本执行完成", "data": {"status": script.status, "result": script.result}}
 
 
-def script_to_dict(s):
-    return {
+def script_to_dict(s, *, catalog=False):
+    data = {
         "id": s.id,
         "name": s.name,
         "type": s.type,
@@ -229,6 +229,10 @@ def script_to_dict(s):
         "created_at": database_time_to_local(s.created_at),
         "updated_at": database_time_to_local(s.updated_at),
     }
+    if catalog:
+        for field in ("content", "result", "modified_by"):
+            data.pop(field)
+    return data
 
 
 @router.get("", response_model=PaginatedResponse)
@@ -243,7 +247,8 @@ async def get_scripts(
     sort_order: Optional[str] = "desc",
     db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("script:view")),
+    catalog: Optional[str] = None,
+    _: None = Depends(require_catalog_permission("script:view")),
 ):
     """获取脚本列表"""
     ensure_schema()
@@ -270,13 +275,17 @@ async def get_scripts(
         query = query.order_by(Script.updated_at.desc())
         
     scripts = query.offset((page - 1) * page_size).limit(page_size).all()
-    names = {s.modified_by for s in scripts if s.modified_by}
+    names = {s.modified_by for s in scripts if s.modified_by and not catalog}
     modifiers = {u.username: user_identity(u) for u in db.query(User).filter(User.username.in_(names)).all()} if names else {}
 
     return {
         "code": 0,
         "message": "success",
-        "data": [{**script_to_dict(s), "modifier_user": modifiers.get(s.modified_by)} for s in scripts],
+        "data": [
+            script_to_dict(s, catalog=True) if catalog else
+            {**script_to_dict(s), "modifier_user": modifiers.get(s.modified_by)}
+            for s in scripts
+        ],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -288,7 +297,8 @@ async def get_script(
     script_id: int,
     db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("script:view")),
+    catalog: Optional[str] = None,
+    _: None = Depends(require_catalog_permission("script:view")),
 ):
     """获取脚本详情"""
     ensure_schema()
@@ -299,7 +309,7 @@ async def get_script(
     return {
         "code": 0,
         "message": "success",
-        "data": {
+        "data": script_to_dict(script, catalog=True) if catalog else {
             **script_to_dict(script),
             "modifier_user": user_identity(db.query(User).filter(User.username == script.modified_by).first()),
         },

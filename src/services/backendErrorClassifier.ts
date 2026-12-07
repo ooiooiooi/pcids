@@ -121,6 +121,7 @@ export function describeBackendServiceFailure(input: BackendServiceErrorInput): 
   const status = Number(input.status || 0)
   const message = String(input.message || '').trim()
   const code = String(input.code || '').trim().toUpperCase()
+  if (code === 'ERR_CANCELED') return null
   const requestLabel = formatRequestLabel(input.requestUrl)
   const responseDetail = normalizeErrorDetail(input.responseDetail)
   const isDevProxyBackendUnavailable = status >= 500 && (

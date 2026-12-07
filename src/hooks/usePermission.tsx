@@ -10,6 +10,7 @@ interface PermissionStore {
   menus: any[]
   setPermissions: (permissions: string[]) => void
   setMenus: (menus: any[]) => void
+  setAccess: (permissions: string[], menus: any[]) => void
   hasPermission: (code: string) => boolean
   hasMenu: (path: string) => boolean
   clear: () => void
@@ -20,6 +21,7 @@ const usePermissionStore = create<PermissionStore>((set, get) => ({
   menus: [],
   setPermissions: (permissions) => set({ permissions }),
   setMenus: (menus) => set({ menus }),
+  setAccess: (permissions, menus) => set({ permissions, menus }),
   hasPermission: (code) => {
     const { permissions } = get()
     // 管理员拥有所有权限
@@ -65,6 +67,7 @@ export const usePermission = () => {
     hasMenu: checkMenu,
     setPermissions: store.setPermissions,
     setMenus: store.setMenus,
+    setAccess: store.setAccess,
     clearPermissions: store.clear,
   }
 }
