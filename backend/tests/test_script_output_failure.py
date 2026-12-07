@@ -1,9 +1,41 @@
 import unittest
 
-from backend.routers.tasks import _script_output_failure_reason
+from backend.routers.tasks import _script_output_failure_reason, _stm32_mismatch_reason
 
 
 class ScriptOutputFailureTests(unittest.TestCase):
+    def test_pwlink_target_mismatch_reports_detected_and_expected_device_ids(self):
+        reason = _script_output_failure_reason(
+            "[ERROR] pyOCD preflight failed; refusing erase/program.\n"
+            "[ERROR] STM32 device ID mismatch for STM32F407VGT6: detected 0x418, expected 0x413",
+            "",
+        )
+
+        self.assertIn("STM32F407VGT6", reason)
+        self.assertIn("擦除前停止", reason)
+        self.assertIn("STM32F105/F107 系列（芯片 ID 0x418）", reason)
+        self.assertIn("预期芯片 ID 0x413", reason)
+
+    def test_stm32_mismatch_reports_selected_product_and_firmware(self):
+        reason = _stm32_mismatch_reason(
+            "[ERROR] STM32 device ID mismatch for STM32F407VGT6: detected 0x418, expected 0x413",
+            "STM32F407VGT6开发板", "pcids_stm32f107_can_test.hex",
+        )
+
+        self.assertIn("所选产品「STM32F407VGT6开发板」", reason)
+        self.assertIn("当前固件为「pcids_stm32f107_can_test.hex」", reason)
+        self.assertFalse(_stm32_mismatch_reason("Memory transfer fault (SWD/JTAG communication failure (FAULT ACK))"))
+
+    def test_readback_mismatch_reports_address_expected_byte_and_erased_readback(self):
+        reason = _script_output_failure_reason(
+            "[WRITE_VERIFY] FAIL: Readback data mismatch at 0x08000002: expected 0x10, read 0xFF; all 4096 readback bytes are 0xFF",
+            "Erased 6144 bytes, programmed 5120 bytes",
+        )
+
+        self.assertIn("Flash 地址 0x08000002", reason)
+        self.assertIn("预期 0x10，实际读到 0xFF", reason)
+        self.assertIn("4096 字节全部为 0xFF", reason)
+
     def test_al321_xicom_temp_permission_failure_has_actionable_reason(self):
         reason = _script_output_failure_reason(
             "ERROR: Flash Operation Failed\n"

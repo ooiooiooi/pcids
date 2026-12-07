@@ -25,7 +25,6 @@ PYOCD_TARGET_ALIASES = {
 PYOCD_TARGET_REGEX_RULES = [
     (r"^STM32F051[A-Z0-9]+$", "stm32f051"),
     (r"^STM32F103RC[A-Z0-9]*$", "stm32f103rc"),
-    (r"^STM32F10[57][A-Z0-9]+$", "stm32f103rc"),
     (r"^STM32F412[A-Z]E[A-Z0-9]*$", "stm32f412xe"),
     (r"^STM32F412[A-Z]G[A-Z0-9]*$", "stm32f412xg"),
     (r"^STM32F429[A-Z]G[A-Z0-9]*$", "stm32f429xg"),
@@ -494,6 +493,7 @@ def _pyocd_preflight_helper_source() -> str:
         import re
 
         from pyocd import __version__ as pyocd_version
+        from pyocd.core.exceptions import Error
         from pyocd.core.helpers import ConnectHelper
         from pyocd.target import TARGET, normalise_target_type_name
         from pyocd.target.pack.pack_target import PackTargets
@@ -513,6 +513,10 @@ def _pyocd_preflight_helper_source() -> str:
                 ((target, env) for pattern, target, env in OFFLINE_TARGETS if re.fullmatch(pattern, normalized_input)),
                 ("", ""),
             )
+            connectivity_target = re.fullmatch(r"(stm32f10[57][rv][8bc])(?:t[0-9])?", normalized_input)
+            if connectivity_target:
+                offline_target = connectivity_target.group(1)
+                pack_env = "PCIDS_PYOCD_STM32F1_PACK"
             pack = os.environ.get(pack_env, "") if pack_env else ""
             use_pack = bool(pack and os.path.isfile(pack))
             if use_pack:
@@ -586,12 +590,45 @@ def _pyocd_preflight_helper_source() -> str:
             return probes, matches
 
 
+        def _stm32_device_mismatch(target, probe_id, interface):
+            if target.startswith(("stm32f105", "stm32f107")):
+                expected_id = 0x418
+            elif target == "stm32f407vgtx":
+                expected_id = 0x413
+            else:
+                return None
+
+            try:
+                session = ConnectHelper.session_with_chosen_probe(
+                    unique_id=probe_id, blocking=False, return_first=True,
+                    options={{
+                        "target_override": "cortex_m",
+                        "connect_mode": "attach",
+                        "no_config": True,
+                        "resume_on_disconnect": False,
+                        "frequency": 100000,
+                        "dap_protocol": interface,
+                    }},
+                )
+                if session is not None:
+                    with session:
+                        device_id = session.target.read32(0xE0042000) & 0xFFF
+                    if device_id not in (0, 0xFFF, expected_id):
+                        return device_id, expected_id
+            except (Error, OSError):
+                # The regular connection and under-reset retry still handle
+                # targets whose device ID cannot be read in attach mode.
+                pass
+            return None
+
+
         def main():
             parser = argparse.ArgumentParser()
             parser.add_argument("command", choices=["preflight"])
             parser.add_argument("--target-chip", required=True)
             parser.add_argument("--probe-unique-id", required=True)
             parser.add_argument("--trim-probe-nul", action="store_true")
+            parser.add_argument("--check-stm32-id", choices=["swd", "jtag"])
             args = parser.parse_args()
 
             target_info = _resolve_target(args.target_chip)
@@ -599,6 +636,15 @@ def _pyocd_preflight_helper_source() -> str:
                 str(args.probe_unique_id or ""),
                 trim_probe_nul=bool(args.trim_probe_nul),
             )
+            if args.check_stm32_id and target_info["target_supported"] and len(matches) == 1:
+                mismatch = _stm32_device_mismatch(
+                    target_info["resolved_target"], args.probe_unique_id, args.check_stm32_id,
+                )
+                if mismatch:
+                    actual, expected = mismatch
+                    print(f"[ERROR] STM32 device ID mismatch for {{args.target_chip}}: "
+                          f"detected 0x{{actual:03X}}, expected 0x{{expected:03X}}")
+                    return 2
             payload = {{
                 "pyocd_version": pyocd_version,
                 "target": target_info,
@@ -1397,6 +1443,11 @@ def _strict_flash_parameter_guards() -> str:
 
 def _strict_pyocd_runner(probe_label: str) -> str:
     trim_probe_nul_arg = " --trim-probe-nul" if probe_label in {"ST-LINK", "J-LINK", "GDLINK"} else ""
+    device_id_arg = " --check-stm32-id !PYOCD_INTERFACE!" if probe_label == "PWLINK2" else ""
+    hold_for_readback = (
+        'if "%WRITE_VERIFY%"=="1" set "PYOCD_FLASH_RESET_OPTION=--no-reset -O resume_on_disconnect=false"'
+        if probe_label == "PWLINK2" else ""
+    )
     retry_frequency = "125k" if probe_label == "ST-LINK" else "50k"
     return dedent(
         f"""\
@@ -1410,14 +1461,16 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         {_pyocd_preflight_script_setup().rstrip()}
         set "PYOCD_PREFLIGHT_LOG=%TEMP%\\pcids_pyocd_preflight_%TASK_ID%.json"
         if "%TASK_ID%"=="" set "PYOCD_PREFLIGHT_LOG=%TEMP%\\pcids_pyocd_preflight.json"
-        echo [EXEC] "%PYOCD_PYTHON%" "%PYOCD_HELPER%" preflight --target-chip "%TARGET_CHIP%" --probe-unique-id "%BURNER_SN%"{trim_probe_nul_arg}
-        call "%PYOCD_PYTHON%" "%PYOCD_HELPER%" preflight --target-chip "%TARGET_CHIP%" --probe-unique-id "%BURNER_SN%"{trim_probe_nul_arg} >"!PYOCD_PREFLIGHT_LOG!" 2>&1
+        set "PYOCD_INTERFACE=swd"
+        if /I "%INTERFACE_TYPE%"=="JTAG" set "PYOCD_INTERFACE=jtag"
+        echo [EXEC] "%PYOCD_PYTHON%" "%PYOCD_HELPER%" preflight --target-chip "%TARGET_CHIP%" --probe-unique-id "%BURNER_SN%"{trim_probe_nul_arg}{device_id_arg}
+        call "%PYOCD_PYTHON%" "%PYOCD_HELPER%" preflight --target-chip "%TARGET_CHIP%" --probe-unique-id "%BURNER_SN%"{trim_probe_nul_arg}{device_id_arg} >"!PYOCD_PREFLIGHT_LOG!"
         set "PYOCD_PREFLIGHT_EXIT=!ERRORLEVEL!"
         if not "!PYOCD_PREFLIGHT_EXIT!"=="0" (
+          echo [ERROR] pyOCD 安全预检失败，禁止进入擦除或写入。
           type "!PYOCD_PREFLIGHT_LOG!"
           del /f /q "!PYOCD_PREFLIGHT_LOG!" >nul 2>nul
           del /f /q "%PYOCD_HELPER%" >nul 2>nul
-          echo [ERROR] pyOCD 安全预检失败，禁止进入擦除或写入。
           exit /b !PYOCD_PREFLIGHT_EXIT!
         )
         set "PYOCD_TARGET="
@@ -1466,6 +1519,7 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         if "%COMPLETION_ACTION%"=="不处理" set "PYOCD_FLASH_RESET_OPTION=--no-reset"
         if /I "%COMPLETION_ACTION%"=="none" set "PYOCD_FLASH_RESET_OPTION=--no-reset"
         if /I "%COMPLETION_ACTION%"=="off" set "PYOCD_FLASH_RESET_OPTION=--no-reset"
+        {hold_for_readback}
         set "PYOCD_ADDRESS_ARG="
         if /I "!PCIDS_FIRMWARE_EXT!"==".bin" set "PYOCD_ADDRESS_ARG=-a %START_ADDRESS%"
         rem Do not invoke the pip-generated pyocd.exe launcher.  It can exit with

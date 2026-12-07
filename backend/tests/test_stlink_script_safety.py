@@ -87,6 +87,10 @@ class StlinkScriptSafetyTests(unittest.TestCase):
         self.assertIn("-M under-reset", content)
         self.assertIn("COMPLETION_ACTION", content)
         self.assertIn("PYOCD_FLASH_RESET_OPTION=--no-reset", content)
+        verify_reset_guard = 'if "%WRITE_VERIFY%"=="1" set "PYOCD_FLASH_RESET_OPTION=--no-reset -O resume_on_disconnect=false"'
+        self.assertIn(verify_reset_guard, content)
+        self.assertLess(content.index(verify_reset_guard), content.index('-m pyocd flash'))
+        self.assertLess(content.index('set "PCIDS_VERIFY_EXIT=!ERRORLEVEL!"'), content.index('-m pyocd commander'))
         self.assertIn("Completion action: reset and run", content)
         self.assertIn('"%PYOCD_PYTHON%" -m pyocd commander', content)
         self.assertIn('-c "go"', content)
@@ -131,6 +135,17 @@ class StlinkScriptSafetyTests(unittest.TestCase):
         self.assertNotIn("list --targets", content)
         self.assertNotIn('list --probes --json', content)
 
+    def test_other_debuggers_keep_their_existing_flash_reset_options(self):
+        for script_name, burner_name in (
+            ("stlink_stm32_mcu_flash", "ST-LINK"),
+            ("jlink_v4_arm_mcu_flash", "J-LINK"),
+            ("gdlink_arm_mcu_flash", "GDLINK"),
+            ("swd_downloader_arm_mcu_flash", "SWD Downloader"),
+        ):
+            with self.subTest(script=script_name):
+                content = build_system_script_content(script_name, burner_name)
+                self.assertNotIn("PYOCD_FLASH_RESET_OPTION=--no-reset -O resume_on_disconnect=false", content)
+
     def test_strict_scripts_do_not_emit_standalone_backslash_lines(self):
         for script_name, burner_name in [
             ("stlink_stm32_mcu_flash", "ST-LINK"),
@@ -158,7 +173,7 @@ class StlinkScriptSafetyTests(unittest.TestCase):
         self.assertIn("difflib", helper_source)
         self.assertIn("TARGET_REGEX_RULES", helper_source)
         self.assertIn("re.fullmatch", helper_source)
-        self.assertIn("STM32F10[57]", helper_source)
+        self.assertIn("stm32f10[57][rv][8bc]", helper_source)
         self.assertIn("LPC54", helper_source)
         self.assertIn("NRF91", helper_source)
         self.assertIn("MIMXRT", helper_source)

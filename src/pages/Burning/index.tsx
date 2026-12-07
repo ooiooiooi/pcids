@@ -2796,7 +2796,7 @@ const Burning: React.FC = () => {
       const statusMeta = getTaskStatusMeta(record)
       const failureReason = statusMeta.color === 'error' ? decodeMojibakeString(record.last_error) : ''
       const failureHint = localizeBurningFailure(failureReason)
-      const hasFailureHint = failureHint !== failureReason
+      const hasFailureHint = Boolean(failureHint.trim())
       const statusLabel = (
         <span
           tabIndex={hasFailureHint ? 0 : undefined}
@@ -4053,7 +4053,7 @@ const Burning: React.FC = () => {
 
                       {detailTask.last_error ? (
                         <Fragment>
-                          <div style={{ color: '#86909C' }}>失败原因</div>
+                          <div style={{ color: '#86909C' }}>{detailTask.status === 1 ? '上次尝试失败原因' : '失败原因'}</div>
                           <div style={{ 
                             ...detailFieldValueStyle, 
                             color: '#F53F3F', 
@@ -4134,7 +4134,8 @@ const Burning: React.FC = () => {
                         detailTask.result.split('\n').map((line: string, i: number) => {
                           const { time, tag, content } = parseTaskLogLine(line)
                           const normalizedTag = tag.toLowerCase()
-                          const isError = ['error', 'failed', 'timeout'].some((value) => normalizedTag.includes(value)) || line.includes('失败') || line.includes('异常')
+                          const isError = ['error', 'failed', 'timeout'].some((value) => normalizedTag.includes(value)) ||
+                            (normalizedTag === 'write_verify' && /^FAIL\b/i.test(content)) || line.includes('失败') || line.includes('异常')
                           const isWarning = normalizedTag.includes('warning') || normalizedTag.includes('warn') || line.includes('警告')
                           const isSuccess = normalizedTag.includes('success') || normalizedTag.includes('done') || line.includes('成功')
 
@@ -4142,7 +4143,9 @@ const Burning: React.FC = () => {
                             <div key={i} style={{ display: 'grid', gridTemplateColumns: time ? '54px minmax(0, auto) minmax(0, 1fr)' : tag ? 'minmax(0, auto) minmax(0, 1fr)' : 'minmax(0, 1fr)', columnGap: 8, color: isError ? '#F53F3F' : isWarning ? '#D46B08' : isSuccess ? '#00B42A' : '#4E5969' }}>
                               {time ? <span style={{ color: '#86909C', flexShrink: 0 }}>{time}</span> : null}
                               {tag ? <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>[{tag}]</span> : null}
-                              <span style={{ minWidth: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{content}</span>
+                              <span style={{ minWidth: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                                {isError ? localizeBurningFailure(content) : content}
+                              </span>
                             </div>
                           )
                         })

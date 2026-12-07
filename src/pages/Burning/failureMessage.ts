@@ -18,6 +18,20 @@ export function localizeBurningFailure(reason: string): string {
       )
     }
 
+    const swdMemoryFault = /\bMemory transfer fault \(SWD\/JTAG communication failure \(FAULT ACK\)\)\s*@\s*(0x[\da-f]+(?:-0x[\da-f]+)?)(?:\s+\[__main__\])?/i
+    if (swdMemoryFault.test(part)) {
+      return part.replace(swdMemoryFault, (_match, address: string) =>
+        `烧录器访问目标芯片内存失败（${address}）。请先核对所选产品、板上芯片和固件型号，再检查 SWD/JTAG 接线及目标板供电。`,
+      )
+    }
+
+    const oldReadbackMismatch = /(?:\[WRITE_VERIFY\]\s+)?\bFAIL:\s*Readback data mismatch at (0x[\da-f]+)\s*$/i
+    if (oldReadbackMismatch.test(part)) {
+      return part.replace(oldReadbackMismatch, (_match, address: string) =>
+        `写入后校验失败。Flash 地址 ${address.toUpperCase().replace('0X', '0x')} 的读回内容与固件不一致。`,
+      )
+    }
+
     return part.replace(/\bUnsupported pyOCD target:\s*(\S.*)$/i, (_match, target: string) =>
       `pyOCD 不支持目标芯片型号「${target.trim()}」。请核对板卡的实际芯片型号和所选烧录工具。`,
     )

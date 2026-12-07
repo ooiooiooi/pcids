@@ -18,6 +18,11 @@ def test_readback_rejects_mismatch_or_truncated_read(actual):
         compare_ranges([(0x1000, b'abc')], lambda addr, size: actual)
 
 
+def test_readback_reports_the_first_mismatched_byte_and_erased_chunk():
+    with pytest.raises(ValueError, match=r"at 0x08000002: expected 0x10, read 0xFF; all 4 readback bytes are 0xFF"):
+        compare_ranges([(0x08000000, b"\xff\xff\x10\x30")], lambda address, size: b"\xff" * size)
+
+
 def test_readback_propagates_transport_failure():
     def fail(addr, size):
         raise OSError('disconnected')

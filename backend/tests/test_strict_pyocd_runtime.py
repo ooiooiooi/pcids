@@ -154,36 +154,10 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
                 self.assertIn("preflight --target-chip", output)
                 self.assertNotIn("unrecognized arguments: --json", output)
 
-    def test_pwlink_accepts_stm32f107_alias_and_fails_only_on_missing_probe(self):
-        with tempfile.TemporaryDirectory() as temp_name:
-            temp_dir = Path(temp_name)
-            script_path = self._write_batch_script(temp_dir, "pwlink_v2_arm_mcu_flash", "PWLINK2")
-            firmware_path = temp_dir / "firmware.hex"
-            firmware_path.write_text(":00000001FF\n", encoding="utf-8")
-
-            result = self._run_batch(
-                script_path,
-                {
-                    "PYOCD_EXE": str(self.pyocd_exe),
-                    "PYOCD_PYTHON": str(self.python_exe),
-                    "TASK_ID": "runtime-pwlink-stm32f107",
-                    "FIRMWARE_PATH": str(firmware_path),
-                    "TARGET_CHIP": "STM32F107VCT6",
-                    "BURNER_SN": "NO_SUCH_PROBE_001",
-                    "INTERFACE_TYPE": "SWD",
-                    "ERASE_MODE": "扇区擦除",
-                    "WRITE_SPEED_KHZ": "1000",
-                    "COMPLETION_ACTION": "不处理",
-                },
-                temp_dir,
-            )
-
-            output = result.stdout + result.stderr
-            self.assertEqual(result.returncode, 2, output)
-            self.assertIn('preflight --target-chip "STM32F107VCT6"', output)
-            self.assertIn("pyOCD runtime version: 0.44.1", output)
-            self.assertIn("未发现指定 probe", output)
-            self.assertNotIn("不支持的 pyOCD target", output)
+    @unittest.skipUnless(STM32F1_PACK.is_file(), "Offline STM32F1 device pack is prepared by the backend build")
+    def test_pwlink_resolves_stm32_connectivity_line_with_the_offline_pack(self):
+        self._assert_pwlink_offline_target("STM32F107VCT6", "stm32f107vc", "PCIDS_PYOCD_STM32F1_PACK", STM32F1_PACK)
+        self._assert_pwlink_offline_target("STM32F105RBT6", "stm32f105rb", "PCIDS_PYOCD_STM32F1_PACK", STM32F1_PACK)
 
     @unittest.skipUnless(STM32F1_PACK.is_file(), "Offline STM32F1 device pack is prepared by the backend build")
     def test_pwlink_resolves_stm32f103c8t6_with_the_offline_pack(self):
@@ -271,8 +245,6 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
 
             expected_targets = {
                 "STM32F103RCT6": "stm32f103rc",
-                "STM32F107VCT6": "stm32f103rc",
-                "STM32F105RBT6": "stm32f103rc",
                 "STM32F412VET6": "stm32f412xe",
                 "STM32F412ZGT6": "stm32f412xg",
                 "STM32F429VGT6": "stm32f429xg",
