@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import HTTPException
 
@@ -151,8 +152,9 @@ class ExecutionPlan:
 
 
 class ExecutionMonitor:
-    def __init__(self, task_id: Optional[int] = None) -> None:
+    def __init__(self, task_id: Optional[int] = None, *, checkpoint: Optional[Callable[[ExecutionEvent], None]] = None) -> None:
         self.task_id = task_id
+        self.checkpoint = checkpoint
         self.events: list[ExecutionEvent] = []
 
     def record(self, stage: str, status: str, message: str, **details: Any) -> None:
@@ -171,6 +173,12 @@ class ExecutionMonitor:
                 details={key: value for key, value in details.items() if _keep_detail(value)},
             )
         )
+
+        if self.checkpoint is not None:
+            try:
+                self.checkpoint(self.events[-1])
+            except OSError:
+                logging.getLogger(__name__).warning("Unable to save checkpoint for task %s", self.task_id, exc_info=True)
 
     def render(self) -> str:
         lines: list[str] = []

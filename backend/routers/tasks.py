@@ -4,7 +4,7 @@ from __future__ import annotations
 烧录任务路由
 """
 from typing import Any, Awaitable, Callable, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 import ftplib
 import glob
 import hashlib
@@ -122,6 +122,7 @@ from backend.utils.runtime_dependencies import configure_bundled_tools, recover_
 from backend.utils.agent_security import build_agent_headers, require_agent_token
 from backend.utils.text_normalization import normalize_text, normalize_text_payload, parse_json_object
 from backend.utils.app_paths import get_task_runs_root
+from backend.utils.task_checkpoint import read_checkpoint, save_checkpoint
 from backend.utils.burner_environment import BurnerEnvironmentError, ensure_burner_environment, restore_burner_environment
 
 router = APIRouter()
@@ -6827,7 +6828,10 @@ async def simulate_burning_process(
         execution_plan = build_execution_plan(task, config, repo, burner, resolved_script, used_file_path)
         config = execution_plan.normalized_config
         timeout_seconds_value = execution_plan.timeout_seconds or 120
-        execution_monitor = ExecutionMonitor(task.id)
+        def persist_phase(event):
+            if TASK_ACTIVE_RUN_TOKENS.get(task_id) == run_token:
+                save_checkpoint(task_id, event)
+        execution_monitor = ExecutionMonitor(task.id, checkpoint=persist_phase)
         execution_monitor.record(
             "dispatch",
             "running",
@@ -8836,6 +8840,29 @@ async def get_task_status(
             "termination_requested_at": _task_display_time(getattr(task, "termination_requested_at", None)),
             "terminated_by_user_id": getattr(task, "terminated_by_user_id", None),
             "updated_at": database_time_to_local(task.updated_at),
+        },
+    }
+
+
+@router.get("/{task_id}/checkpoint", response_model=Response)
+def get_task_checkpoint(
+    task_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _: None = Depends(require_permission("burning:view")),
+):
+    task = _get_scoped_task_or_404(db, current_user, task_id)
+    checkpoint = read_checkpoint(task_id)
+    started_at = getattr(task, "started_at", None)
+    if checkpoint and started_at and checkpoint["timestamp_ms"] < int(started_at.replace(tzinfo=timezone.utc).timestamp() * 1000):
+        checkpoint = None
+    return {
+        "code": 0,
+        "message": "success",
+        "data": {
+            "status": task.status,
+            "last_observed_phase": checkpoint,
+            "agent_stop_pending": bool(task.agent_recovery_pending),
         },
     }
 
