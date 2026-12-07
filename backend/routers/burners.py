@@ -40,7 +40,7 @@ from backend.models.task import BurningTask, TaskStatus
 from backend.schemas import BurnerCreate, BurnerUpdate, Response, PaginatedResponse
 from backend.routers.auth import get_current_user
 from backend.routers.repositories import _get_repository_server_transport_config
-from backend.utils.permission import require_permission
+from backend.utils.permission import require_catalog_permission, require_permission
 from backend.utils.agent_security import build_agent_headers, require_agent_token
 from backend.utils.app_paths import get_app_data_root
 from backend.utils.meta_catalog import (
@@ -3179,7 +3179,7 @@ async def get_burners(
     sort_order: Optional[str] = "desc",
     db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("burner:view")),
+    _: None = Depends(require_catalog_permission("burner:view")),
 ):
     """获取烧录器列表"""
     ensure_schema()

@@ -43,6 +43,16 @@ test('packaged desktop network failure is a backend service startup/runtime noti
   assert.doesNotMatch(payload.description, /后端|请求|代理/)
 })
 
+test('canceling a desktop channel scan is not a backend service failure', () => {
+  assert.equal(describeBackendServiceFailure({
+    requestUrl: '/api/protocol-tests/channel/scan',
+    code: 'ERR_CANCELED',
+    message: 'canceled',
+    hasResponse: false,
+    restartNoticeAllowed: true,
+  }), null)
+})
+
 test('5xx responses are not restart notices', () => {
   const payload = describeBackendServiceFailure({
     requestUrl: '/api/burners/scan',

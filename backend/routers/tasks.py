@@ -20,6 +20,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -102,7 +103,7 @@ from backend.utils.artifact_crypto import (
 from backend.utils.datetime_utils import database_time_to_local
 from backend.utils.permission import require_permission
 from backend.utils.task_scope import apply_task_scope as _apply_task_scope
-from backend.utils.ssh_client import SSHClientSession, SSHCommandResult, remote_shell_command
+from backend.utils.ssh_client import SSHClientSession, SSHCommandResult, remote_shell_command, upload_ssh_install_files
 from backend.utils.verification_result import parse_write_verification_result, execution_success_message
 from backend.utils.task_execution import (
     ExecutionMonitor,
@@ -556,8 +557,44 @@ def _task_display_time(value: Optional[datetime]) -> Optional[datetime]:
     return database_time_to_local(value)
 
 
+def _stm32_mismatch_reason(output: str, board_name: str = "", firmware_name: str = "") -> str:
+    mismatch = re.search(
+        r"STM32 device ID mismatch for ([A-Z0-9_-]+): detected (0x[0-9a-f]+), expected (0x[0-9a-f]+)",
+        output, re.IGNORECASE,
+    )
+    if not mismatch:
+        return ""
+    model, detected_id, expected_id = mismatch.groups()
+    family = {"0x418": "STM32F105/F107 系列", "0x413": "STM32F405/F407/F415/F417 系列"}.get(detected_id.lower())
+    selection = f"所选产品「{board_name}」（芯片 {model}）" if board_name and board_name != model else f"所选芯片「{model}」"
+    detected = f"实测为 {family}（芯片 ID {detected_id}）" if family else f"实测芯片 ID {detected_id}"
+    firmware = f" 当前固件为「{firmware_name}」。" if firmware_name else ""
+    return (
+        f"板卡型号不匹配，已在擦除前停止。{selection}，预期芯片 ID {expected_id}；{detected}。"
+        f"{firmware} 请按板上芯片丝印选择产品，并使用对应固件。"
+    )
+
+
+def _readback_mismatch_reason(output: str) -> str:
+    mismatch = re.search(
+        r"\[WRITE_VERIFY\]\s+FAIL:\s*Readback data mismatch at 0x([0-9a-f]+)"
+        r"(?:: expected (0x[0-9a-f]{2}), read (0x[0-9a-f]{2})(?:; all (\d+) readback bytes are 0xFF)?)?",
+        output, re.IGNORECASE,
+    )
+    if not mismatch:
+        return ""
+    address, expected, actual, all_ff = mismatch.groups()
+    detail = f" 首个不一致字节预期 {expected}，实际读到 {actual}。" if expected else ""
+    if all_ff:
+        detail += f" 本次读取的 {all_ff} 字节全部为 0xFF。"
+    return f"写入后校验失败。Flash 地址 0x{int(address, 16):08X} 的读回内容与固件不一致。{detail}"
+
+
 def _script_output_failure_reason(stdout: str, stderr: str) -> str:
     output = "\n".join(part for part in [stdout, stderr] if part)
+    diagnostic = _stm32_mismatch_reason(output) or _readback_mismatch_reason(output)
+    if diagnostic:
+        return diagnostic
     if "Could not create temporary file" in output and "xicom_zynq_bin" in output:
         return (
             "AL321 Flash 固化已完成连接、FSBL 初始化和擦除，但 Vitis program_flash "
@@ -3143,6 +3180,21 @@ def _get_repository_checksum(repo: Optional[Repository]) -> str:
         file_detail.get("md5") if isinstance(file_detail, dict) else None,
         checksums.get("md5"),
     )
+
+
+def _get_repository_image_metadata(repo: Optional[Repository]) -> tuple[str, str]:
+    detail = _safe_json_loads(getattr(repo, "file_detail_json", None))
+    name = _first_text(getattr(repo, "name", None))
+    if not name.lower().endswith(".img"):
+        return "", ""
+    digest = str(detail.get("repository_reference_sha256") or "").strip().lower()
+    return name, digest if re.fullmatch(r"[0-9a-f]{64}", digest) else ""
+
+
+def _linux_install_script_path() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent.parent / "install-adapter" / "examples" / "linux-package-install.sh"
+    return Path(__file__).resolve().parents[2] / "scripts" / "codearts-install" / "linux-package-install.sh"
 
 
 def _validate_board_task_script_config(
@@ -5743,6 +5795,18 @@ async def _execute_script_content_locally(
                 "xds510plus_dsp_flash": "SEED XDS510Plus",
                 "mplab_icd3_pic_flash": "MPLAB ICD3",
             }.get(script_name, "PCIDS")
+            if script_name == "pwlink_v2_arm_mcu_flash":
+                # This script runs as ASCII on Windows. Map the UI values
+                # before passing them to cmd.exe, which cannot compare them there.
+                erase_mode = env.get("ERASE_MODE", "")
+                completion_action = env.get("COMPLETION_ACTION", "")
+                env = {
+                    **env,
+                    "ERASE_MODE": {"全片擦除": "chip", "扇区擦除": "sector"}.get(erase_mode, erase_mode),
+                    "COMPLETION_ACTION": {
+                        "复位运行": "reset-run", "仅复位": "reset-halt", "不处理": "none",
+                    }.get(completion_action, completion_action),
+                }
             batch_log_replacements = {
                 "echo [ERROR] 检测到 !AL321_DEVICE_COUNT! 个 AL321 设备但未配置 BURNER_SN，禁止猜测。": (
                     "echo [ERROR] Found !AL321_DEVICE_COUNT! AL321-compatible devices without BURNER_SN; refusing to guess."
@@ -6154,9 +6218,10 @@ async def _execute_remote_transfer_with_project_ssh(
     timeout_seconds: Optional[int],
     log_parts: list[str],
     monitor: Optional[ExecutionMonitor] = None,
+    bundled_install_script: Optional[str] = None,
 ) -> tuple[bool, str, str]:
-    script_content = str(getattr(resolved_script, "content", "") or "").strip()
-    script_type = _normalize_script_type(getattr(resolved_script, "type", None))
+    script_content = bundled_install_script or str(getattr(resolved_script, "content", "") or "").strip()
+    script_type = "sh" if bundled_install_script else _normalize_script_type(getattr(resolved_script, "type", None))
     local_script_path = ""
     if script_content:
         with tempfile.NamedTemporaryFile(
@@ -6171,10 +6236,14 @@ async def _execute_remote_transfer_with_project_ssh(
 
     def execute() -> tuple[bool, str, str]:
         operation_succeeded = False
+
+        def connect() -> SSHClientSession:
+            return SSHClientSession(host, port, username, password, auth_type, private_key_path=private_key_path)
+
         try:
             if monitor:
                 monitor.record("ssh-connect", "running", "正在建立项目内置 SSH 连接", host=host, port=port)
-            with SSHClientSession(host, port, username, password, auth_type, private_key_path=private_key_path) as session:
+            with connect() as session:
                 prepare = session.run(
                     remote_shell_command(f"mkdir -p {shlex.quote(remote_directory)} /tmp"),
                     timeout=min(timeout_seconds or 30, 30),
@@ -6182,18 +6251,27 @@ async def _execute_remote_transfer_with_project_ssh(
                 if not prepare.success:
                     return False, "\n".join(log_parts + [prepare.stdout, prepare.stderr]), prepare.reason or "远程目录准备失败"
 
-                session.upload(local_artifact_path, remote_artifact_path)
+                if bundled_install_script:
+                    upload_ssh_install_files(session, [
+                        (local_artifact_path, remote_artifact_path),
+                        (local_script_path, remote_script_path),
+                    ], connect)
+                else:
+                    session.upload(local_artifact_path, remote_artifact_path)
                 log_parts.append(f"安装包已上传至：{remote_artifact_path}")
                 remote_command = default_remote_command
                 if local_script_path:
-                    session.upload(local_script_path, remote_script_path)
+                    cleanup = f"rm -f -- {shlex.quote(remote_script_path)}"
+                    if bundled_install_script:
+                        cleanup += f" {shlex.quote(remote_artifact_path)}"
+                    else:
+                        session.upload(local_script_path, remote_script_path)
                     remote_command = "\n".join(
                         [
+                            f"trap {shlex.quote(cleanup)} EXIT",
                             _build_remote_env_exports(remote_env),
-                            _build_remote_script_command(script_type, remote_script_path),
-                            "status=$?",
-                            f"rm -f {shlex.quote(remote_script_path)}",
-                            "exit $status",
+                            f"sh {shlex.quote(remote_script_path)}" if bundled_install_script
+                            else _build_remote_script_command(script_type, remote_script_path),
                         ]
                     )
                 if not remote_command:
@@ -6237,6 +6315,7 @@ async def _execute_os_task_via_ssh(
     env: dict,
     timeout_seconds: Optional[int],
     monitor: Optional[ExecutionMonitor] = None,
+    image_metadata: tuple[str, str] = ("", ""),
 ) -> tuple[bool, str, str]:
     target_ip = str(getattr(task, "target_ip", None) or "").strip()
     if not target_ip:
@@ -6256,6 +6335,27 @@ async def _execute_os_task_via_ssh(
     remote_env["FIRMWARE_PATH"] = remote_artifact_path
     remote_env["INSTALL_DIR"] = install_dir
     remote_env["LOGIN_USERNAME"] = login_username
+    bundled_install_script = None
+    image_name, image_sha256 = image_metadata
+    if image_name:
+        if not image_sha256:
+            return False, "", "制品仓库缺少有效的镜像参考 SHA-256，无法安装 .img"
+        try:
+            bundled_install_script = _linux_install_script_path().read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            return False, "", "缺少或无法读取内置 Linux 镜像安装脚本"
+        if not bundled_install_script:
+            return False, "", "内置 Linux 镜像安装脚本为空"
+        run_name = f"pcids_img_{task.id}_{uuid.uuid4().hex}"
+        remote_artifact_path = posixpath.join(install_dir, f"{run_name}.img")
+        remote_script_path = posixpath.join("/tmp", f"{run_name}.sh")
+        remote_env.update({
+            "FIRMWARE_PATH": remote_artifact_path,
+            "PCIDS_ARTIFACT_PATH": remote_artifact_path,
+            "PCIDS_ARTIFACT_NAME": image_name,
+            "PCIDS_ARTIFACT_SHA256": image_sha256,
+            "PCIDS_OS_TYPE": str(config.get("os_type") or "").strip().lower(),
+        })
     return await _execute_remote_transfer_with_project_ssh(
         host=target_ip,
         port=target_port,
@@ -6269,13 +6369,14 @@ async def _execute_os_task_via_ssh(
         resolved_script=resolved_script,
         remote_script_path=remote_script_path,
         remote_env=remote_env,
-        default_remote_command=_build_default_remote_install_command(remote_artifact_path, install_dir),
+        default_remote_command="" if bundled_install_script else _build_default_remote_install_command(remote_artifact_path, install_dir),
         timeout_seconds=timeout_seconds,
         log_parts=[
             f"目标主机：{login_username}@{target_ip}:{target_port}",
             f"安装目录：{install_dir}",
         ],
         monitor=monitor,
+        bundled_install_script=bundled_install_script,
     )
     ssh_prefix, ssh_env = _build_ssh_runtime(auth_type, login_password)
     target = _build_ssh_target(login_username, target_ip)
@@ -6616,13 +6717,19 @@ async def _execute_os_task(
     env: dict,
     timeout_seconds: Optional[int],
     monitor: Optional[ExecutionMonitor] = None,
+    image_metadata: tuple[str, str] = ("", ""),
 ) -> tuple[bool, str, str]:
     os_type = str(config.get("os_type") or "").strip().lower()
+    if image_metadata[0] and os_type not in {"kylin", "uos"}:
+        return False, "", ".img 安装仅支持银河麒麟或统信 UOS 的 SSH 安装"
     if os_type == "harmony":
         return await _execute_os_task_via_hdc(task, config, used_file_path, timeout_seconds, monitor=monitor)
     if os_type == "yinghui":
         return await _execute_os_task_via_sylix(task, config, used_file_path, timeout_seconds, monitor=monitor)
-    return await _execute_os_task_via_ssh(task, config, used_file_path, resolved_script, env, timeout_seconds, monitor=monitor)
+    return await _execute_os_task_via_ssh(
+        task, config, used_file_path, resolved_script, env, timeout_seconds,
+        monitor=monitor, image_metadata=image_metadata,
+    )
 
 
 def _ensure_task_not_terminated(db: Session, task_id: int) -> None:
@@ -6749,6 +6856,19 @@ async def simulate_burning_process(
             return
 
         repo = db.query(Repository).filter(Repository.id == task.repository_id).first() if task.repository_id else None
+        image_metadata = _get_repository_image_metadata(repo)
+        if not is_burning_task and image_metadata[0]:
+            image_error = ""
+            if is_hybrid_task or str(config.get("os_type") or "").strip().lower() not in {"kylin", "uos"}:
+                image_error = ".img 安装仅支持银河麒麟或统信 UOS 的 SSH 安装"
+            elif not image_metadata[1]:
+                image_error = "缺少制品库发布的镜像 SHA-256，请先同步 CodeArts 并确认制品提供了校验值"
+            if image_error:
+                task.status = int(TaskStatus.FAILED)
+                task.last_error = task.result = image_error
+                db.commit()
+                finalized = True
+                return
         task.report_snapshot_json = json.dumps({
             "repository_name": getattr(repo, "name", None),
             "software_version": _get_repository_version_text(repo),
@@ -6850,6 +6970,16 @@ async def simulate_burning_process(
 
         is_hdsc_ccid_task = str(execution_plan.metadata.get("script_name") or "").strip() == "hdsc_ccid_arm_mcu_flash"
 
+        if is_burning_task:
+            execution_monitor.record(
+                "selection", "success", "任务选择",
+                _lines=(
+                    f"所选产品：{_display_text(task.board_name)}",
+                    f"所选芯片：{_display_text(config.get('target_chip') or config.get('chip_model'))}",
+                    f"固件文件：{_display_text(task.software_name)}",
+                ),
+            )
+
         execution_monitor.record(
             "config",
             "success",
@@ -6864,7 +6994,6 @@ async def simulate_burning_process(
                 f"IDE: {_display_text(config.get('ide_name'))}",
                 f"Burner: {_display_text(config.get('burner_name') or getattr(burner, 'name', None))}",
                 f"Burner type: {_display_text(config.get('burner_type') or getattr(burner, 'type', None))}",
-                f"Target chip: {_display_text(config.get('target_chip') or config.get('chip_model'))}",
             ),
         )
         execution_monitor.record(
@@ -7281,6 +7410,7 @@ async def simulate_burning_process(
                         execution_plan.runtime_env,
                         timeout_seconds_value if timeout_seconds_value > 0 else None,
                         monitor=execution_monitor,
+                        image_metadata=image_metadata,
                     )
                 except Exception as e:
                     script_execution_success = False
@@ -7433,12 +7563,21 @@ async def simulate_burning_process(
                     script_failure_reason = "远程安装未执行"
                     script_execution_log = "安装任务未能执行，请检查远程安装链路配置。"
 
+            board_mismatch = ""
+            readback_failure = False
             if is_burning_task:
+                if not script_execution_success:
+                    board_mismatch = _stm32_mismatch_reason(
+                        script_execution_log, task.board_name or "", task.software_name or "",
+                    )
+                    if board_mismatch:
+                        script_failure_reason = board_mismatch
                 verification = None
                 if is_success:
                     verification = parse_write_verification_result(script_execution_log)
                 if verification is False:
-                    script_failure_reason = "写入后校验失败"
+                    readback_failure = True
+                    script_failure_reason = _readback_mismatch_reason(script_execution_log) or "写入后校验失败"
                     script_execution_success = False
                 config["_write_verify_result"] = verification
                 task.config_json = json.dumps(config, ensure_ascii=False)
@@ -7475,9 +7614,9 @@ async def simulate_burning_process(
             else:
                 attempt_failure_reason = script_failure_reason or task.last_error or "未返回具体原因"
             execution_monitor.record(
-                "attempt",
+                "target-check" if board_mismatch else "write-verify" if readback_failure else "attempt",
                 "failed",
-                "本次执行失败",
+                "板卡型号检查未通过" if board_mismatch else "写入后校验未通过" if readback_failure else "本次执行失败",
                 attempt=task.attempt_count,
                 reason=attempt_failure_reason,
             )
@@ -7518,7 +7657,7 @@ async def simulate_burning_process(
                 ),
             )
 
-            if attempt_failure_reason in {"制品校验值计算失败", "版本一致性比对失败", "完整性校验失败", AGENT_BUSY}:
+            if board_mismatch or attempt_failure_reason in {"制品校验值计算失败", "版本一致性比对失败", "完整性校验失败", AGENT_BUSY}:
                 execution_monitor.record("retry", "skipped", "确定性校验失败，不执行设备回滚或重复重试")
                 break
             if attempt < retries:

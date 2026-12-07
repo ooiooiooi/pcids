@@ -15,9 +15,10 @@ const backendEntryPath = path.join(backendSourcePath, 'run_backend.py')
 const agentConfigPath = path.join(backendSourcePath, 'config', 'agent.json')
 const licensePublicKeyPath = path.join(backendSourcePath, 'config', 'license_public_key.pem')
 const repositoryIntranetConfigPath = path.join(backendSourcePath, 'config', 'repository_download.intranet.json')
-const stm32f1PackName = 'Keil.STM32F1xx_DFP.2.4.1.pack'
-const stm32f1PackPath = path.join(backendSourcePath, 'config', 'pyocd-packs', stm32f1PackName)
-const stm32f1PackSha256 = '807ea15da5b172b916bbc47b2b87f1e621240ad208d38e82a417a2ef8191e9d1'
+const pyocdPacks = {
+  'Keil.STM32F1xx_DFP.2.4.1.pack': '807ea15da5b172b916bbc47b2b87f1e621240ad208d38e82a417a2ef8191e9d1',
+  'Keil.STM32F4xx_DFP.3.1.1.pack': '345231106fe697df24bbe9133aeeec1b0383d7891c4adf4f47bbb8b478e9f2f0',
+}
 const projectIssuerPublicKey = path.join(projectRoot, 'license_tool', 'local', 'license_public_key.pem')
 const isWindows = process.platform === 'win32'
 const execName = isWindows ? 'pcids_backend.exe' : 'pcids_backend'
@@ -64,21 +65,23 @@ function ensurePyInstaller(pythonBin) {
   }
 }
 
-function ensureStm32f1Pack() {
+function ensurePyocdPack(name, sha256) {
+  const packDirectory = path.join(backendSourcePath, 'config', 'pyocd-packs')
+  const packPath = path.join(packDirectory, name)
   const matchesHash = (file) => fs.existsSync(file)
-    && createHash('sha256').update(fs.readFileSync(file)).digest('hex') === stm32f1PackSha256
-  if (matchesHash(stm32f1PackPath)) return
+    && createHash('sha256').update(fs.readFileSync(file)).digest('hex') === sha256
+  if (matchesHash(packPath)) return
 
-  fs.mkdirSync(path.dirname(stm32f1PackPath), { recursive: true })
-  const staging = fs.mkdtempSync(path.join(path.dirname(stm32f1PackPath), '.stm32f1-'))
-  const downloaded = path.join(staging, stm32f1PackName)
+  fs.mkdirSync(packDirectory, { recursive: true })
+  const staging = fs.mkdtempSync(path.join(packDirectory, '.download-'))
+  const downloaded = path.join(staging, name)
   try {
-    console.log('>>> 下载 PWLINK STM32F1 离线器件包...')
-    const url = 'https://www.keil.com/pack/' + stm32f1PackName
+    console.log(`>>> 下载离线器件包 ${name}`)
+    const url = 'https://www.keil.com/pack/' + name
     if (!run('curl', ['--fail', '--location', '--max-time', '420', '--output', downloaded, url]) || !matchesHash(downloaded)) {
-      throw new Error(`无法取得已校验的 STM32F1 器件包，请将 ${stm32f1PackName} 放到 ${path.dirname(stm32f1PackPath)}`)
+      throw new Error(`无法取得已校验的器件包，请将 ${name} 放到 ${packDirectory}`)
     }
-    fs.renameSync(downloaded, stm32f1PackPath)
+    fs.renameSync(downloaded, packPath)
   } finally {
     if (fs.existsSync(downloaded)) fs.unlinkSync(downloaded)
     fs.rmdirSync(staging)
@@ -101,7 +104,7 @@ function main() {
   }
   const pythonBin = resolvePython()
   ensurePyInstaller(pythonBin)
-  ensureStm32f1Pack()
+  for (const [name, sha256] of Object.entries(pyocdPacks)) ensurePyocdPack(name, sha256)
 
   fs.mkdirSync(buildRoot, { recursive: true })
   fs.mkdirSync(distRoot, { recursive: true })

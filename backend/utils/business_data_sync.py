@@ -253,7 +253,9 @@ def _ensure_entity_mappings(db: Session, context: _CaptureContext) -> int:
     for policy in ENTITY_POLICIES:
         mappings = context.mappings_by_type.setdefault(policy.name, {})
         uuid_owners = context.uuid_owners_by_type.setdefault(policy.name, {})
-        for row in context.rows_by_type.get(policy.name, []):
+        rows = context.rows_by_type.get(policy.name, [])
+        live_permission_ids = {int(row.id) for row in rows} if policy.name == "role_permission" else set()
+        for row in rows:
             local_id = int(row.id)
             if local_id in mappings:
                 continue
@@ -261,6 +263,14 @@ def _ensure_entity_mappings(db: Session, context: _CaptureContext) -> int:
             entity_uuid = uuid.uuid5(SYNC_NAMESPACE, identity_seed).hex
             existing_local_id = uuid_owners.get(entity_uuid)
             if existing_local_id is not None and existing_local_id != local_id:
+                if policy.name == "role_permission" and existing_local_id not in live_permission_ids:
+                    # Regrant the same role/permission pair under its existing peer identity.
+                    mapping = mappings.pop(existing_local_id)
+                    mapping.local_id = local_id
+                    mappings[local_id] = mapping
+                    uuid_owners[entity_uuid] = local_id
+                    created += 1
+                    continue
                 # Duplicate natural identities are still distinct local rows.
                 entity_uuid = uuid.uuid5(
                     SYNC_NAMESPACE,
@@ -351,7 +361,9 @@ def capture_local_business_changes(db: Session) -> int:
             if snapshot and not snapshot.deleted and snapshot.payload_hash == payload_hash:
                 continue
             pending_key = (policy.name, str(entity.entity_uuid), payload_hash)
-            if pending_key not in pending_hashes:
+            # For a role permission the snapshot already filters unchanged rows.
+            # Repeating a pending grant after a revoke is a new transition.
+            if policy.name == "role_permission" or pending_key not in pending_hashes:
                 db.add(
                     BusinessSyncChange(
                         entity_type=policy.name,
@@ -426,6 +438,21 @@ def change_wire_payload(change: BusinessSyncChange) -> dict[str, Any]:
         "base_revision": int(change.base_revision or 0),
         "payload": json.loads(change.payload_json or "{}"),
     }
+
+
+def pending_business_batch(db: Session, batch_size: int) -> list[BusinessSyncChange]:
+    rows = (
+        db.query(BusinessSyncChange).filter_by(status="pending")
+        .order_by(BusinessSyncChange.id.asc()).limit(batch_size).all()
+    )
+    role_permissions: set[str] = set()
+    for index, row in enumerate(rows):
+        if row.entity_type == "role_permission":
+            if row.entity_uuid in role_permissions:
+                # Send the follow-up only after its predecessor receives a revision.
+                return rows[:index]
+            role_permissions.add(row.entity_uuid)
+    return rows
 
 
 def state_wire_payload(state: BusinessSyncState) -> dict[str, Any]:
@@ -714,6 +741,14 @@ def mark_push_results(db: Session, results: Iterable[dict[str, Any]]) -> tuple[i
         if outcome in {"applied", "already_applied", "no_op"}:
             change.status = "synced"
             uploaded += 1
+            if change.entity_type == "role_permission":
+                db.query(BusinessSyncChange).filter_by(
+                    status="pending", entity_type=change.entity_type, entity_uuid=change.entity_uuid,
+                    base_revision=change.base_revision,
+                ).filter(BusinessSyncChange.id > change.id).update(
+                    {BusinessSyncChange.base_revision: int(result.get("server_revision") or 0)},
+                    synchronize_session="fetch",
+                )
         elif outcome == "conflict_server_wins":
             change.status = "resolved_server"
             conflicts += 1
@@ -743,13 +778,7 @@ def publish_authoritative_changes(
         capture_local_business_changes(db)
     totals = [0, 0, 0]
     while True:
-        rows = (
-            db.query(BusinessSyncChange)
-            .filter(BusinessSyncChange.status == "pending")
-            .order_by(BusinessSyncChange.id.asc())
-            .limit(batch_size)
-            .all()
-        )
+        rows = pending_business_batch(db, batch_size)
         if not rows:
             break
         results = apply_changes_to_authority(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 import os
 import posixpath
 import shlex
@@ -112,6 +112,32 @@ class SSHClientSession:
 
 def remote_shell_command(command: str) -> str:
     return f"sh -lc {shlex.quote(command)}"
+
+
+def upload_ssh_install_files(
+    session: SSHClientSession,
+    files: list[tuple[str, str]],
+    reconnect: Callable[[], SSHClientSession],
+) -> None:
+    """Upload to per-run paths and remove incomplete files after a transfer error."""
+    try:
+        for local_path, remote_path in files:
+            session.upload(local_path, remote_path)
+    except Exception as upload_error:
+        cleanup = remote_shell_command("rm -f -- " + " ".join(shlex.quote(path) for _, path in files))
+        try:
+            cleaned = session.run(cleanup, timeout=10).success
+        except Exception:
+            cleaned = False
+        if not cleaned:
+            try:
+                with reconnect() as recovery:
+                    result = recovery.run(cleanup, timeout=10)
+                    if not result.success:
+                        raise RuntimeError(result.reason)
+            except Exception as cleanup_error:
+                raise RuntimeError(f"{upload_error}。远端临时文件清理失败：{cleanup_error}") from upload_error
+        raise
 
 
 def remote_parent(path: str) -> str:

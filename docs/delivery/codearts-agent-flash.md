@@ -499,6 +499,12 @@ exit $LASTEXITCODE
 
 默认 Linux 脚本支持 `.deb`、`.rpm`、`.tar.gz`、`.tgz`、`.tar`、`.zip` 和 `.sh`。安装系统包需要目标登录用户为 root 或具备免交互 `sudo` 权限。
 
+### Linux `.img` 应用安装
+
+银河麒麟和统信 UOS 的 SSH 安装支持无分区表的 ext4 镜像。镜像根目录须有 `application.deb` 和 `application.sha256`。内层摘要文件只接受一条 SHA-256，可使用 `sha256sum application.deb` 的输出格式。目标机需具备 `blkid`、`debugfs`、`sha256sum` 和 Debian 软件包工具。
+
+PCIDS 桌面端从制品仓库读取原始文件名和参考 SHA-256。CodeArts CLI 通过 `--artifact-sha256`（或 `PCIDS_ARTIFACT_SHA256` 环境变量）提供同一参考值；如果下载步骤改了文件名，用 `--artifact-name` 传入原始 `.img` 文件名。不要用刚下载的文件现场计算参考值。安装只提取和安装内层应用，不挂载镜像、不写入磁盘设备；摘要、安装或安装后校验失败均会使任务失败。
+
 ### 鸿蒙 HDC 脚本安装
 
 Agent 工位必须安装 HDC，或者由 PCIDS 工具目录提供 HDC。CodeArts 默认 Git Bash 示例：

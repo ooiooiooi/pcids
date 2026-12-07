@@ -56,7 +56,7 @@ from backend.models.repository import RepositoryProjectMember, RepositoryProject
 from backend.models.task import BurningTask, TaskStatus
 from backend.schemas import RepositoryCreate, RepositoryUpdate, Response
 from backend.routers.auth import get_current_user
-from backend.utils.permission import require_permission
+from backend.utils.permission import require_any_permission, require_catalog_permission, require_permission
 from backend.utils.artifact_crypto import (
     ArtifactDecryptionError,
     ArtifactEncryptionError,
@@ -352,6 +352,7 @@ _SYNC_CHANGE_FAILED = "failed"
 _SYNC_CHANGE_UPSERT = "upsert"
 _SYNC_CHANGE_DELETE_SERVER = "delete_server"
 _SYNC_PROJECT_DELETE_PENDING_FIELD = "_data_sync_project_delete_pending"
+_CODEARTS_INITIAL_SYNC_CREATOR = "_initial_sync_creator"
 _SYNC_RUNTIME_LOCK = threading.Lock()
 _SYNC_RUNNING_PROJECTS: set[str] = set()
 _SYNC_LAST_LAUNCH_MONOTONIC: dict[str, float] = {}
@@ -577,7 +578,12 @@ def _upsert_repository_sync_state(
 def _build_repository_sync_payload(repo: Repository) -> dict:
     file_detail = _safe_json_loads(getattr(repo, "file_detail_json", None))
     location_state = _get_repository_location_state(repo, file_detail)
+    image_reference = (
+        {"repository_reference_sha256": file_detail.get("repository_reference_sha256")}
+        if str(repo.name or "").lower().endswith(".img") else {}
+    )
     return {
+        **image_reference,
         "sync_uuid": _ensure_repository_sync_uuid(repo),
         "project_key": str(getattr(repo, "project_key", "") or "").strip(),
         "name": str(getattr(repo, "name", "") or "").strip(),
@@ -4219,16 +4225,11 @@ def _get_visible_codearts_project_configs(db: Session, current_user: User) -> li
     if not _is_super_admin(current_user):
         data_scope = getattr(getattr(current_user, "role", None), "data_scope", None) or "all"
         if data_scope != "all":
-            member_project_keys = [
-                row[0]
-                for row in db.query(RepositoryProjectMember.project_key)
-                .filter(RepositoryProjectMember.user_id == current_user.id)
-                .all()
-            ]
+            memberships = RepositoryProjectSetting.project_key.in_(_member_project_keys(db, current_user))
             if data_scope == "self":
-                query = query.filter(RepositoryProjectSetting.updated_by_user_id == current_user.id)
+                query = query.filter(or_(RepositoryProjectSetting.updated_by_user_id == current_user.id, memberships))
             else:
-                query = query.filter(RepositoryProjectSetting.project_key.in_(member_project_keys))
+                query = query.filter(memberships)
     configs: list[dict] = []
     for setting in query.all():
         raw_cfg = _safe_json_loads(setting.codearts_config_json)
@@ -4341,6 +4342,10 @@ def _require_project_membership(db: Session, project_key: str, current_user: Use
 def _is_super_admin(current_user: User) -> bool:
     return current_user.username == "admin"
 
+
+def _member_project_keys(db: Session, current_user: User):
+    return db.query(RepositoryProjectMember.project_key).filter(RepositoryProjectMember.user_id == current_user.id)
+
 def _require_project_permission(db: Session, project_key: str, current_user: User, perm_key: str) -> None:
     if _is_super_admin(current_user):
         return
@@ -4355,27 +4360,13 @@ def _require_project_permission(db: Session, project_key: str, current_user: Use
 def _apply_repository_scope(query, db: Session, current_user: User):
     if _is_super_admin(current_user):
         return query
-        
     data_scope = getattr(getattr(current_user, "role", None), "data_scope", None) or "all"
-    
     if data_scope == "all":
         return query
-        
+    memberships = Repository.project_key.in_(_member_project_keys(db, current_user))
     if data_scope == "self":
-        return query.filter(Repository.created_by_user_id == current_user.id)
-    
-    member_project_keys = [
-        row[0] for row in db.query(RepositoryProjectMember.project_key)
-        .filter(RepositoryProjectMember.user_id == current_user.id).all()
-    ]
-    
-    return query.filter(
-        or_(
-            Repository.project_key.in_(member_project_keys),
-            (Repository.project_key == None) | (Repository.project_key == ""),
-            Repository.created_by_user_id == current_user.id
-        )
-    )
+        return query.filter(or_(memberships, Repository.created_by_user_id == current_user.id))
+    return query.filter(or_(memberships, Repository.project_key.is_(None), Repository.project_key == "", Repository.created_by_user_id == current_user.id))
 
 
 def _get_scoped_repository_or_404(db: Session, current_user: User, repository_id: int) -> Repository:
@@ -4390,20 +4381,9 @@ def _get_scoped_repository_or_404(db: Session, current_user: User, repository_id
 
 
 def _apply_codearts_scope(projects: list[dict], db: Session, current_user: User):
-    if _is_super_admin(current_user):
+    if _is_super_admin(current_user) or (getattr(getattr(current_user, "role", None), "data_scope", None) or "all") == "all":
         return projects
-
-    data_scope = getattr(getattr(current_user, "role", None), "data_scope", None) or "all"
-    
-    if data_scope == "all":
-        return projects
-
-    member_project_keys = [
-        row[0] for row in db.query(RepositoryProjectMember.project_key)
-        .filter(RepositoryProjectMember.user_id == current_user.id).all()
-    ]
-    
-    allowed_ids = {k[5:] for k in member_project_keys if k.startswith("proj_")}
+    allowed_ids = {key[5:] for (key,) in _member_project_keys(db, current_user) if key.startswith("proj_")}
 
     out = []
     for p in projects:
@@ -4467,6 +4447,7 @@ _SYNC_PAYLOAD_FIELDS = {
     "size",
     "md5",
     "sha256",
+    "repository_reference_sha256",
     "source_type",
     "remote_repo_id",
     "display_path",
@@ -5656,9 +5637,16 @@ def _apply_project_auto_sync_entry_to_local(
     }
 
     file_detail = _safe_json_loads(previous_detail_json)
+    previous_reference = file_detail.get("repository_reference_sha256")
+    image_reference = str(entry.get("repository_reference_sha256") or "").strip().lower()
+    if current_payload["name"].lower().endswith(".img") and re.fullmatch(r"[0-9a-f]{64}", image_reference):
+        file_detail["repository_reference_sha256"] = image_reference
+    else:
+        file_detail.pop("repository_reference_sha256", None)
     needs_update = (
         created or
         previous_payload != current_payload or
+        previous_reference != file_detail.get("repository_reference_sha256") or
         bool(file_detail.get("server_exists")) != bool(entry.get("server_exists")) or
         str(file_detail.get("server_path") or "").strip() != str(entry.get("server_path") or "").strip() or
         str(file_detail.get("server_target") or "").strip() != str(entry.get("server_target") or "").strip() or
@@ -6537,6 +6525,7 @@ async def get_codearts_config(
     cfg.pop("download_username", None)
     cfg.pop("download_password", None)
     cfg.pop("devops_url", None)
+    cfg.pop(_CODEARTS_INITIAL_SYNC_CREATOR, None)
     token_present = bool(cfg.get("token"))
     password_present = bool(cfg.get("password"))
     if "token" in cfg:
@@ -6562,12 +6551,23 @@ async def get_codearts_status(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     response: FastAPIResponse = None,
+    _: None = Depends(require_permission("repository:view")),
 ):
     if response is not None:
         response.headers["Cache-Control"] = "no-store"
     normalized_project_key = _normalize_project_sync_key(project_key) if project_key else None
-    if normalized_project_key:
-        _require_project_membership(db, normalized_project_key, current_user)
+    can_view_connection_details = True
+    if normalized_project_key and not _is_super_admin(current_user):
+        can_view_connection_details = bool(_get_current_user_project_role(db, normalized_project_key, current_user))
+        if not can_view_connection_details:
+            data_scope = getattr(getattr(current_user, "role", None), "data_scope", None) or "all"
+            stored = _get_project_codearts_config_raw(db, normalized_project_key, current_user) if data_scope == "all" else {}
+            if (
+                not stored.get("enabled")
+                or stored.get(_SYNC_PROJECT_DELETE_PENDING_FIELD)
+                or f"proj_{str(stored.get('project_id') or '').strip()}" != normalized_project_key
+            ):
+                raise HTTPException(status_code=403, detail="无项目权限")
     phase = "configuration"
     failure_status = None
     try:
@@ -6617,6 +6617,8 @@ async def get_codearts_status(
         "repository.codearts_status.checked", project_key=normalized_project_key,
         phase=phase, connected=connected, failure_status=failure_status,
     )
+    if not connected and not can_view_connection_details:
+        detail = "当前项目无法连接 CodeArts"
     return {"code": 0, "message": "success", "data": {"connected": connected, "detail": detail}}
 
 
@@ -6804,7 +6806,7 @@ async def set_codearts_config(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:sync")),
+    _: None = Depends(require_any_permission("repository:add", "repository:edit")),
 ):
     _log_event(
         "repository.codearts_config.set.start",
@@ -6824,6 +6826,11 @@ async def set_codearts_config(
     replacing_deleted_project = bool(existing_config.get(_SYNC_PROJECT_DELETE_PENDING_FIELD))
 
     operation = str(payload.get("operation") or "").strip().lower()
+    if (operation == "create" or not existing_setting or replacing_deleted_project) and not _is_super_admin(current_user):
+        if "repository:add" not in current_user.get_permissions():
+            raise HTTPException(status_code=403, detail="缺少新建项目权限")
+    elif existing_setting and not _is_super_admin(current_user) and "repository:edit" not in current_user.get_permissions():
+        raise HTTPException(status_code=403, detail="缺少修改项目配置权限")
     if operation == "create" and existing_setting and not replacing_deleted_project:
         raise HTTPException(status_code=409, detail="该项目已存在，请使用“修改当前项目”更新配置")
     if operation == "edit" and not existing_setting:
@@ -6840,6 +6847,8 @@ async def set_codearts_config(
     merged = _merge_codearts_config(existing, payload)
     if replacing_deleted_project:
         merged.pop(_SYNC_PROJECT_DELETE_PENDING_FIELD, None)
+    if existing_setting is None or replacing_deleted_project:
+        merged[_CODEARTS_INITIAL_SYNC_CREATOR] = current_user.username
     effective = _build_effective_codearts_config(merged)
     is_web_private = _is_codearts_web_private_config(effective)
     configured_region = str(effective.get("region") or "").strip()
@@ -6911,7 +6920,7 @@ async def rollback_new_codearts_project(
     project_id: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:sync")),
+    _: None = Depends(require_permission("repository:add")),
 ):
     """Remove a just-created project when its mandatory first sync fails."""
     normalized_project_id = str(project_id or "").strip()
@@ -6929,11 +6938,15 @@ async def rollback_new_codearts_project(
             "message": "无需回滚",
             "data": {"project_key": project_key, "rolled_back": False},
         }
-    if (
-        not _is_super_admin(current_user)
-        and setting.updated_by_user_id != getattr(current_user, "id", None)
-    ):
-        raise HTTPException(status_code=403, detail="只能回滚当前用户刚创建的项目")
+    if not _is_super_admin(current_user):
+        creator = db.query(RepositoryProjectMember.id).filter_by(
+            project_key=project_key,
+            user_id=current_user.id,
+            inviter_user_id=current_user.id,
+            role="admin",
+        ).first()
+        if setting.updated_by_user_id != current_user.id or creator is None:
+            raise HTTPException(status_code=403, detail="只能回滚当前用户刚创建的项目")
 
     active_job = (
         db.query(RepositorySyncJob.id)
@@ -7001,7 +7014,7 @@ async def sync_codearts_project(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:sync")),
+    _: None = Depends(require_any_permission("repository:sync", "repository:add")),
 ):
     trace_id = uuid.uuid4().hex[:12]
     ensure_schema()
@@ -7030,6 +7043,11 @@ async def sync_codearts_project(
     project_key = f"proj_{payload_project_id}"
     _ensure_project_member_seed(db, project_key, current_user)
     _require_project_membership(db, project_key, current_user)
+    initial_sync_only = not _is_super_admin(current_user) and "repository:sync" not in current_user.get_permissions()
+    if initial_sync_only:
+        stored = _get_project_codearts_config_raw(db, project_key, current_user)
+        if payload.get("initial_sync") is not True or stored.get(_CODEARTS_INITIAL_SYNC_CREATOR) != current_user.username:
+            raise HTTPException(status_code=403, detail="缺少同步 CodeArts 权限")
     merged = _get_project_codearts_sync_config(db, payload_project_id, current_user)
 
     enabled = bool(merged.get("enabled"))
@@ -7389,6 +7407,14 @@ async def sync_codearts_project(
         codearts_files = await asyncio.gather(*(enrich_release_file(item) for item in codearts_files))
     project_stats = _build_project_stats(codearts_files)
 
+    setting = db.query(RepositoryProjectSetting).filter_by(project_key=project_key).populate_existing().first()
+    current_config = _safe_json_loads(setting.codearts_config_json) if setting else {}
+    if initial_sync_only and current_config.get(_CODEARTS_INITIAL_SYNC_CREATOR) != current_user.username:
+        raise HTTPException(status_code=403, detail="首次同步资格已失效")
+    if _CODEARTS_INITIAL_SYNC_CREATOR in current_config:
+        current_config.pop(_CODEARTS_INITIAL_SYNC_CREATOR)
+        setting.codearts_config_json = json.dumps(current_config, ensure_ascii=False)
+
     project_rows = (
         db.query(Repository)
         .filter(
@@ -7547,6 +7573,9 @@ async def sync_codearts_project(
         size = _coerce_size_bytes(file_detail.get("size"), item.get("display_size"))
         checksums = file_detail.get("checksums") or {}
         md5_value, sha256_value = _extract_checksums(file_detail, checksums, item)
+        file_detail.pop("repository_reference_sha256", None)
+        if filename.lower().endswith(".img") and sha256_value and re.fullmatch(r"[0-9a-fA-F]{64}", sha256_value):
+            file_detail["repository_reference_sha256"] = sha256_value.lower()
 
         display_path = str(item.get("display_path") or "").strip() or None
         sync_key = _codearts_file_sync_key(item)
@@ -8823,10 +8852,9 @@ async def list_project_members(
     from backend.models.user import User as UserModel
     from sqlalchemy.orm import aliased
 
-    _ensure_project_member_seed(db, project_key, current_user)
     data_scope = getattr(getattr(current_user, "role", None), "data_scope", None) or "all"
-    if not _is_super_admin(current_user) and data_scope != "all" and not _get_current_user_project_role(db, project_key, current_user):
-        raise HTTPException(status_code=403, detail="无项目权限")
+    if data_scope != "all":
+        _require_project_membership(db, project_key, current_user)
 
     inviter = aliased(UserModel)
 
@@ -8864,6 +8892,27 @@ async def list_project_members(
     return {"code": 0, "message": "success", "data": data}
 
 
+@router.get("/projects/{project_key}/invite-candidates", response_model=Response)
+async def list_project_invite_candidates(
+    project_key: str,
+    keyword: Optional[str] = Query(None, max_length=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _: None = Depends(require_permission("repository:perm_change")),
+):
+    _require_project_permission(db, project_key, current_user, "invite_user")
+    existing_members = db.query(RepositoryProjectMember.user_id).filter_by(project_key=project_key)
+    query = db.query(User).filter(User.status == 1, User.id.not_in(existing_members))
+    term = str(keyword or "").strip()
+    if term:
+        query = query.filter(or_(User.username.contains(term, autoescape=True), User.display_name.contains(term, autoescape=True)))
+    users = query.order_by(User.username.asc()).limit(50).all()
+    return {"code": 0, "message": "success", "data": [
+        {"id": user.id, "username": user.username, "display_name": user.display_name, "avatar_url": user.avatar_url}
+        for user in users
+    ]}
+
+
 @router.post("/projects/{project_key}/members", response_model=Response)
 async def invite_project_member(
     project_key: str,
@@ -8880,6 +8929,9 @@ async def invite_project_member(
     role = str(payload.get("role") or "member").strip() or "member"
     if role not in ["admin", "member"]:
         role = "member"
+    can_assign_admin = _is_super_admin(current_user) or _get_current_user_project_role(db, project_key, current_user) == "admin"
+    if role == "admin" and not can_assign_admin:
+        raise HTTPException(status_code=403, detail="仅项目管理员可以分配管理员组")
     if not username:
         raise HTTPException(status_code=400, detail="请输入用户名")
 
@@ -8893,6 +8945,8 @@ async def invite_project_member(
         .first()
     )
     if existing:
+        if existing.role == "admin" and not can_assign_admin:
+            raise HTTPException(status_code=403, detail="仅项目管理员可以更改管理员组成员")
         existing.role = role
         db.commit()
         _log_event(
@@ -8977,6 +9031,8 @@ async def delete_project_member(
     )
     if not m:
         raise HTTPException(status_code=404, detail="成员不存在")
+    if m.role == "admin" and not _is_super_admin(current_user) and _get_current_user_project_role(db, project_key, current_user) != "admin":
+        raise HTTPException(status_code=403, detail="仅项目管理员可以移除管理员组成员")
     db.delete(m)
     db.commit()
     _log_event(
@@ -8995,16 +9051,15 @@ async def get_project_permissions(
     current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("repository:view")),
 ):
-    _ensure_project_member_seed(db, project_key, current_user)
     data_scope = getattr(getattr(current_user, "role", None), "data_scope", None) or "all"
-    if not _is_super_admin(current_user) and data_scope != "all" and not _get_current_user_project_role(db, project_key, current_user):
-        raise HTTPException(status_code=403, detail="无项目权限")
+    if data_scope != "all":
+        _require_project_membership(db, project_key, current_user)
     cfg = _get_project_permissions_by_group(db, project_key)
     current_role = "admin" if _is_super_admin(current_user) else _get_current_user_project_role(db, project_key, current_user)
     effective_permissions = (
         _default_permission_config_for_group("admin")
         if _is_super_admin(current_user)
-        else dict(cfg.get(current_role) or {})
+        else dict(cfg.get("admin" if current_role == "admin" else "member") or {}) if current_role else {}
     )
     _log_event(
         "repository.project_permissions.get",
@@ -9091,11 +9146,16 @@ def list_repositories(
     project_key: Optional[str] = None,
     artifact_location: Optional[Literal["local", "server", "codearts"]] = None,
     focus_id: Optional[int] = None,
+    catalog: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:view")),
+    _: None = Depends(require_catalog_permission("repository:view")),
 ):
     ensure_schema()
+    if catalog:
+        if not project_key:
+            raise HTTPException(status_code=400, detail="请选择烧录项目")
+        _require_project_permission(db, project_key, current_user, "mark_flash_file")
     query = _apply_repository_scope(db.query(Repository), db, current_user)
     if project_key:
         query = query.filter(Repository.project_key == project_key)
@@ -9199,14 +9259,17 @@ async def get_repository_security_readiness(
 @router.get("/{repo_id_db}", response_model=dict)
 async def get_repository(
     repo_id_db: int,
+    catalog: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:view")),
+    _: None = Depends(require_catalog_permission("repository:view")),
 ):
     ensure_schema()
     repo = _apply_repository_scope(db.query(Repository), db, current_user).filter(Repository.id == repo_id_db).first()
     if not repo:
         raise HTTPException(status_code=404, detail="项目不存在")
+    if catalog and repo.project_key:
+        _require_project_permission(db, repo.project_key, current_user, "mark_flash_file")
     _log_event("repository.get", **_current_user_log_context(current_user), repo_db_id=repo_id_db)
     return repository_to_dict(repo, db=db)
 

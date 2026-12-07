@@ -46,3 +46,15 @@ test('subscribers see stable snapshots and can unsubscribe', () => {
   assert.deepEqual(received, [['task:view'], []])
   assert.equal(createPermissionState().getState().hasPermission('task:view'), false)
 })
+
+test('a new session publishes permissions and menus together to mounted subscribers', () => {
+  const state = createPermissionState()
+  const seen: Array<[boolean, boolean]> = []
+  state.subscribe(() => {
+    const { hasPermission, hasMenu } = state.getState()
+    seen.push([hasPermission('burning:view'), hasMenu('/burning')])
+  })
+  state.getState().setAccess(['burning:view'], [{ path: '/burning' }])
+  state.getState().setAccess([], [])
+  assert.deepEqual(seen, [[true, true], [false, false]])
+})

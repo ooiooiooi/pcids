@@ -1,0 +1,212 @@
+import asyncio
+import hashlib
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from backend.routers import tasks
+from backend.utils.ssh_client import upload_ssh_install_files
+
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/codearts-install/linux-package-install.sh"
+BASH = (r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else shutil.which("bash")) or ""
+SHA = "a" * 64
+
+
+def test_repository_metadata_uses_original_name_and_reference_not_task_path():
+    repo = SimpleNamespace(name="release.IMG", sha256="b" * 64, file_detail_json=f'{{"checksums": {{"sha256": "{SHA}"}}}}')
+    assert tasks._get_repository_image_metadata(repo) == ("release.IMG", "")
+    repo.file_detail_json = f'{{"repository_reference_sha256": "{SHA}"}}'
+    assert tasks._get_repository_image_metadata(repo) == ("release.IMG", SHA)
+    repo.name = "release.deb"
+    assert tasks._get_repository_image_metadata(repo) == ("", "")
+
+
+def test_frozen_script_path_uses_installed_resources(monkeypatch, tmp_path):
+    backend = tmp_path / "resources" / "backend" / "pcids_backend.exe"
+    monkeypatch.setattr(tasks.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(tasks.sys, "executable", str(backend))
+    assert tasks._linux_install_script_path() == (
+        backend.parent.parent / "install-adapter" / "examples" / SCRIPT.name
+    )
+
+
+@pytest.mark.parametrize("failure", ["", "no-hash", "no-script", "unsupported"])
+def test_desktop_ssh_image_does_not_use_upload_only_or_custom_script(monkeypatch, tmp_path, failure):
+    artifact = tmp_path / "task-copy-without-extension"
+    artifact.write_bytes(b"example")
+    transfer = AsyncMock(return_value=(False, "remote stderr", "debugfs is missing on the target"))
+    monkeypatch.setattr(tasks, "_execute_remote_transfer_with_project_ssh", transfer)
+    if failure == "no-script":
+        monkeypatch.setattr(tasks, "_linux_install_script_path", lambda: tmp_path / "missing.sh")
+    result = asyncio.run(tasks._execute_os_task(
+        SimpleNamespace(id=42, target_ip="192.0.2.2", target_port=22),
+        {"os_type": "harmony" if failure == "unsupported" else "kylin"},
+        str(artifact), SimpleNamespace(content="custom", type="sh"), {}, 30,
+        image_metadata=("release.IMG", "" if failure == "no-hash" else SHA),
+    ))
+    assert result[0] is False
+    if failure:
+        transfer.assert_not_called()
+        assert result[2]
+        return
+    assert result[2] == "debugfs is missing on the target"
+    request = transfer.await_args.kwargs
+    assert request["default_remote_command"] == ""
+    assert request["bundled_install_script"] == SCRIPT.read_text(encoding="utf-8").strip()
+    assert request["remote_env"]["PCIDS_ARTIFACT_NAME"] == "release.IMG"
+    assert request["remote_env"]["PCIDS_ARTIFACT_SHA256"] == SHA
+    assert request["remote_artifact_path"].endswith(".img")
+
+
+def test_desktop_ssh_executes_uploaded_shared_script_and_propagates_failure(monkeypatch, tmp_path):
+    artifact = tmp_path / "temporary-copy"
+    artifact.write_bytes(b"image")
+    uploaded = {}
+    commands = []
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def upload(self, local_path, remote_path):
+            uploaded[remote_path] = Path(local_path).read_bytes()
+
+        def run(self, command, timeout):
+            commands.append(command)
+            if len(commands) == 1:
+                return SimpleNamespace(success=True, stdout="", stderr="", reason="")
+            return SimpleNamespace(success=False, stdout="", stderr="missing debugfs", reason="missing debugfs")
+
+    monkeypatch.setattr(tasks, "SSHClientSession", Session)
+    ok, log, reason = asyncio.run(tasks._execute_os_task(
+        SimpleNamespace(id=42, target_ip="192.0.2.2", target_port=22),
+        {"os_type": "uos"}, str(artifact), None, {}, 30,
+        image_metadata=("app.img", SHA),
+    ))
+    assert not ok
+    assert "missing debugfs" in log
+    assert reason == "missing debugfs"
+    remote_script = next(path for path in uploaded if path.endswith(".sh"))
+    remote_image = next(path for path in uploaded if path.endswith(".img"))
+    assert uploaded[remote_image] == b"image"
+    assert uploaded[remote_script] == SCRIPT.read_text(encoding="utf-8").strip().encode()
+    assert f"sh {remote_script}" in commands[-1]
+    assert f"rm -f -- {remote_script} {remote_image}" in commands[-1]
+
+
+@pytest.mark.parametrize("failed_upload", [1, 2])
+def test_image_upload_cleans_partial_files_after_reconnecting(failed_upload):
+    files = [("image", "/tmp/run-a.img"), ("script", "/tmp/run-a.sh")]
+    remote_paths = {"/tmp/run-b.img"}
+    commands = []
+    upload_count = 0
+
+    class BrokenSession:
+        def upload(self, local_path, remote_path):
+            nonlocal upload_count
+            upload_count += 1
+            remote_paths.add(remote_path)
+            if upload_count == failed_upload:
+                raise OSError("transfer interrupted")
+
+        def run(self, command, timeout):
+            raise OSError("session closed")
+
+    class RecoverySession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def run(self, command, timeout):
+            commands.append(command)
+            remote_paths.difference_update(path for _, path in files)
+            return SimpleNamespace(success=True)
+
+    with pytest.raises(OSError, match="transfer interrupted"):
+        upload_ssh_install_files(BrokenSession(), files, RecoverySession)
+    assert commands == ["sh -lc 'rm -f -- /tmp/run-a.img /tmp/run-a.sh'"]
+    assert remote_paths == {"/tmp/run-b.img"}
+
+
+@pytest.mark.skipif(not Path(BASH).is_file(), reason="requires a POSIX shell")
+@pytest.mark.parametrize(("scenario", "diagnostic"), [
+    ("ok", "verified sample-app 1.2.3"),
+    ("all", "verified sample-app 1.2.3"),
+    ("foreign", "verified sample-app 1.2.3"),
+    ("outer", "Image SHA-256 does not match"),
+    ("partitioned", "Partitioned images are not supported"),
+    ("missing", "Missing /application.deb"),
+    ("inner", "application.deb SHA-256 does not match"),
+    ("arch", "Package architecture amd64 is not enabled on target (arm64)"),
+    ("dpkg", "dpkg failed"),
+    ("query", "version or status does not match"),
+])
+def test_shared_script_image_contract(tmp_path, scenario, diagnostic):
+    # Shim only platform commands; hashes, shell control flow and cleanup are real.
+    image = b"image bytes"
+    payload = b"deb bytes"
+    (tmp_path / "download.tmp").write_bytes(image)
+    (tmp_path / "application.deb").write_bytes(payload)
+    inner_hash = "0" * 64 if scenario == "inner" else hashlib.sha256(payload).hexdigest()
+    (tmp_path / "application.sha256").write_bytes(f"{inner_hash}  application.deb\n".encode())
+    (tmp_path / "installer.sh").write_bytes(SCRIPT.read_bytes().replace(b"\r\n", b"\n"))
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    commands = {
+        "id": "echo 0",
+        "blkid": 'case "$3" in TYPE) echo ext4;; PTTYPE) [ "$SCENARIO" != partitioned ] || echo gpt;; esac',
+        "debugfs": (
+            'test "$1" = -R || exit 7; printf "%s\\n" "$2" >> "$FIXTURE/debugfs.log"; '
+            'case "$2" in "dump /application.deb application.deb") '
+            '[ "$SCENARIO" = missing ] || cp "$FIXTURE/application.deb" .;; '
+            '"dump /application.sha256 application.sha256") cp "$FIXTURE/application.sha256" .;; *) exit 7;; esac'
+        ),
+        "dpkg-deb": (
+            'case "$3" in Package) echo sample-app;; Version) echo 1.2.3;; Architecture) '
+            'case "$SCENARIO" in all) echo all;; arch|foreign) echo amd64;; *) echo arm64;; esac;; '
+            '*) exit 7;; esac'
+        ),
+        "dpkg": (
+            'case "$1" in --print-architecture) echo arm64;; '
+            '--print-foreign-architectures) if [ "$SCENARIO" = foreign ]; then echo amd64; fi;; '
+            '-i) echo "$*" > "$FIXTURE/dpkg.log"; test "$SCENARIO" != dpkg;; *) exit 7;; esac'
+        ),
+        "dpkg-query": (
+            'test "$4" = sample-app || exit 7; '
+            'if [ "$SCENARIO" = query ]; then printf "install ok installed\\t0.1"; '
+            'else printf "install ok installed\\t1.2.3"; fi'
+        ),
+    }
+    for name, body in commands.items():
+        tool = tools / name
+        tool.write_bytes(f"#!/bin/sh\n{body}\n".encode())
+        tool.chmod(0o755)
+    result = subprocess.run(
+        [BASH, "-c", 'export FIXTURE="$PWD" TMPDIR="$PWD" PATH="$PWD/tools:$PATH"; sh installer.sh'],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20,
+        env={
+            **os.environ, "SCENARIO": scenario, "PCIDS_ARTIFACT_PATH": "download.tmp",
+            "PCIDS_ARTIFACT_NAME": "package.IMG",
+            "PCIDS_ARTIFACT_SHA256": "0" * 64 if scenario == "outer" else hashlib.sha256(image).hexdigest(),
+        },
+    )
+    assert diagnostic in result.stdout + result.stderr
+    assert (result.returncode == 0) is (scenario in {"ok", "all", "foreign"})
+    assert (tmp_path / "dpkg.log").exists() is (scenario in {"ok", "all", "foreign", "dpkg", "query"})
+    assert (tmp_path / "debugfs.log").exists() is (scenario not in {"outer", "partitioned"})
+    assert (tmp_path / "download.tmp").read_bytes() == image
+    assert list(tmp_path.glob("tmp.*")) == []

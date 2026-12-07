@@ -3,8 +3,18 @@
  */
 import request from './api'
 
+const quietAccessRequest = {
+  skipAutoErrorMessage: true,
+  suppressBackendServiceError: true,
+} as any
+
 // 获取用户权限
 export const permissionApi = {
+  getSessionPermissions: () => request.get('/permissions/session', quietAccessRequest),
+  getLegacySessionPermissions: () => Promise.all([
+    request.get('/permissions/my', quietAccessRequest),
+    request.get('/permissions/menus', quietAccessRequest),
+  ]),
   // 获取当前用户权限
   getMyPermissions: () => request.get('/permissions/my'),
 

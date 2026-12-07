@@ -6,10 +6,12 @@ from __future__ import annotations
 from typing import Iterable, List, Optional
 
 from fastapi import Depends, HTTPException, status, Request
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.utils.db import get_db
-from backend.models.permission import Permission
+from backend.models.permission import Permission, RolePermission
+from backend.models.business_sync import BusinessSyncEntity
 from backend.models.role import Role
 from backend.models.user import User
 from backend.routers.auth import get_current_user
@@ -61,6 +63,21 @@ def normalize_role_permission_ids(db: Session, permission_ids: Iterable[int]) ->
 def is_super_admin(user: User) -> bool:
     """Only the built-in administrator may change the permission catalogue."""
     return str(getattr(user, "username", "") or "").strip() == "admin"
+
+
+def require_catalog_permission(view_permission: str, *, protocol: bool = False):
+    allowed_uses = {"burning": "burning:add"}
+    if protocol:
+        allowed_uses["protocol"] = "protocol:execute"
+
+    def check(request: Request, current_user: User = Depends(get_current_user)) -> None:
+        purpose = request.query_params.get("catalog")
+        required = allowed_uses.get(purpose) if purpose is not None else view_permission
+        if required and (is_super_admin(current_user) or required in current_user.get_permissions()):
+            return
+        raise HTTPException(status_code=403, detail="无权限访问")
+
+    return check
 
 
 def require_super_admin():
@@ -148,6 +165,35 @@ def ensure_role_assignable(db: Session, current_user: User, role: Optional[Role]
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="角色不存在")
     ensure_permission_ids_assignable(db, current_user, [permission.id for permission in role.permissions])
     ensure_data_scope_assignable(current_user, role.data_scope)
+
+
+def replace_role_permissions(db: Session, role_id: int, permission_ids: Iterable[int]) -> None:
+    desired = set(permission_ids)
+    existing = db.query(RolePermission).filter_by(role_id=role_id).all()
+    retained: set[int] = set()
+    for item in existing:
+        if item.permission_id in desired and item.permission_id not in retained:
+            retained.add(item.permission_id)
+        else:
+            db.delete(item)
+
+    additions = desired - retained
+    if additions:
+        last_link_id = db.query(func.max(RolePermission.id)).scalar() or 0
+        last_synced_id = db.query(func.max(BusinessSyncEntity.local_id)).filter_by(entity_type="role_permission").scalar() or 0
+        # Deleted rows can still be referenced by a pending synchronization tombstone.
+        next_id = max(last_link_id, last_synced_id) + 1
+        for offset, permission_id in enumerate(sorted(additions)):
+            db.add(RolePermission(id=next_id + offset, role_id=role_id, permission_id=permission_id))
+
+
+def scope_execution_records(query, model, current_user: User):
+    if current_user.username == "admin":
+        return query
+    return query.filter(
+        (model.created_by_user_id == current_user.id)
+        | (model.created_by_user_id.is_(None) & (model.executor == current_user.username))
+    )
 
 
 def require_permission(permission_code: str):

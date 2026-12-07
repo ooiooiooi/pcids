@@ -28,6 +28,7 @@ from backend.utils.business_data_sync import (
     change_wire_payload,
     current_server_revision,
     mark_push_results,
+    pending_business_batch,
     publish_authoritative_changes,
     state_wire_payload,
 )
@@ -224,13 +225,7 @@ def run_sync_once() -> dict:
         totals = [0, 0, 0]
         batch_size = _business_batch_size(config)
         while True:
-            rows = (
-                db.query(BusinessSyncChange)
-                .filter(BusinessSyncChange.status == "pending")
-                .order_by(BusinessSyncChange.id.asc())
-                .limit(batch_size)
-                .all()
-            )
+            rows = pending_business_batch(db, batch_size)
             if not rows:
                 break
             response = _repository_peer_request_json(

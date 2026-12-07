@@ -85,7 +85,7 @@ class TokenRevocationTests(unittest.IsolatedAsyncioTestCase):
         db.commit.assert_called_once_with()
 
     async def test_kick_and_password_reset_increment_token_version(self):
-        target = SimpleNamespace(id=8, token_version=5, last_active_at=object(), password_hash="old")
+        target = SimpleNamespace(id=8, token_version=5, last_active_at=object(), password_hash="old", role=None)
         operator = SimpleNamespace(id=7)
         db = self._db_for(target)
 

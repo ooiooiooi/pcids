@@ -139,7 +139,8 @@ const User: React.FC = () => {
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false)
   const [isEditModalOpen, setIsEditModalOpen] = useState(false)
   const [loading, setLoading] = useState(false)
-  const [roles, setRoles] = useState<any[]>([])
+  const [roles, setRoles] = useState<{ id: number; name: string }[]>([])
+  const [rolesLoading, setRolesLoading] = useState(true)
   const [dataSource, setDataSource] = useState<any[]>([])
   const [total, setTotal] = useState(0)
   const [params, setParams] = useState({ page: 1, page_size: 10, keyword: '', role_id: 'all' as number | 'all', status: 'all' as number | 'all', sort_field: 'created_at', sort_order: 'desc' })
@@ -199,10 +200,13 @@ const User: React.FC = () => {
 
   const fetchRoles = async () => {
     try {
-      const res: any = await roleApi.getList()
-      if (res.code === 0) setRoles(res.data || [])
-    } catch { /* ignore */ }
+      const res: any = await roleApi.getOptions()
+      if (res?.code === 0 && Array.isArray(res.data)) setRoles(res.data)
+    } catch { /* Existing role names can still be shown from the user list. */ }
+    finally { setRolesLoading(false) }
   }
+
+  const roleOptions = roles.map((role) => ({ value: role.id, label: role.name }))
 
   const handleCreate = async (values: any) => {
     try {
@@ -295,7 +299,7 @@ const User: React.FC = () => {
       key: 'role', 
       width: '12%',
       render: (_: any, record: any) => {
-        const roleName = roles.find((r) => r.id === record.role_id)?.name
+        const roleName = roles.find((r) => r.id === record.role_id)?.name || record.role_name
         if (!roleName) return '-'
         const color = roleName.includes('管理') ? 'magenta' : 'blue'
         return <Tag color={color} style={{ borderRadius: 10 }}>{roleName}</Tag>
@@ -386,7 +390,7 @@ const User: React.FC = () => {
           open={roleFilterOpen}
           onOpenChange={setRoleFilterOpen}
           onChange={(val) => setParams({ ...params, page: 1, role_id: val === 'all' ? 'all' : Number(val) })}
-          options={[{ value: 'all', label: '所有角色' }, ...roles.map((r) => ({ value: r.id, label: r.name }))]}
+          options={[{ value: 'all', label: '所有角色' }, ...roleOptions]}
         />
         <Select
           value={params.status}
@@ -510,7 +514,7 @@ const User: React.FC = () => {
             <Input.Password name="password" autoComplete="new-password" placeholder="请输入密码（8~32位，字母、数字和特殊字符至少两种组合）" />
           </UserFormField>
           <UserFormField label="角色" name="role_id" form={createForm}>
-            <Select id="user-create-role" placeholder="请选择角色" options={roles.map((r) => ({ value: r.id, label: r.name }))} />
+            <Select id="user-create-role" placeholder="请选择角色" loading={rolesLoading} options={roleOptions} />
           </UserFormField>
           <UserFormField label="状态" name="status" form={createForm} valuePropName="checked">
             <Switch checkedChildren="启用" unCheckedChildren="禁用" />
@@ -559,7 +563,17 @@ const User: React.FC = () => {
             </UserFormField>
           </div>
           <UserFormField label="角色" name="role_id" form={editForm}>
-            <Select id="user-edit-role" placeholder="请选择角色" options={roles.map((r) => ({ value: r.id, label: r.name }))} />
+            <Select
+              id="user-edit-role"
+              placeholder="请选择角色"
+              loading={rolesLoading}
+              options={roleOptions}
+              labelRender={({ label, value }) => label || (
+                value === editingUser?.role_id && editingUser?.role_name
+                  ? editingUser.role_name
+                  : rolesLoading ? '正在加载角色…' : '角色名称不可用'
+              )}
+            />
           </UserFormField>
           <UserFormField label="状态" name="status" form={editForm} valuePropName="checked">
             <Switch checkedChildren="启用" unCheckedChildren="禁用" />

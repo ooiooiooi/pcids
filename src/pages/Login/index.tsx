@@ -3,7 +3,6 @@ import { useNavigate } from 'react-router-dom'
 import { Form, Input, Button, Checkbox, App as AntdApp } from 'antd'
 import { UserOutlined, LockOutlined } from '@ant-design/icons'
 import { authApi } from '../../services/api'
-import { permissionApi } from '../../services/permission'
 import { usePermission } from '../../hooks'
 import LoginIllustration from '../../assets/images/login-illustration.png'
 import SoftwareLogo from '../../assets/images/software-logo.svg'
@@ -19,7 +18,7 @@ const Login: React.FC = () => {
   const { message } = AntdApp.useApp()
   const [loading, setLoading] = useState(false)
   const [remember, setRemember] = useState(false)
-  const { setPermissions, setMenus } = usePermission()
+  const { clearPermissions } = usePermission()
   const isDesktopRuntime = Boolean(window.electronAPI?.windowControls)
 
   useEffect(() => {
@@ -39,23 +38,9 @@ const Login: React.FC = () => {
     try {
       const response: any = await authApi.login(values.account, values.password)
 
+      clearPermissions()
       localStorage.setItem('token', response.access_token)
       localStorage.setItem('user', JSON.stringify({ username: values.account }))
-
-      const [permsRes, menusRes] = await Promise.all([
-        permissionApi.getMyPermissions().catch(() => ({ code: 1, data: [] })),
-        permissionApi.getMenus().catch(() => ({ code: 1, data: [] })),
-      ])
-
-      const permsData = (permsRes as any).code === 0 ? (permsRes as any).data : []
-      if (permsData.length > 0) {
-        setPermissions(permsData)
-      }
-
-      const menusData = (menusRes as any).code === 0 ? (menusRes as any).data : []
-      if (menusData.length > 0) {
-        setMenus(menusData)
-      }
 
       message.success('登录成功')
       navigate('/')

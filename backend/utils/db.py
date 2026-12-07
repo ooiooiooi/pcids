@@ -1618,6 +1618,8 @@ DEFAULT_MENU_DEFINITIONS = [
 
 DEFAULT_ACTION_PERMISSION_DEFINITIONS = [
     {"name": "新建项目", "code": "repository:add", "type": "button", "menu_id": 2},
+    {"name": "同步 CodeArts", "code": "repository:sync", "type": "button", "menu_id": 2},
+    {"name": "修改项目配置", "code": "repository:edit", "type": "button", "menu_id": 2},
     {"name": "删除项目", "code": "repository:delete", "type": "button", "menu_id": 2},
     {"name": "下载制品", "code": "repository:download", "type": "button", "menu_id": 2},
     {"name": "项目成员及权限", "code": "repository:perm_change", "type": "button", "menu_id": 2},
@@ -1627,6 +1629,7 @@ DEFAULT_ACTION_PERMISSION_DEFINITIONS = [
     {"name": "新增设备", "code": "burner:add", "type": "button", "menu_id": 32},
     {"name": "编辑设备", "code": "burner:edit", "type": "button", "menu_id": 32},
     {"name": "删除设备", "code": "burner:delete", "type": "button", "menu_id": 32},
+    {"name": "扫描设备", "code": "burner:scan", "type": "button", "menu_id": 32},
     {"name": "新增脚本", "code": "script:add", "type": "button", "menu_id": 33},
     {"name": "编辑脚本", "code": "script:edit", "type": "button", "menu_id": 33},
     {"name": "删除脚本", "code": "script:delete", "type": "button", "menu_id": 33},
@@ -1638,9 +1641,11 @@ DEFAULT_ACTION_PERMISSION_DEFINITIONS = [
     {"name": "新增注入任务", "code": "injection:add", "type": "button", "menu_id": 6},
     {"name": "删除注入任务", "code": "injection:delete", "type": "button", "menu_id": 6},
     {"name": "执行通信协议验证", "code": "protocol:execute", "type": "button", "menu_id": 7},
+    {"name": "导出协议验证报告", "code": "protocol:export", "type": "button", "menu_id": 7},
     {"name": "删除协议验证记录", "code": "protocol:delete", "type": "button", "menu_id": 7},
     {"name": "新增用户", "code": "user:add", "type": "button", "menu_id": 81},
     {"name": "编辑用户", "code": "user:edit", "type": "button", "menu_id": 81},
+    {"name": "重置用户密码", "code": "user:reset_pwd", "type": "button", "menu_id": 81},
     {"name": "删除用户", "code": "user:delete", "type": "button", "menu_id": 81},
     {"name": "新增角色", "code": "role:add", "type": "button", "menu_id": 82},
     {"name": "编辑角色", "code": "role:edit", "type": "button", "menu_id": 82},
@@ -1691,7 +1696,7 @@ def _all_default_permission_definitions():
     return _build_menu_view_permission_definitions() + list(DEFAULT_ACTION_PERMISSION_DEFINITIONS)
 
 
-def init_menus_and_permissions(db):
+def init_menus_and_permissions(db, *, seed_admin_role=False):
     """初始化并补齐菜单和权限数据"""
     from backend.models.permission import Menu, Permission, RolePermission
     from backend.models.role import Role
@@ -1775,7 +1780,7 @@ def init_menus_and_permissions(db):
                 changed = True
 
     admin_role = db.query(Role).filter(Role.name == "管理员").first()
-    if admin_role:
+    if seed_admin_role and admin_role:
         all_permission_ids = {perm.id for perm in db.query(Permission.id).all()}
         existing_permission_ids = {
             row.permission_id
@@ -1786,61 +1791,22 @@ def init_menus_and_permissions(db):
             admin_assignment_count += 1
             changed = True
 
-    burning_add_permission = db.query(Permission).filter(Permission.code == "burning:add").first()
-    burning_extra_permissions = (
-        db.query(Permission)
-        .filter(Permission.code.in_(["burning:terminate", "burning:report"]))
-        .all()
-    )
-    if burning_add_permission and burning_extra_permissions:
-        role_ids = {
-            row.role_id
-            for row in db.query(RolePermission).filter(RolePermission.permission_id == burning_add_permission.id).all()
-        }
-        for role_id in sorted(role_ids):
-            existing_permission_ids = {
-                row.permission_id
-                for row in db.query(RolePermission).filter(RolePermission.role_id == role_id).all()
-            }
-            for permission in burning_extra_permissions:
-                if permission.id in existing_permission_ids:
-                    continue
-                db.add(RolePermission(role_id=role_id, permission_id=permission.id))
-                admin_assignment_count += 1
-                changed = True
-
-    meta_view = db.query(Permission).filter(Permission.code == "meta:view").first()
-    ide_consumers = db.query(Permission).filter(Permission.code.in_(["script:view", "burning:view"])).all()
-    if meta_view and ide_consumers:
-        roles = {row.role_id for row in db.query(RolePermission).filter(
-            RolePermission.permission_id.in_([item.id for item in ide_consumers])
-        ).all()}
-        for role_id in roles:
-            if not db.query(RolePermission).filter_by(role_id=role_id, permission_id=meta_view.id).first():
-                db.add(RolePermission(role_id=role_id, permission_id=meta_view.id))
-                changed = True
-
     # Prune obsolete permission codes that are no longer backed by the
     # frontend and removed from DEFAULT_ACTION_PERMISSION_DEFINITIONS. This
     # avoids the menu displaying buttons that have no implementation behind
     # them (e.g. "导出登录日志" on a page that has no export action).
     obsolete_codes = {
         "script:execute",
-        "repository:edit",
-        "repository:sync",
         "repository:invite",
-        "burner:scan",
         "burning:execute",
         "burning:edit",
         "protocol:add",
-        "protocol:export",
         "log/login:export",
         "log/operation:export",
         "record:export",
         "record:delete",
         "injection:execute",
         "injection:detail",
-        "user:reset_pwd",
         "role:assign",
     }
     obsolete_permissions = (
@@ -3520,7 +3486,6 @@ def _has_existing_business_data() -> bool:
 def _sync_recurring_application_data(db):
     """Apply idempotent data migrations on every application startup."""
     init_menus_and_permissions(db)
-    ensure_default_role_permissions(db)
     sync_historical_task_durations(db)
     migrate_legacy_task_terminated_statuses(db)
     sync_menu_sort_order(db)
@@ -3606,7 +3571,7 @@ def init_db():
             print("已创建观察员角色")
 
         # 初始化菜单和权限
-        init_menus_and_permissions(db)
+        init_menus_and_permissions(db, seed_admin_role=True)
         ensure_default_role_permissions(db)
         sync_historical_task_durations(db)
         migrate_legacy_task_terminated_statuses(db)

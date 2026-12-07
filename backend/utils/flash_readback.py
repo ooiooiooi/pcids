@@ -126,7 +126,14 @@ def compare_ranges(ranges, read):
             if len(actual) != len(chunk):
                 raise ValueError('Readback length mismatch at 0x%x' % (address + offset))
             if actual != chunk:
-                raise ValueError('Readback data mismatch at 0x%x' % (address + offset))
+                first_difference = next(index for index, (written, wanted) in enumerate(zip(actual, chunk))
+                                        if written != wanted)
+                location = address + offset + first_difference
+                all_ff = f'; all {len(actual)} readback bytes are 0xFF' if all(value == 0xFF for value in actual) else ''
+                raise ValueError(
+                    f'Readback data mismatch at 0x{location:08X}: '
+                    f'expected 0x{chunk[first_difference]:02X}, read 0x{actual[first_difference]:02X}{all_ff}'
+                )
 
 
 def main():

@@ -50,10 +50,10 @@ test('sidebar navigation and the install wizard show loading until ready', async
     switch (url.pathname) {
       case '/api/license/status': data = { valid: true, state: 'valid' }; break
       case '/api/auth/me': data = { id: 1, username: 'admin' }; break
-      case '/api/permissions/my': data = ['all']; break
+      case '/api/permissions/session': data = { permissions: ['all'], menus: [] }; break
       case '/api/repositories/codearts/status': data = { connected: true }; break
       case '/api/repositories/projects/proj_test/permissions':
-        data = { _effective_permissions: { download_file: true, mark_flash_file: true } }
+        data = { _current_role: 'admin', _effective_permissions: { download_file: true, mark_flash_file: true } }
         break
       case '/api/repositories/tree':
         data = [{ ...project, children: [{

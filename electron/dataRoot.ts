@@ -120,7 +120,8 @@ export function resolveSingleDataRoot(options: ResolveDataRootOptions): DataRoot
   const targetRoot = normalizeRoot(
     String(options.configuredRoot || '').trim() || options.targetRoot,
   )
-  const legacyRoots = uniqueRoots(options.legacyRoots || []).filter(
+  const legacyMigrationDisabled = fs.existsSync(path.join(targetRoot, '.pcids-no-legacy-migration'))
+  const legacyRoots = uniqueRoots(legacyMigrationDisabled ? [] : options.legacyRoots || []).filter(
     (root) => !samePath(root, targetRoot),
   )
   const candidateRoots = uniqueRoots([targetRoot, ...legacyRoots])

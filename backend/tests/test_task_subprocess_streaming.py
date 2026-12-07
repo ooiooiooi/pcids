@@ -188,6 +188,23 @@ class TaskSubprocessStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("device permission denied", failure_reason)
         self.assertIn("退出码 7", failure_reason)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows ASCII batch behavior")
+    async def test_local_pwlink_batch_receives_ascii_erase_and_completion_options(self):
+        script = "@echo off\necho %ERASE_MODE% %COMPLETION_ACTION%\nexit /b 0\n"
+        with patch("backend.routers.tasks.ensure_burner_environment", return_value=""):
+            for erase, completion, expected in (
+                ("全片擦除", "复位运行", "chip reset-run"),
+                ("扇区擦除", "仅复位", "sector reset-halt"),
+                ("sector", "不处理", "sector none"),
+            ):
+                with self.subTest(completion=completion):
+                    ok, log, reason = await _execute_script_content_locally(
+                        script, "bat", {"ERASE_MODE": erase, "COMPLETION_ACTION": completion},
+                        10, "pwlink_v2_arm_mcu_flash",
+                    )
+                    self.assertTrue(ok, reason)
+                    self.assertIn(expected, log)
+
     def test_mplab_ipecmd_raw_address_mismatch_beats_disconnect_tail_line(self):
         reason = _script_output_failure_reason(
             "\n".join(

@@ -62,6 +62,24 @@ test('uses install data for a new workstation', (t) => {
   assert.equal(marker.dataRoot, path.resolve(roots.targetRoot))
 })
 
+test('a clean install never reimports the old history from legacy locations', (t) => {
+  const roots = temporaryRoots()
+  t.after(() => fs.rmSync(roots.base, { recursive: true, force: true }))
+  fs.mkdirSync(roots.targetRoot, { recursive: true })
+  fs.writeFileSync(path.join(roots.targetRoot, '.pcids-no-legacy-migration'), '')
+  for (const root of [roots.userRoot, roots.machineRoot]) {
+    fs.mkdirSync(root, { recursive: true })
+    fs.writeFileSync(path.join(root, 'app_data.db'), 'older database')
+  }
+  const result = resolveSingleDataRoot({
+    targetRoot: roots.targetRoot,
+    legacyRoots: [roots.userRoot, roots.machineRoot],
+  })
+  assert.equal(result.migratedFrom, undefined)
+  assert.equal(fs.existsSync(result.databasePath), false)
+  assert.equal(fs.readFileSync(path.join(roots.userRoot, 'app_data.db'), 'utf8'), 'older database')
+})
+
 test('honors an explicit managed data directory', (t) => {
   const roots = temporaryRoots()
   t.after(() => fs.rmSync(roots.base, { recursive: true, force: true }))

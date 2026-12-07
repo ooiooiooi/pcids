@@ -57,7 +57,7 @@ logs/
 .env.local
 .env.production
 backend/config/agent.json
-backend/config/pyocd-packs/Keil.STM32F1xx_DFP.2.4.1.pack
+backend/config/pyocd-packs/*.pack
 config/codearts_flash_profiles.json
 
 # Node

@@ -34,6 +34,7 @@ export const usePermission = () => {
     hasMenu: checkMenu,
     setPermissions: store.setPermissions,
     setMenus: store.setMenus,
+    setAccess: store.setAccess,
     clearPermissions: store.clear,
   }
 }

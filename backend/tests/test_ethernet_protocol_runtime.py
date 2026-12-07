@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from backend.models import Base, ProtocolLog, ProtocolSession
+from backend.models import Base, ProtocolLog, ProtocolSession, User
 from backend.routers import protocol_tests
 
 
@@ -28,6 +28,7 @@ class EthernetProtocolRuntimeTests(unittest.TestCase):
         Base.metadata.create_all(self._engine)
         self.Session = sessionmaker(bind=self._engine, expire_on_commit=False)
         self.db = self.Session()
+        self.user = User(id=1, username="tester")
         self._session_local_patch = patch("backend.routers.protocol_tests.SessionLocal", self.Session)
         self._notify_patch = patch("backend.routers.protocol_tests._notify_protocol_result", return_value=None)
         self._session_local_patch.start()
@@ -133,7 +134,7 @@ class EthernetProtocolRuntimeTests(unittest.TestCase):
                     session.id,
                     protocol_tests.SendRequest(data="ONE", config={"data_type": "ASCII"}),
                     db=self.db,
-                    current_user=None,
+                    current_user=self.user,
                     _=None,
                 )
             )
@@ -142,7 +143,7 @@ class EthernetProtocolRuntimeTests(unittest.TestCase):
                     session.id,
                     protocol_tests.SendRequest(data="TWO", config={"data_type": "ASCII"}),
                     db=self.db,
-                    current_user=None,
+                    current_user=self.user,
                     _=None,
                 )
             )
@@ -205,7 +206,7 @@ class EthernetProtocolRuntimeTests(unittest.TestCase):
                     session.id,
                     protocol_tests.SendRequest(data="FROM-SERVER", config={"data_type": "ASCII"}),
                     db=self.db,
-                    current_user=None,
+                    current_user=self.user,
                     _=None,
                 )
             )
@@ -241,7 +242,7 @@ class EthernetProtocolRuntimeTests(unittest.TestCase):
                     session.id,
                     protocol_tests.SendRequest(data="TO-SECOND", config={"data_type": "ASCII"}),
                     db=self.db,
-                    current_user=None,
+                    current_user=self.user,
                     _=None,
                 )
             )
@@ -250,7 +251,7 @@ class EthernetProtocolRuntimeTests(unittest.TestCase):
             client.close()
             if second_client is not None:
                 second_client.close()
-            asyncio.run(protocol_tests.disconnect_device(session.id, db=self.db, current_user=None, _=None))
+            asyncio.run(protocol_tests.disconnect_device(session.id, db=self.db, current_user=self.user, _=None))
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as rebound:
             rebound.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -285,7 +286,7 @@ class EthernetProtocolRuntimeTests(unittest.TestCase):
                     session.id,
                     protocol_tests.SendRequest(data="UDP-OUT", config={"data_type": "ASCII"}),
                     db=self.db,
-                    current_user=None,
+                    current_user=self.user,
                     _=None,
                 )
             )
@@ -294,7 +295,7 @@ class EthernetProtocolRuntimeTests(unittest.TestCase):
             self.assertIn("不代表对端已经接收", result["message"])
         finally:
             peer.close()
-            asyncio.run(protocol_tests.disconnect_device(session.id, db=self.db, current_user=None, _=None))
+            asyncio.run(protocol_tests.disconnect_device(session.id, db=self.db, current_user=self.user, _=None))
 
     def test_missing_runtime_fails_without_creating_tx_log(self):
         session = self._create_session(
@@ -314,7 +315,7 @@ class EthernetProtocolRuntimeTests(unittest.TestCase):
                     session.id,
                     protocol_tests.SendRequest(data="MUST-NOT-BE-TX", config={"data_type": "ASCII"}),
                     db=self.db,
-                    current_user=None,
+                    current_user=self.user,
                     _=None,
                 )
             )

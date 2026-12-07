@@ -31,3 +31,11 @@ test('installer restores preserved data before applying package defaults', () =>
       installHook.indexOf('File /oname=agent-discovery.yaml'),
   )
 })
+
+test('installer preserves data by default and clears only on explicit confirmation', () => {
+  assert.match(installerSource, /StrCpy \$pcidsClearInstallData \$\{BST_UNCHECKED\}/)
+  assert.match(installerSource, /Page custom PcidsDataPageCreate PcidsDataPageLeave/)
+  assert.match(installerSource, /MB_YESNO\|MB_ICONEXCLAMATION\|MB_DEFBUTTON2/)
+  assert.match(installerSource, /\$pcidsClearInstallData == \$\{BST_CHECKED\}[\s\S]*?!insertmacro ClearPcidsInstallHistory "\$1" "\$2"\s*Goto pcids_restore_complete/)
+  assert.match(installerSource, /\.pcids-no-legacy-migration/)
+})

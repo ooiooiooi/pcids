@@ -1,5 +1,6 @@
 import { Card, Table, Button, Input, Modal, Form, App as AntdApp, Tag, Select, Tabs, Row, Col, InputNumber, Radio, Drawer, Divider, Checkbox } from 'antd'
-import { SearchOutlined, CaretRightOutlined, PlusOutlined, ApiOutlined, DatabaseOutlined, DisconnectOutlined, SafetyCertificateOutlined, ReloadOutlined, ThunderboltOutlined, CloseOutlined } from '@ant-design/icons'
+import type { InputProps } from 'antd'
+import { SearchOutlined, CaretRightOutlined, PlusOutlined, ApiOutlined, DatabaseOutlined, DisconnectOutlined, SafetyCertificateOutlined, ReloadOutlined, ThunderboltOutlined, CloseOutlined, EyeOutlined, EyeInvisibleOutlined } from '@ant-design/icons'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { injectionApi, productApi } from '../../services/api'
 import { Permission, usePermission } from '../../hooks'
@@ -9,6 +10,59 @@ import { PagePrimaryButton } from '../../components/ActionButton'
 import UserIdentity from '../../components/UserIdentity'
 import ActionConfirm from '../../components/ActionConfirm'
 import EllipsisText from '../../components/EllipsisText'
+
+function InjectionPasswordInput({ scenarioId, value, onChange, ...props }: InputProps & { scenarioId?: number }) {
+  const { message } = AntdApp.useApp()
+  const [visible, setVisible] = useState(false)
+  const [savedPassword, setSavedPassword] = useState('')
+  const [loading, setLoading] = useState(false)
+  const requestRef = useRef<AbortController | null>(null)
+  const hasSavedPassword = Boolean(scenarioId && value === '******')
+
+  useEffect(() => () => requestRef.current?.abort(), [])
+
+  const toggleVisibility = async () => {
+    if (visible) {
+      setVisible(false)
+      setSavedPassword('')
+      return
+    }
+    if (!scenarioId || !hasSavedPassword) {
+      setVisible(true)
+      return
+    }
+    const controller = new AbortController()
+    requestRef.current = controller
+    setLoading(true)
+    try {
+      const res: any = await injectionApi.revealPassword(scenarioId, controller.signal)
+      if (controller.signal.aborted) return
+      if (typeof res?.data?.login_password !== 'string' || !res.data.login_password) {
+        message.error('没有可查看的已保存密码，请重新输入 SSH 登录密码')
+        return
+      }
+      setSavedPassword(res.data.login_password)
+      setVisible(true)
+    } catch (error: any) {
+      if (!controller.signal.aborted) message.error(error?.response?.data?.detail || '读取密码失败，请重试')
+    } finally {
+      if (!controller.signal.aborted) setLoading(false)
+    }
+  }
+
+  return <Input
+    {...props}
+    type={visible ? 'text' : 'password'}
+    autoComplete="new-password"
+    value={hasSavedPassword ? (visible ? savedPassword : '') : value}
+    placeholder={hasSavedPassword ? '已保存密码，可查看或输入新密码' : '请输入 SSH 登录密码'}
+    onChange={onChange}
+    readOnly={loading}
+    suffix={<Button type="text" size="small" aria-label={visible ? '隐藏密码' : '查看密码'}
+      title={visible ? '隐藏密码' : '查看密码'} icon={visible ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+      loading={loading} onClick={toggleVisibility} />}
+  />
+}
 
 const scenarioTemplates = [
   {
@@ -117,6 +171,7 @@ const Injection: React.FC = () => {
   const [selectedScenario, setSelectedScenario] = useState<any>(null)
   const [monitorRunId, setMonitorRunId] = useState<number | null>(null)
   const [monitorDetail, setMonitorDetail] = useState<any>(null)
+  const [monitorRefreshFailed, setMonitorRefreshFailed] = useState(false)
   const [detailRecord, setDetailRecord] = useState<any>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [storageConnectionLoading, setStorageConnectionLoading] = useState(false)
@@ -128,7 +183,7 @@ const Injection: React.FC = () => {
   const [permissionConnectionResult, setPermissionConnectionResult] = useState<any>(null)
   const [networkInterfaces, setNetworkInterfaces] = useState<string[]>([])
   const [actionForm] = Form.useForm()
-  const pollingRef = useRef<number | null>(null)
+  const savedScenarioId = selectedScenario?.persisted ? Number(selectedScenario.id) : undefined
 
   const injectionTypeAliases: Record<string, string> = {
     断电模拟: 'power_off',
@@ -189,12 +244,6 @@ const Injection: React.FC = () => {
   useEffect(() => {
     fetchData()
   }, [page, pageSize, statusFilter, recordTypeFilter, activeTab])
-
-  useEffect(() => {
-    return () => {
-      if (pollingRef.current) window.clearInterval(pollingRef.current)
-    }
-  }, [])
 
   const scanPowerPorts = async () => {
     setScanningPowerPorts(true)
@@ -281,18 +330,33 @@ const Injection: React.FC = () => {
     }
   }
 
-  const loadMonitorDetail = async (runId: number) => {
+  const loadMonitorDetail = async (runId: number, signal?: AbortSignal) => {
     try {
-      const res: any = await injectionApi.getRunDetail(runId)
+      const res: any = await injectionApi.getRunDetail(runId, signal)
+      if (signal?.aborted) return true
+      setMonitorRefreshFailed(false)
       setMonitorDetail(res?.data || null)
-      if ((res?.data?.exec_status ?? 1) !== 1 && pollingRef.current) {
-        window.clearInterval(pollingRef.current)
-        pollingRef.current = null
-      }
+      return (res?.data?.exec_status ?? 1) !== 1
     } catch {
-      // ignore
+      if (signal && !signal.aborted) setMonitorRefreshFailed(true)
+      return false
     }
   }
+
+  useEffect(() => {
+    if (!isMonitorOpen || !monitorRunId) return
+    const controller = new AbortController()
+    let timer: number | undefined
+    const refresh = async () => {
+      const finished = await loadMonitorDetail(monitorRunId, controller.signal)
+      if (!finished && !controller.signal.aborted) timer = window.setTimeout(refresh, 1500)
+    }
+    void refresh()
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [isMonitorOpen, monitorRunId])
 
   const loadRecordDetail = async (runId: number) => {
     setDetailLoading(true)
@@ -314,19 +378,11 @@ const Injection: React.FC = () => {
     fetchData()
   }
 
-  const openRunMonitor = async (runId: number, execStatus?: number) => {
+  const openRunMonitor = (runId: number) => {
+    setMonitorDetail(null)
+    setMonitorRefreshFailed(false)
     setIsMonitorOpen(true)
     setMonitorRunId(runId)
-    await loadMonitorDetail(runId)
-    if (pollingRef.current) {
-      window.clearInterval(pollingRef.current)
-      pollingRef.current = null
-    }
-    if ((execStatus ?? 1) === 1) {
-      pollingRef.current = window.setInterval(() => {
-        loadMonitorDetail(runId)
-      }, 1500)
-    }
   }
 
   const buildScenarioPayload = (values: any) => {
@@ -446,21 +502,11 @@ const Injection: React.FC = () => {
         const nextRunId = Number(execRes?.data?.run_id || 0)
         if (nextRunId) {
           if (normalizedType === 'network_error' || normalizedType === 'storage_full' || normalizedType === 'permission_error' || runMode === 'foreground') {
-            setMonitorRunId(nextRunId)
-            setIsMonitorOpen(true)
-            await loadMonitorDetail(nextRunId)
-            if (pollingRef.current) window.clearInterval(pollingRef.current)
-            pollingRef.current = window.setInterval(() => {
-              loadMonitorDetail(nextRunId)
-            }, 1500)
+            openRunMonitor(nextRunId)
           } else {
             setIsMonitorOpen(false)
             setMonitorRunId(null)
             setMonitorDetail(null)
-            if (pollingRef.current) {
-              window.clearInterval(pollingRef.current)
-              pollingRef.current = null
-            }
             setActiveTab('record')
             setPage(1)
             message.info('断电模拟已转入后台托管运行，可在执行记录中查看状态和恢复供电')
@@ -662,7 +708,7 @@ const Injection: React.FC = () => {
               </Button>
               </Permission>
             ) : null}
-            <Button type="link" style={{ padding: 0 }} onClick={() => openRunMonitor(record.id, record.exec_status)}>
+            <Button type="link" style={{ padding: 0 }} onClick={() => openRunMonitor(record.id)}>
               执行详情
             </Button>
             {canDelete ? (
@@ -773,6 +819,7 @@ const Injection: React.FC = () => {
       ])
       setNetworkConnectionLoading(true)
       const payload = {
+        injection_id: savedScenarioId,
         target_ip: String(values.network_target_ip || '').trim(),
         ssh_port: Number(values.network_ssh_port || 22),
         login_username: String(values.network_login_username || '').trim(),
@@ -820,6 +867,7 @@ const Injection: React.FC = () => {
       ])
       setStorageConnectionLoading(true)
       const payload = {
+        injection_id: savedScenarioId,
         target_ip: String(values.storage_target_ip || '').trim(),
         ssh_port: Number(values.storage_ssh_port || 22),
         login_username: String(values.storage_login_username || '').trim(),
@@ -858,6 +906,7 @@ const Injection: React.FC = () => {
       ])
       setPermissionConnectionLoading(true)
       const payload = {
+        injection_id: savedScenarioId,
         target_ip: String(values.permission_target_ip || '').trim(),
         ssh_port: Number(values.permission_ssh_port || 22),
         login_username: String(values.permission_login_username || '').trim(),
@@ -1040,10 +1089,6 @@ const Injection: React.FC = () => {
     setIsMonitorOpen(false)
     setMonitorRunId(null)
     setMonitorDetail(null)
-    if (pollingRef.current) {
-      window.clearInterval(pollingRef.current)
-      pollingRef.current = null
-    }
   }
 
   const renderMonitorConsole = () => {
@@ -1128,6 +1173,7 @@ const Injection: React.FC = () => {
           </div>
         </div>
         <div style={{ flex: 1, minHeight: 0, padding: 12, overflow: 'auto' }}>
+          {monitorRefreshFailed && <div role="status" style={{ color: '#ad6800', marginBottom: 12 }}>监控暂时无法更新，正在重试</div>}
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 12 }}>
             {cards.map((item) => (
               <Card key={item.label} size="small" styles={{ body: { padding: 12 } }} style={{ borderRadius: 10, borderColor: '#E6EAF5' }}>
@@ -1419,7 +1465,7 @@ const Injection: React.FC = () => {
                     </Form.Item>
                   ) : (
                     <Form.Item label={<span><span style={{ color: '#FF4D4F', marginRight: 4 }}>*</span>登录密码</span>} name="storage_login_password" rules={[{ required: true, message: '请输入登录密码' }]}>
-                      <Input.Password placeholder="请输入 SSH 登录密码" />
+                      <InjectionPasswordInput scenarioId={savedScenarioId} />
                     </Form.Item>
                   )}
                 </Col>
@@ -1471,7 +1517,7 @@ const Injection: React.FC = () => {
                     </Form.Item>
                   ) : (
                     <Form.Item label={<span><span style={{ color: '#FF4D4F', marginRight: 4 }}>*</span>登录密码</span>} name="network_login_password" rules={[{ required: true, message: '请输入登录密码' }]}>
-                      <Input.Password placeholder="请输入 SSH 登录密码" />
+                      <InjectionPasswordInput scenarioId={savedScenarioId} />
                     </Form.Item>
                   )}
                 </Col>
@@ -1523,7 +1569,7 @@ const Injection: React.FC = () => {
                     </Form.Item>
                   ) : (
                     <Form.Item label={<span><span style={{ color: '#FF4D4F', marginRight: 4 }}>*</span>登录密码</span>} name="permission_login_password" rules={[{ required: true, message: '请输入登录密码' }]}>
-                      <Input.Password placeholder="请输入 SSH 登录密码" />
+                      <InjectionPasswordInput scenarioId={savedScenarioId} />
                     </Form.Item>
                   )}
                 </Col>
@@ -1592,10 +1638,10 @@ const Injection: React.FC = () => {
                   </Form.Item>
                 ) : null}
               </Form.Item>
-              <Form.Item label="填充大小" name="storage_size" style={{ marginBottom: 24 }} rules={[{ required: true, message: '请选择填充大小' }]}>
+              <Form.Item label="填充大小（占分区总容量）" name="storage_size" style={{ marginBottom: 24 }} rules={[{ required: true, message: '请选择填充大小' }]}>
                 <Radio.Group>
-                  <Radio value={50}>50%可用空间</Radio>
-                  <Radio value={80}>80%可用空间</Radio>
+                  <Radio value={50}>分区总容量的 50%</Radio>
+                  <Radio value={80}>分区总容量的 80%</Radio>
                   <Radio value="custom">自定义</Radio>
                 </Radio.Group>
               </Form.Item>
@@ -1609,15 +1655,15 @@ const Injection: React.FC = () => {
                       {
                         validator: (_, value) => {
                           const size = Number(value)
-                          if (!Number.isFinite(size) || size < 1 || size > 99) {
-                            return Promise.reject(new Error('填充大小需在 1-99 之间'))
+                          if (!Number.isInteger(size) || size < 1 || size > 99) {
+                            return Promise.reject(new Error('请输入 1 到 99 的整数百分比'))
                           }
                           return Promise.resolve()
                         },
                       },
                     ]}
                   >
-                    <InputNumber min={1} max={99} style={{ width: '100%' }} />
+                    <InputNumber min={1} max={99} precision={0} suffix="%" style={{ width: '100%' }} />
                   </Form.Item>
                 ) : null}
               </Form.Item>

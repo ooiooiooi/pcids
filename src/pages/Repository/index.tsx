@@ -33,7 +33,7 @@ import {
 } from '@ant-design/icons'
 import { ActionButtonGroup, ActionLinkButton, PagePrimaryButton, PageSecondaryButton } from '../../components/ActionButton'
 import EmptyStateIllustration from '../../assets/images/repository-empty-state.svg'
-import { repositoryApi, userApi } from '../../services/api'
+import { repositoryApi } from '../../services/api'
 import { consumeBackendServiceError } from '../../services/backendErrorCenter'
 import { renderListPaginationTotal } from '../../utils/pagination'
 import { formatDateTime } from '../../utils/dateTime'
@@ -41,7 +41,7 @@ import { patchTreeHiddenInputs } from '../../utils/treeAccessibility'
 import { getRepositoryProjectContext, setRepositoryProjectContext } from '../../utils/repositoryProjectContext'
 import UserIdentity from '../../components/UserIdentity'
 import ActionConfirm, { ActionConfirmDialog } from '../../components/ActionConfirm'
-import { Permission, usePermission } from '../../hooks'
+import { usePermission } from '../../hooks'
 import EllipsisText from '../../components/EllipsisText'
 import DownloadProgressCard, { type DownloadSnapshot, type RepositoryDownload } from './DownloadProgressCard'
 
@@ -387,8 +387,9 @@ const Repository: React.FC = () => {
   const [permLoading, setPermLoading] = useState(false)
   const [permSaving, setPermSaving] = useState(false)
   const [permConfig, setPermConfig] = useState<any>({})
-  const [effectiveProjectPermissions, setEffectiveProjectPermissions] = useState<Record<string, boolean>>({})
-  const [canManageCurrentProjectPermissions, setCanManageCurrentProjectPermissions] = useState(false)
+  const [projectAccess, setProjectAccess] = useState<{
+    key: string; role: string; permissions: Record<string, boolean>; canManage: boolean
+  } | null>(null)
   const [permGroup, setPermGroup] = useState<'admin' | 'member'>('admin')
   const [permDraft, setPermDraft] = useState<Record<string, boolean>>({})
   const [permSaveNotice, setPermSaveNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
@@ -509,28 +510,41 @@ const Repository: React.FC = () => {
     () => projectOptions.filter((project) => project.repositoryMode === repositoryMode),
     [projectOptions, repositoryMode],
   )
-  const canSyncRepository = hasPermission('repository:sync')
+  const canCreateProject = hasPermission('repository:add')
+  const currentAccess = projectAccess?.key === currentProjectKey ? projectAccess : null
+  const isProjectMember = Boolean(currentAccess?.role)
+  const canManageCurrentProjectPermissions = currentAccess?.canManage === true
+  const canSyncRepository = hasPermission('repository:sync') && isProjectMember
+  const canEditProject = hasPermission('repository:edit') && isProjectMember && canManageCurrentProjectPermissions
   const canManageProjectPermissions = hasPermission('repository:perm_change')
   const canDeleteRepository = hasPermission('repository:delete')
   const canDownloadRepository = hasPermission('repository:download')
   const canCreateBurningTask = hasPermission('burning:add')
-  const projectAllows = (key: string) => !currentProjectKey || effectiveProjectPermissions[key] === true
-  const canManageProjectPermissionsEffective = canManageProjectPermissions && canManageCurrentProjectPermissions
-  const canInviteProjectMembers = canManageProjectPermissions && projectAllows('invite_user')
-  const canDeleteProjectMembers = canManageProjectPermissions && projectAllows('delete_user')
-  const canDeleteCurrentProject = canDeleteRepository && projectAllows('delete_project')
+  const projectAllows = (key: string) => !currentProjectKey || (isProjectMember && currentAccess?.permissions[key] === true)
+  const canManageProjectPermissionsEffective = canManageProjectPermissions && isProjectMember && canManageCurrentProjectPermissions
+  const canInviteProjectMembers = canManageProjectPermissions && isProjectMember && projectAllows('invite_user')
+  const canDeleteProjectMembers = canManageProjectPermissions && isProjectMember && projectAllows('delete_user')
+  const canDeleteCurrentProject = canDeleteRepository && isProjectMember && projectAllows('delete_project')
   const canInstallProjectArtifact = canCreateBurningTask && projectAllows('mark_flash_file')
   const canDownloadProjectArtifact = canDownloadRepository && projectAllows('download_file')
   const canDeleteProjectArtifact = canDeleteRepository && projectAllows('delete_file')
+  const blockedProjectActions = currentAccess && isProjectMember ? [
+    canDeleteRepository && !canDeleteCurrentProject && '删除项目',
+    canDeleteRepository && !canDeleteProjectArtifact && '删除制品',
+    canDownloadRepository && !canDownloadProjectArtifact && '下载制品',
+    canManageProjectPermissions && !canInviteProjectMembers && '邀请成员',
+    canManageProjectPermissions && !canDeleteProjectMembers && '移除成员',
+  ].filter(Boolean) : []
 
-  const refreshTree = async () => {
-    setTreeLoading(true)
+  const refreshTree = async (background = false) => {
+    if (!background) setTreeLoading(true)
     try {
       const res: any = await repositoryApi.getTree({ mode: 'online' })
       if (res?.code === 0) {
         setTreeRaw(res.data || [])
       }
     } catch (e: any) {
+      if (background) return
       if (consumeBackendServiceError(e)) {
         setTreeRaw([])
         return
@@ -539,8 +553,10 @@ const Repository: React.FC = () => {
       message.error(errDetail || '本地项目加载失败，请稍后重试')
       setTreeRaw([])
     } finally {
-      setTreeLoading(false)
-      setTreeInitialized(true)
+      if (!background) {
+        setTreeLoading(false)
+        setTreeInitialized(true)
+      }
     }
   }
 
@@ -558,21 +574,10 @@ const Repository: React.FC = () => {
 
   const refreshCodeartsConfig = async (projectKey = currentProjectKey) => {
     const sequence = ++connectionCheckSequence.current
-    if (!projectKey) {
-      setCodeartsCfg({})
-      return
-    }
-    try {
-      const params = { project_key: projectKey || undefined }
-      const [res]: any[] = await Promise.all([
-        repositoryApi.getCodeartsConfig(params),
-        checkCodeartsConnection(projectKey),
-      ])
-      if (projectKey !== activeProjectRef.current || sequence !== connectionCheckSequence.current) return
-      if (res?.code === 0) setCodeartsCfg(res.data || {})
-    } catch {
-      // The connection probe reports CodeArts reachability separately.
-    }
+    const res: any = await repositoryApi.getCodeartsConfig({ project_key: projectKey })
+    if (projectKey !== activeProjectRef.current || sequence !== connectionCheckSequence.current || res?.code !== 0) return false
+    setCodeartsCfg(res.data || {})
+    return true
   }
 
   const checkCodeartsConnection = useCallback(async (projectKey = currentProjectKey): Promise<boolean> => {
@@ -670,7 +675,6 @@ const Repository: React.FC = () => {
   useEffect(() => {
     setCodeartsConnected(false)
     setCodeartsConnectionDetail(navigator.onLine ? '' : '当前网络已断开，恢复后会自动检测 CodeArts')
-    void refreshCodeartsConfig()
     if (!currentProjectKey) return
     const cancelProbe = () => {
       const pending = connectionCheckInFlight.current
@@ -679,6 +683,7 @@ const Repository: React.FC = () => {
       connectionCheckInFlight.current = null
     }
     const recheck = () => { void checkCodeartsConnection() }
+    recheck()
     const handleOffline = () => {
       cancelProbe()
       setCodeartsConnected(false)
@@ -709,7 +714,18 @@ const Repository: React.FC = () => {
   }, [currentProjectKey, codeartsConnected, checkCodeartsConnection])
 
   useEffect(() => {
-    refreshTree()
+    const refreshAccess = () => {
+      void refreshTree(true)
+    }
+    void refreshTree()
+    window.addEventListener('focus', refreshAccess)
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') refreshAccess()
+    }, CODEARTS_STATUS_INTERVAL_MS)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refreshAccess)
+    }
   }, [])
 
   useEffect(() => {
@@ -834,60 +850,58 @@ const Repository: React.FC = () => {
     }
   }
 
-  const loadUserDirectory = async () => {
-    try {
-      const res: any = await userApi.getList({ page: 1, page_size: 500 })
-      if (res?.code === 0) {
-        const users = Array.isArray(res.data) ? res.data : []
-        const nextMap: Record<string, any> = {}
-        for (const user of users) {
-          const username = String(user?.username || '').trim()
-          const id = String(user?.id ?? '').trim()
-          if (username) nextMap[`username:${username}`] = user
-          if (id) nextMap[`id:${id}`] = user
-        }
-        setUserDirectory(nextMap)
-      }
-    } catch {
-      /* ignore */
-    }
+  const applyProjectPermissions = (projectKey: string, data: any) => {
+    setPermConfig(data)
+    setProjectAccess({
+      key: projectKey,
+      role: data._current_role || '',
+      permissions: { ...data._effective_permissions },
+      canManage: Boolean(data._can_manage_permissions),
+    })
   }
 
-  const loadPermissions = async (projectKey: string) => {
-    setPermLoading(true)
+  const loadPermissions = async (projectKey: string, updateEditor = false) => {
+    if (updateEditor) setPermLoading(true)
     try {
       const res: any = await repositoryApi.getProjectPermissions(projectKey)
-      if (res?.code === 0) {
+      if (res?.code === 0 && activeProjectRef.current === projectKey) {
         const next = res.data || {}
-        setPermConfig(next)
-        setEffectiveProjectPermissions({ ...(next?._effective_permissions || {}) })
-        setCanManageCurrentProjectPermissions(Boolean(next?._can_manage_permissions))
-        const nextGroup: 'admin' | 'member' = permGroup || 'admin'
-        setPermGroup(nextGroup)
-        setPermDraft({ ...(next?.[nextGroup] || {}) })
-        setPermSaveNotice(null)
+        applyProjectPermissions(projectKey, next)
+        if (updateEditor) {
+          setPermDraft({ ...(next?.[permGroup] || {}) })
+          setPermSaveNotice(null)
+        }
       }
-    } catch {
-      /* ignore */
+    } catch (error: any) {
+      if (activeProjectRef.current === projectKey && error?.response?.status === 403) {
+        setProjectAccess(null)
+      }
     } finally {
-      setPermLoading(false)
+      if (updateEditor) setPermLoading(false)
     }
   }
 
   useEffect(() => {
     if (!isMemberPermissionOpen || !currentProjectKey) return
     loadMembers(currentProjectKey)
-    loadPermissions(currentProjectKey)
-    loadUserDirectory()
+    loadPermissions(currentProjectKey, true)
   }, [isMemberPermissionOpen, currentProjectKey])
 
   useEffect(() => {
     if (!currentProjectKey) {
-      setEffectiveProjectPermissions({})
-      setCanManageCurrentProjectPermissions(false)
+      setProjectAccess(null)
       return
     }
     loadPermissions(currentProjectKey)
+    const recheckProjectPermissions = () => {
+      if (document.visibilityState === 'visible') void loadPermissions(currentProjectKey)
+    }
+    window.addEventListener('focus', recheckProjectPermissions)
+    const timer = window.setInterval(recheckProjectPermissions, CODEARTS_STATUS_INTERVAL_MS)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', recheckProjectPermissions)
+    }
   }, [currentProjectKey])
 
   const jumpToWizard = (repoId: string | number, filename: string, installSource: InstallSource) => {
@@ -990,7 +1004,7 @@ const Repository: React.FC = () => {
         await triggerRepositoryDataSync(projectKey)
         setSyncTaskNotice({ type: 'success', message: successText })
         message.open({ key: messageKey, type: 'success', content: successText, duration: 3 })
-        await refreshCodeartsConfig()
+        await checkCodeartsConnection()
         await refreshTree()
         setCurrentProjectKey(projectKey)
         setRepositoryProjectContext({
@@ -1238,12 +1252,12 @@ const Repository: React.FC = () => {
 
   const moreMenuItems = useMemo(() => {
     const items: Array<{ key: string; label: string; danger?: boolean }> = []
-    if (canSyncRepository) items.push({ key: 'create-project', label: '新增项目' })
-    if (canSyncRepository && currentProjectKey) items.push({ key: 'edit-project', label: '修改当前项目' })
-    if (canInviteProjectMembers || canManageProjectPermissionsEffective) items.push({ key: 'member-permission', label: '项目成员及权限' })
+    if (canCreateProject) items.push({ key: 'create-project', label: '新增项目' })
+    if (canEditProject) items.push({ key: 'edit-project', label: '修改当前项目' })
+    if (canInviteProjectMembers || canDeleteProjectMembers || canManageProjectPermissionsEffective) items.push({ key: 'member-permission', label: '项目成员及权限' })
     if (canDeleteCurrentProject) items.push({ key: 'delete-project', label: '删除当前项目', danger: true })
     return items
-  }, [canDeleteCurrentProject, canInviteProjectMembers, canManageProjectPermissionsEffective, canSyncRepository, currentProjectKey])
+  }, [canCreateProject, canDeleteCurrentProject, canDeleteProjectMembers, canEditProject, canInviteProjectMembers, canManageProjectPermissionsEffective])
 
   const handleMoreMenuClick = async ({ key }: { key: string }) => {
     if (loadingProjectConfig) return
@@ -1261,13 +1275,16 @@ const Repository: React.FC = () => {
       }
       setLoadingProjectConfig(true)
       try {
-        await refreshCodeartsConfig(currentProjectKey)
-        if (activeProjectRef.current !== currentProjectKey) return
+        if (!(await refreshCodeartsConfig(currentProjectKey))) return
         createProjectForm.resetFields()
         setProjectConfigIntent('edit')
         setConfigurationModeOverride(null)
         setCreateProjectError('')
         setIsCreateProjectOpen(true)
+      } catch (error: any) {
+        if (!consumeBackendServiceError(error)) {
+          message.error(error?.response?.data?.detail || '无法读取当前项目配置')
+        }
       } finally {
         setLoadingProjectConfig(false)
       }
@@ -1377,18 +1394,18 @@ const Repository: React.FC = () => {
           ) {
             createdProjectId = payload.project_id
           }
-          // A newly created project must be immediately usable.  Save the
-          // connection first, then perform the same full CodeArts sync as the
-          // toolbar action.  Do not close the dialog on a failed sync so the
-          // user can correct the configuration and retry.
-          const syncResult: any = await repositoryApi.syncCodeartsProject({
-            project_id: payload.project_id,
-            full_refresh: true,
-          })
-          if (syncResult?.code !== 0) {
-            const syncError: any = new Error(String(syncResult?.message || syncResult?.detail || 'CodeArts 同步失败'))
-            syncError[CODEARTS_SYNC_DEFINITIVE_ERROR] = true
-            throw syncError
+          let syncResult: any = null
+          if (projectConfigIntent === 'create' || canSyncRepository) {
+            syncResult = await repositoryApi.syncCodeartsProject({
+              project_id: payload.project_id,
+              full_refresh: true,
+              ...(projectConfigIntent === 'create' ? { initial_sync: true } : {}),
+            })
+            if (syncResult?.code !== 0) {
+              const syncError: any = new Error(String(syncResult?.message || syncResult?.detail || 'CodeArts 同步失败'))
+              syncError[CODEARTS_SYNC_DEFINITIVE_ERROR] = true
+              throw syncError
+            }
           }
 
           if (payload.project_id) {
@@ -1396,9 +1413,11 @@ const Repository: React.FC = () => {
             const skippedCount = Number(syncResult?.data?.skipped_count || 0)
             const syncedProjectName = String(syncResult?.data?.project_name || payload.project_name || payload.project_id)
             const newProjectKey = `proj_${payload.project_id}`
-            await triggerRepositoryDataSync(newProjectKey)
+            if (syncResult) await triggerRepositoryDataSync(newProjectKey)
             if (projectConfigIntent === 'create') clearCodeartsFormDraft()
-            message.success(`项目${projectConfigIntent === 'edit' ? '修改' : '创建'}并同步成功，已拉取 ${syncedCount} 个文件${skippedCount > 0 ? `，跳过 ${skippedCount} 个文件` : ''}`)
+            message.success(syncResult
+              ? `项目${projectConfigIntent === 'edit' ? '修改' : '创建'}并同步成功，已拉取 ${syncedCount} 个文件${skippedCount > 0 ? `，跳过 ${skippedCount} 个文件` : ''}`
+              : '项目配置已保存')
             setCreateProjectError('')
             setIsCreateProjectOpen(false)
             setProjectConfigIntent('create')
@@ -1409,7 +1428,7 @@ const Repository: React.FC = () => {
             setRepositoryProjectContext({ projectKey: newProjectKey, projectName: syncedProjectName })
             setSelectedKeys([newProjectKey])
             setSelectedNodeKey(newProjectKey)
-            await refreshCodeartsConfig(newProjectKey)
+            if (currentProjectKey === newProjectKey) void checkCodeartsConnection(newProjectKey)
           }
         } catch (e: any) {
           const syncOutcomeUnknown = isCodeartsSyncOutcomeUnknown(e)
@@ -1647,7 +1666,7 @@ const Repository: React.FC = () => {
                 权限变更
               </ActionLinkButton>
             ) : null}
-            {canDeleteProjectMembers ? (
+            {canDeleteProjectMembers && (record.role !== 'admin' || canManageProjectPermissionsEffective) ? (
               <ActionConfirm
                 title="删除成员"
                 description={`确认删除成员 ${record.username}？`}
@@ -1678,10 +1697,19 @@ const Repository: React.FC = () => {
   ]
 
   const fetchInviteCandidates = async (kw: string) => {
+    if (!currentProjectKey) return
+    const projectKey = currentProjectKey
     setInviteCandidatesLoading(true)
     try {
-      const res: any = await userApi.getList({ page: 1, page_size: 50, keyword: kw || undefined })
-      if (res?.code === 0) setInviteCandidates(Array.isArray(res.data) ? res.data : [])
+      const res: any = await repositoryApi.listProjectInviteCandidates(projectKey, kw)
+      if (res?.code === 0 && activeProjectRef.current === projectKey) {
+        const candidates = Array.isArray(res.data) ? res.data : []
+        setInviteCandidates(candidates)
+        setUserDirectory((previous) => ({
+          ...previous,
+          ...Object.fromEntries(candidates.map((user: any) => [`username:${user.username}`, user])),
+        }))
+      }
     } catch {
       /* ignore */
     } finally {
@@ -1698,7 +1726,6 @@ const Repository: React.FC = () => {
     setInviteSelectedUsernames([])
     setInviteRole('member')
     setIsInviteOpen(true)
-    loadUserDirectory()
     fetchInviteCandidates('')
   }
 
@@ -1729,7 +1756,7 @@ const Repository: React.FC = () => {
   const permissionsKeys = ['invite_user', 'delete_user', 'delete_project', 'mark_flash_file', 'download_file', 'delete_file'] as const
   const permissionsLabels: Record<(typeof permissionsKeys)[number], string> = {
     invite_user: '邀请用户',
-    delete_user: '删除用户',
+    delete_user: '移除项目成员',
     delete_project: '删除项目',
     mark_flash_file: '烧录/安装文件',
     download_file: '下载文件',
@@ -1809,13 +1836,11 @@ const Repository: React.FC = () => {
                 const payload: any = { group: permGroup }
                 for (const k of permissionsKeys) payload[k] = Boolean(permDraft[k])
                 const res: any = await repositoryApi.setProjectPermissions(currentProjectKey, payload)
-                if (res?.code === 0) {
+                if (res?.code === 0 && activeProjectRef.current === currentProjectKey) {
                   const groupLabel = permGroup === 'admin' ? '管理员组' : '成员组'
                   message.success(`${groupLabel}权限设置已保存`)
                   setPermSaveNotice({ type: 'success', message: `${groupLabel}权限设置已保存` })
-                  setPermConfig(res.data || {})
-                  setEffectiveProjectPermissions({ ...(res.data?._effective_permissions || {}) })
-                  setCanManageCurrentProjectPermissions(Boolean(res.data?._can_manage_permissions))
+                  applyProjectPermissions(currentProjectKey, res.data || {})
                 }
               } catch (e: any) {
                 message.error(e?.response?.data?.detail || '权限保存失败')
@@ -1839,6 +1864,9 @@ const Repository: React.FC = () => {
           style={{ marginBottom: 14 }}
         />
       ) : null}
+      <p className="client-page-subtitle" style={{ marginBottom: 12 }}>
+        项目用户组权限与账号角色权限同时生效。删除项目或制品需角色授权「删除项目」，移除成员需角色授权「项目成员及权限」。
+      </p>
       <div style={{ display: 'flex', gap: 16 }}>
         <div style={{ width: 190, ...memberModalCardStyle, overflow: 'hidden' }}>
           <div style={memberModalPanelHeaderStyle}>用户组</div>
@@ -2067,23 +2095,32 @@ const Repository: React.FC = () => {
           <div className="client-page-title">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <h1>制品仓库</h1>
-              <Tag
-                color={isCodeartsConnected ? 'green' : 'default'}
-                title={isCodeartsConnected ? '当前项目可正常连接 CodeArts' : codeartsConnectionDetail || '当前项目无法连接 CodeArts'}
-                style={{ marginInlineEnd: 0 }}
-              >
-                {isCodeartsConnected ? 'CodeArts已连接' : 'CodeArts未连接'}
-              </Tag>
+              {currentProjectKey && (
+                <Tag
+                  color={isCodeartsConnected ? 'green' : 'default'}
+                  title={isCodeartsConnected ? '当前项目可正常连接 CodeArts' : codeartsConnectionDetail || '当前项目无法连接 CodeArts'}
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {isCodeartsConnected ? 'CodeArts已连接' : 'CodeArts未连接'}
+                </Tag>
+              )}
             </div>
             <p className="client-page-subtitle">同步 CodeArts 项目、管理制品文件与成员权限</p>
+            {blockedProjectActions.length > 0 ? (
+              <p className="client-page-subtitle">
+                当前项目{currentAccess?.role === 'admin' ? '管理员组' : '成员组'}未授权：{blockedProjectActions.join('、')}。请联系项目管理员。
+              </p>
+            ) : currentAccess && !isProjectMember && (canDeleteRepository || canManageProjectPermissions || canDownloadRepository || hasPermission('repository:sync')) ? (
+              <p className="client-page-subtitle">你不是当前项目的成员，仅可查看，不能执行项目操作。</p>
+            ) : null}
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <Permission code="repository:sync">
+          {canSyncRepository && (
             <ActionLinkButton icon={<ReloadOutlined />} loading={syncingCodearts} onClick={handleSyncCurrentProject}>
               同步CodeArts
             </ActionLinkButton>
-          </Permission>
+          )}
           <Select
             value={currentProjectKey || undefined}
             style={{ width: 200 }}

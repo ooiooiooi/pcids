@@ -6,7 +6,7 @@ install_dir="${INSTALL_DIR:-/opt/pcids-app}"
 
 [ -n "$artifact" ] || { echo '[ERROR] PCIDS_ARTIFACT_PATH is empty.'; exit 2; }
 [ -f "$artifact" ] || { echo "[ERROR] Package does not exist: $artifact"; exit 2; }
-mkdir -p "$install_dir"
+artifact_name="${PCIDS_ARTIFACT_NAME:-${artifact##*/}}"
 
 echo "[INSTALL] OS=${PCIDS_OS_TYPE:-linux}"
 echo "[INSTALL] package=$artifact"
@@ -23,6 +23,74 @@ run_privileged() {
   fi
 }
 
+fail() {
+  echo "[ERROR] $*" >&2
+  exit 2
+}
+
+install_image() (
+  expected_sha="${PCIDS_ARTIFACT_SHA256:-}"
+  case "$expected_sha" in
+    *[!0123456789abcdefABCDEF]*) fail 'A valid repository SHA-256 is required for .img.' ;;
+  esac
+  [ "${#expected_sha}" -eq 64 ] || fail 'A valid repository SHA-256 is required for .img.'
+  for tool in debugfs blkid sha256sum dpkg dpkg-deb dpkg-query; do
+    command -v "$tool" >/dev/null 2>&1 || fail "$tool is missing on the target."
+  done
+
+  case "$artifact" in /*) ;; *) artifact="$PWD/$artifact" ;; esac
+  actual_sha=$(sha256sum < "$artifact") || fail 'Cannot read image SHA-256.'
+  expected_sha=$(printf '%s' "$expected_sha" | tr 'A-F' 'a-f')
+  [ "${actual_sha%% *}" = "$expected_sha" ] || fail 'Image SHA-256 does not match the repository reference.'
+  [ "$(blkid -p -s TYPE -o value -- "$artifact")" = ext4 ] || fail 'Only a raw ext4 filesystem image is supported.'
+  [ -z "$(blkid -p -s PTTYPE -o value -- "$artifact")" ] || fail 'Partitioned images are not supported.'
+
+  umask 077
+  work=$(mktemp -d) || fail 'Cannot create image extraction directory.'
+  trap 'rm -rf -- "$work"' EXIT
+  trap 'exit 2' HUP INT TERM
+  cd "$work"
+  # debugfs is read-only unless -w is supplied. Never mount or write the image.
+  for file in application.deb application.sha256; do
+    debugfs -R "dump /$file $file" "$artifact" || fail "Cannot extract /$file from a raw ext4 image."
+    [ -f "$file" ] && [ -s "$file" ] || fail "Missing /$file in raw ext4 image."
+  done
+  inner_sha=$(LC_ALL=C awk '
+    NR == 1 && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ &&
+      (NF == 1 || (NF == 2 && ($2 == "application.deb" || $2 == "*application.deb"))) {
+      hash = tolower($1)
+    }
+    END { if (NR != 1 || hash == "") exit 1; print hash }
+  ' application.sha256) || fail 'Invalid /application.sha256 manifest.'
+  actual_sha=$(sha256sum < application.deb) || fail 'Cannot read application.deb SHA-256.'
+  [ "${actual_sha%% *}" = "$inner_sha" ] || fail 'application.deb SHA-256 does not match the image manifest.'
+
+  package=$(dpkg-deb -f application.deb Package) || fail 'Cannot read the Debian package name.'
+  version=$(dpkg-deb -f application.deb Version) || fail 'Cannot read the Debian package version.'
+  package_arch=$(dpkg-deb -f application.deb Architecture) || fail 'Cannot read the Debian package architecture.'
+  [ -n "$package" ] && [ -n "$version" ] || fail 'The Debian package has no name or version.'
+  case "$package_arch" in ''|*[!a-z0-9-]*) fail 'Invalid Debian package architecture.' ;; esac
+  native_arch=$(dpkg --print-architecture) || fail 'Cannot read target Debian architecture.'
+  if [ "$package_arch" != all ] && [ "$package_arch" != "$native_arch" ]; then
+    foreign_arch=$(dpkg --print-foreign-architectures) || fail 'Cannot read enabled foreign Debian architectures.'
+    printf '%s\n' "$foreign_arch" | awk -v arch="$package_arch" '$0 == arch { found = 1 } END { exit !found }' ||
+      fail "Package architecture $package_arch is not enabled on target ($native_arch)."
+  fi
+  run_privileged dpkg -i ./application.deb || fail 'dpkg failed to install application.deb.'
+  installed=$(dpkg-query -W -f='${Status}\t${Version}' -- "$package") || fail 'Installed package not found.'
+  [ "$installed" = "$(printf 'install ok installed\t%s' "$version")" ] || fail 'Installed package version or status does not match.'
+  echo "[INSTALL] verified $package $version"
+)
+
+case "$artifact_name" in
+  *.[iI][mM][gG])
+    install_image
+    echo '[INSTALL] completed'
+    exit 0
+    ;;
+esac
+
+mkdir -p "$install_dir"
 case "$artifact" in
   *.deb)
     command -v dpkg >/dev/null 2>&1 || { echo '[ERROR] dpkg is missing.'; exit 2; }

@@ -5,7 +5,7 @@ from __future__ import annotations
 """
 from dataclasses import dataclass, field
 import json
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response as HTTPResponse
 from sqlalchemy.orm import Session
 from typing import Optional, Union
 import asyncio
@@ -20,10 +20,11 @@ from backend.models import Injection, InjectionRun
 from backend.schemas import InjectionCreate, InjectionUpdate, Response
 from backend.routers.auth import get_current_user
 from backend.utils.datetime_utils import database_time_to_local
-from backend.utils.permission import require_permission
+from backend.utils.permission import require_permission, scope_execution_records
 from backend.utils.notifications import create_structured_message, format_duration
 from backend.utils.network_injection import (
     NetworkInjectionConfigError,
+    normalize_auth_type,
     normalize_network_error_config,
     quote_remote,
     run_remote_shell_command,
@@ -40,6 +41,12 @@ _INJECTION_SECRET_FIELDS = {
     "private_key",
     "private_key_content",
     "ssh_private_key",
+}
+_MASKED_PASSWORD = "******"
+_SSH_SCENARIO_TYPES = {
+    "storage_full": "storage_full", "存储不足": "storage_full",
+    "network_error": "network_error", "网络中断": "network_error",
+    "permission_error": "permission_error", "权限缺失": "permission_error",
 }
 
 
@@ -81,7 +88,7 @@ def _redact_injection_config(raw_config: Optional[str]) -> Optional[str]:
     def redact(value):
         if isinstance(value, dict):
             return {
-                key: "******" if str(key).lower() in _INJECTION_SECRET_FIELDS and item else redact(item)
+                key: _MASKED_PASSWORD if str(key).lower() in _INJECTION_SECRET_FIELDS and item else redact(item)
                 for key, item in value.items()
             }
         if isinstance(value, list):
@@ -89,6 +96,43 @@ def _redact_injection_config(raw_config: Optional[str]) -> Optional[str]:
         return value
 
     return json.dumps(redact(config), ensure_ascii=False)
+
+
+def _saved_login_password(config: dict) -> str:
+    password = config.get("login_password")
+    if normalize_auth_type(config.get("auth_type")) != "password" or not isinstance(password, str) or password == _MASKED_PASSWORD:
+        return ""
+    return password
+
+
+def _ssh_login_identity(config: dict, target: Optional[str]) -> tuple[str, str, str]:
+    return (
+        str(target or config.get("target_ip") or config.get("default_target") or "").strip(),
+        str(config.get("ssh_port") or 22).strip(),
+        str(config.get("login_username") or "root").strip(),
+    )
+
+
+def _reuse_saved_login_password(config: dict, injection: Optional[Injection], expected_type: str, target: Optional[str]) -> dict:
+    if config.get("login_password") != _MASKED_PASSWORD:
+        return config
+    if normalize_auth_type(config.get("auth_type")) != "password" or not injection or _SSH_SCENARIO_TYPES.get(injection.type) != expected_type:
+        raise HTTPException(status_code=400, detail="请重新输入 SSH 登录密码")
+    saved = _load_config_dict(injection.config)
+    password = _saved_login_password(saved)
+    if target and config.get("target_ip") and str(config["target_ip"]).strip() != target.strip():
+        raise HTTPException(status_code=400, detail="注入配置的目标地址不一致，请重新输入 SSH 登录密码")
+    saved_login = _ssh_login_identity(saved, injection.target)
+    saved_ip = str(saved.get("target_ip") or saved_login[0]).strip()
+    if not password or saved_ip != saved_login[0] or _ssh_login_identity(config, target) != saved_login:
+        raise HTTPException(status_code=400, detail="保存的密码不可用于当前目标，请重新输入 SSH 登录密码")
+    return {**config, "login_password": password}
+
+
+def _connection_test_config(db: Session, payload: dict, expected_type: str) -> dict:
+    injection_id = payload.get("injection_id")
+    injection = db.get(Injection, injection_id) if payload.get("login_password") == _MASKED_PASSWORD and isinstance(injection_id, int) else None
+    return _reuse_saved_login_password(payload, injection, expected_type, payload.get("target_ip"))
 
 
 def _injection_type_label(injection_type: str) -> str:
@@ -1228,12 +1272,13 @@ async def scan_power_off_ports(
 @router.post("/network-error/connection-test", response_model=Response)
 async def test_network_error_connection(
     payload: dict,
-    _db: Session = Depends(get_db),
+    db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("injection:add")),
 ):
     try:
-        result = await test_network_connection(payload, target=payload.get("target_ip"))
+        config = _connection_test_config(db, payload, "network_error")
+        result = await test_network_connection(config, target=payload.get("target_ip"))
     except NetworkInjectionConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"code": 0, "message": "连接测试完成", "data": result}
@@ -1242,12 +1287,13 @@ async def test_network_error_connection(
 @router.post("/storage-full/connection-test", response_model=Response)
 async def test_storage_full_connection(
     payload: dict,
-    _db: Session = Depends(get_db),
+    db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("injection:add")),
 ):
     try:
-        result = await test_network_connection(payload, target=payload.get("target_ip"))
+        config = _connection_test_config(db, payload, "storage_full")
+        result = await test_network_connection(config, target=payload.get("target_ip"))
     except NetworkInjectionConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"code": 0, "message": "连接测试完成", "data": result}
@@ -1256,12 +1302,13 @@ async def test_storage_full_connection(
 @router.post("/permission-error/connection-test", response_model=Response)
 async def test_permission_error_connection(
     payload: dict,
-    _db: Session = Depends(get_db),
+    db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_user),
     _: None = Depends(require_permission("injection:add")),
 ):
     try:
-        result = await test_network_connection({**payload, "extra_commands": ["chmod", "chattr", "lsattr"]}, target=payload.get("target_ip"))
+        config = _connection_test_config(db, payload, "permission_error")
+        result = await test_network_connection({**config, "extra_commands": ["chmod", "chattr", "lsattr"]}, target=payload.get("target_ip"))
     except NetworkInjectionConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"code": 0, "message": "连接测试完成", "data": result}
@@ -1275,7 +1322,7 @@ async def get_injection_run_detail(
     _: None = Depends(require_permission("injection:view")),
 ):
     ensure_schema()
-    run = db.query(InjectionRun).filter(InjectionRun.id == run_id).first()
+    run = scope_execution_records(db.query(InjectionRun), InjectionRun, _current_user).filter(InjectionRun.id == run_id).first()
     if not run:
         raise HTTPException(status_code=404, detail="执行记录不存在")
     executor_user = db.query(User).filter(User.id == run.created_by_user_id).first() if getattr(run, "created_by_user_id", None) else None
@@ -1318,11 +1365,13 @@ async def recover_power_off_run(
     _: None = Depends(require_permission("injection:add")),
 ):
     ensure_schema()
+    run = scope_execution_records(db.query(InjectionRun), InjectionRun, current_user).filter(InjectionRun.id == run_id).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="执行记录不存在")
     session = _power_off_sessions.get(run_id)
     if session:
-        run = db.query(InjectionRun).filter(InjectionRun.id == run_id).first()
         injection = db.query(Injection).filter(Injection.id == session.injection_id).first()
-        if not run or not injection:
+        if not injection:
             raise HTTPException(status_code=404, detail="执行记录不存在")
         if session.is_power_restored:
             raise HTTPException(status_code=409, detail="当前电源已恢复，无需重复操作")
@@ -1343,9 +1392,8 @@ async def recover_power_off_run(
 
     network_session = _network_error_sessions.get(run_id)
     if network_session:
-        run = db.query(InjectionRun).filter(InjectionRun.id == run_id).first()
         injection = db.query(Injection).filter(Injection.id == network_session.injection_id).first()
-        if not run or not injection:
+        if not injection:
             raise HTTPException(status_code=404, detail="执行记录不存在")
         if network_session.recovered:
             raise HTTPException(status_code=409, detail="当前网络已恢复，无需重复操作")
@@ -1362,9 +1410,8 @@ async def recover_power_off_run(
 
     permission_session = _permission_error_sessions.get(run_id)
     if permission_session:
-        run = db.query(InjectionRun).filter(InjectionRun.id == run_id).first()
         injection = db.query(Injection).filter(Injection.id == permission_session.injection_id).first()
-        if not run or not injection:
+        if not injection:
             raise HTTPException(status_code=404, detail="执行记录不存在")
         if permission_session.recovered:
             raise HTTPException(status_code=409, detail="当前权限已恢复，无需重复操作")
@@ -1426,7 +1473,7 @@ async def list_injections(
 ):
     ensure_schema()
     if type == "record":
-        query = db.query(InjectionRun)
+        query = scope_execution_records(db.query(InjectionRun), InjectionRun, current_user)
         if keyword:
             query = query.filter(
                 InjectionRun.target.like(f"%{keyword}%")
@@ -1508,6 +1555,8 @@ async def create_injection(
 ):
     ensure_schema()
     payload = data.model_dump()
+    if payload.get("type") in _SSH_SCENARIO_TYPES and _load_config_dict(payload.get("config")).get("login_password") == _MASKED_PASSWORD:
+        raise HTTPException(status_code=400, detail="请重新输入 SSH 登录密码")
     if payload.get("type") == "network_error":
         normalized_config = _normalize_network_error_config_or_raise(payload.get("config"), target=payload.get("target"), require_interface=False)
         payload["target"] = normalized_config["target_ip"]
@@ -1523,6 +1572,20 @@ async def create_injection(
     db.commit()
     db.refresh(injection)
     return {"code": 0, "message": "创建成功", "data": {"id": injection.id}}
+
+
+@router.post("/{inj_id}/credentials/reveal", response_model=Response, dependencies=[
+    Depends(require_permission("injection:view")), Depends(require_permission("injection:add")),
+])
+async def reveal_injection_password(inj_id: int, response: HTTPResponse, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    injection = db.get(Injection, inj_id)
+    if not injection or injection.type not in _SSH_SCENARIO_TYPES:
+        raise HTTPException(status_code=404, detail="注入配置不存在")
+    password = _saved_login_password(_load_config_dict(injection.config))
+    if not password:
+        raise HTTPException(status_code=404, detail="没有可查看的已保存密码，请重新输入 SSH 登录密码")
+    return {"code": 0, "message": "success", "data": {"login_password": password}}
 
 
 @router.put("/{inj_id}", response_model=Response)
@@ -1542,6 +1605,9 @@ async def update_injection(
     next_type = str(update_payload.get("type") or inj.type or "").strip()
     next_target = str(update_payload.get("target") or inj.target or "").strip()
     next_config = update_payload.get("config", inj.config)
+    if next_type in _SSH_SCENARIO_TYPES and _load_config_dict(next_config).get("login_password") == _MASKED_PASSWORD:
+        config = _reuse_saved_login_password(_load_config_dict(next_config), inj, _SSH_SCENARIO_TYPES[next_type], next_target)
+        next_config = update_payload["config"] = json.dumps(config, ensure_ascii=False)
     if next_type == "network_error":
         normalized_config = _normalize_network_error_config_or_raise(next_config, target=next_target, require_interface=False)
         update_payload["target"] = normalized_config["target_ip"]
@@ -1585,7 +1651,7 @@ async def delete_injection_run(
     _: None = Depends(require_permission("injection:delete")),
 ):
     ensure_schema()
-    run = db.query(InjectionRun).filter(InjectionRun.id == run_id).first()
+    run = scope_execution_records(db.query(InjectionRun), InjectionRun, current_user).filter(InjectionRun.id == run_id).first()
     if not run:
         raise HTTPException(status_code=404, detail="执行记录不存在")
     if run.exec_status == 1:

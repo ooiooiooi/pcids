@@ -1,5 +1,40 @@
 !include "LogicLib.nsh"
 
+!ifndef BUILD_UNINSTALLER
+!include "nsDialogs.nsh"
+Var pcidsClearInstallData
+Var pcidsClearDataCheckbox
+
+!macro customPageAfterChangeDir
+  Page custom PcidsDataPageCreate PcidsDataPageLeave
+
+Function PcidsDataPageCreate
+  !insertmacro MUI_HEADER_TEXT "历史数据" "选择本次安装是否清除历史数据。"
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 24u "默认保留上一次安装的历史数据，包括烧录任务、履历和本地下载。"
+  Pop $0
+  ${NSD_CreateCheckbox} 0 34u 100% 12u "清除历史数据"
+  Pop $pcidsClearDataCheckbox
+  ${NSD_SetState} $pcidsClearDataCheckbox $pcidsClearInstallData
+  ${NSD_CreateLabel} 0 54u 100% 36u "选中后将重置安装目录中的应用数据。现有离线授权和本机部署配置会保留。"
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function PcidsDataPageLeave
+  ${NSD_GetState} $pcidsClearDataCheckbox $pcidsClearInstallData
+  ${If} $pcidsClearInstallData == ${BST_CHECKED}
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "确定清除 PCIDS 的历史数据吗？此操作无法撤销。" IDYES +2
+    Abort
+  ${EndIf}
+FunctionEnd
+!macroend
+!endif
+
 !macro CloseRunningPcidsProcesses
   DetailPrint "Closing running PCIDS processes..."
   ExecWait '"$SYSDIR\taskkill.exe" /F /T /IM "程控安装部署系统.exe"' $8
@@ -9,6 +44,7 @@
 !macroend
 
 !macro customInit
+  StrCpy $pcidsClearInstallData ${BST_UNCHECKED}
   !insertmacro CloseRunningPcidsProcesses
 !macroend
 
@@ -35,6 +71,76 @@
   RMDir /r "$INSTDIR"
 !macroend
 
+!macro RequirePlainPcidsDirectory DIRECTORY
+  ${If} ${FileExists} "${DIRECTORY}\*.*"
+    System::Call 'kernel32::GetFileAttributesW(w "${DIRECTORY}") i .r9'
+    IntOp $9 $9 & 0x400
+    ${If} $9 != 0
+      MessageBox MB_ICONSTOP "无法清除历史数据：安装数据目录使用了目录链接。$\r$\n${DIRECTORY}"
+      Abort
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro CopyPcidsInstallSettings SOURCE TARGET
+  ${If} ${FileExists} "${SOURCE}\*.*"
+    ClearErrors
+    ExecWait '"$SYSDIR\robocopy.exe" "${SOURCE}" "${TARGET}" agent.json agent-discovery.yaml repository_download.yaml /COPY:DAT /R:1 /W:1 /XJ' $9
+    ${If} ${Errors}
+    ${OrIf} $9 >= 8
+      MessageBox MB_ICONSTOP "无法保留 PCIDS 本机部署配置。$\r$\n${SOURCE}"
+      Abort
+    ${EndIf}
+  ${EndIf}
+  ${If} ${FileExists} "${SOURCE}\license\*.*"
+    !insertmacro RequirePlainPcidsDirectory "${SOURCE}\license"
+    ClearErrors
+    ExecWait '"$SYSDIR\robocopy.exe" "${SOURCE}\license" "${TARGET}\license" /E /COPY:DAT /R:1 /W:1 /XJ' $9
+    ${If} ${Errors}
+    ${OrIf} $9 >= 8
+      MessageBox MB_ICONSTOP "无法保留 PCIDS 离线授权。$\r$\n${SOURCE}\license"
+      Abort
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro ClearPcidsInstallHistory INST_DATA BACKUP
+  !insertmacro RequirePlainPcidsDirectory "$INSTDIR"
+  !insertmacro RequirePlainPcidsDirectory "${INST_DATA}"
+  !insertmacro RequirePlainPcidsDirectory "${BACKUP}"
+  StrCpy $R8 "$PLUGINSDIR\pcids-clean-data"
+  CreateDirectory "$R8"
+  !insertmacro CopyPcidsInstallSettings "${BACKUP}" "$R8"
+  !insertmacro CopyPcidsInstallSettings "${INST_DATA}" "$R8"
+
+  ClearErrors
+  FileOpen $0 "$R8\.pcids-no-legacy-migration" w
+  ${If} ${Errors}
+    MessageBox MB_ICONSTOP "无法初始化 PCIDS 数据目录。"
+    Abort
+  ${EndIf}
+  FileClose $0
+
+  DetailPrint "正在清除 PCIDS 安装目录中的历史数据..."
+  ClearErrors
+  ExecWait '"$SYSDIR\robocopy.exe" "$R8" "${INST_DATA}" /MIR /COPY:DAT /DCOPY:DAT /R:1 /W:1 /XJ' $9
+  ${If} ${Errors}
+  ${OrIf} $9 >= 8
+  ${OrIf} ${FileExists} "${INST_DATA}\app_data.db"
+  ${OrIfNot} ${FileExists} "${INST_DATA}\.pcids-no-legacy-migration"
+    MessageBox MB_ICONSTOP "清除 PCIDS 历史数据失败。$\r$\n${INST_DATA}"
+    Abort
+  ${EndIf}
+  ${If} ${FileExists} "${BACKUP}\*.*"
+    ClearErrors
+    RMDir /r "${BACKUP}"
+    ${If} ${Errors}
+      MessageBox MB_ICONSTOP "无法删除 PCIDS 安装数据的临时备份。$\r$\n${BACKUP}"
+      Abort
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !macro customInstall
   ; Keep CodeArts pipeline commands independent from the user-selected
   ; installation folder. This is a machine variable because the Windows
@@ -51,6 +157,14 @@
   CreateDirectory "$1"
   ReadRegStr $3 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" "Common AppData"
   StrCpy $2 "$3\PCIDS-InstallDataBackup"
+  ${If} $pcidsClearInstallData == ${BST_CHECKED}
+    ${If} $3 == ""
+      MessageBox MB_ICONSTOP "无法定位 PCIDS 安装数据的临时备份。"
+      Abort
+    ${EndIf}
+    !insertmacro ClearPcidsInstallHistory "$1" "$2"
+    Goto pcids_restore_complete
+  ${EndIf}
   IfFileExists "$2\*.*" 0 pcids_restore_complete
     DetailPrint "Restoring PCIDS data saved before upgrade..."
     ExecWait '"$SYSDIR\robocopy.exe" "$2" "$1" /E /COPY:DAT /DCOPY:DAT /R:1 /W:1' $9

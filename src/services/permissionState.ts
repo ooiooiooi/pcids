@@ -4,6 +4,7 @@ export interface PermissionSnapshot {
   menus: any[]
   setPermissions: (permissions: string[]) => void
   setMenus: (menus: any[]) => void
+  setAccess: (permissions: string[], menus: any[]) => void
   hasPermission: (code: string) => boolean
   hasMenu: (path: string) => boolean
   clear: () => void
@@ -20,6 +21,7 @@ export function createPermissionState() {
     menus: [],
     setPermissions: permissions => update({ permissions: [...permissions] }),
     setMenus: menus => update({ menus: [...menus] }),
+    setAccess: (permissions, menus) => update({ permissions: [...permissions], menus: [...menus] }),
     hasPermission: code => snapshot.permissions.includes('all') || snapshot.permissions.includes(code),
     hasMenu: path => {
       const pending = [...snapshot.menus]

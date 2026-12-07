@@ -23,6 +23,8 @@ class DefaultRolePermissionTests(unittest.TestCase):
         expected = {
             "repository:view": "制品仓库查看",
             "repository:add": "新建项目",
+            "repository:edit": "修改项目配置",
+            "repository:sync": "同步 CodeArts",
             "repository:delete": "删除项目",
             "repository:download": "下载制品",
             "repository:perm_change": "项目成员及权限",
@@ -33,16 +35,19 @@ class DefaultRolePermissionTests(unittest.TestCase):
             "burner:add": "新增设备",
             "burner:edit": "编辑设备",
             "burner:delete": "删除设备",
+            "burner:scan": "扫描设备",
             "injection:view": "执行记录",
             "injection:add": "新增注入任务",
             "injection:delete": "删除注入任务",
             "protocol:view": "执行记录",
             "protocol:execute": "执行通信协议验证",
             "protocol:delete": "删除协议验证记录",
+            "protocol:export": "导出协议验证报告",
             "user:view": "用户管理查看",
             "user:add": "新增用户",
             "user:edit": "编辑用户",
             "user:delete": "删除用户",
+            "user:reset_pwd": "重置用户密码",
             "role:view": "角色管理查看",
             "role:add": "新增角色",
             "role:edit": "编辑角色",
@@ -55,10 +60,7 @@ class DefaultRolePermissionTests(unittest.TestCase):
         permissions = {item["code"] for item in _all_default_permission_definitions()}
         self.assertNotIn("repository:invite", permissions)
         self.assertNotIn("burning:execute", permissions)
-        self.assertNotIn("burner:scan", permissions)
         self.assertNotIn("injection:detail", permissions)
-        self.assertNotIn("protocol:export", permissions)
-        self.assertNotIn("user:reset_pwd", permissions)
         self.assertNotIn("role:assign", permissions)
 
 

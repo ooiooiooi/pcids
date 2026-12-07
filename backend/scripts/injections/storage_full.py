@@ -59,16 +59,21 @@ if [ ! -d "$LOCATION" ] || [ ! -w "$LOCATION" ]; then
   exit 21
 fi
 
-AVAILABLE_KB="$(df -Pk "$LOCATION" | awk 'NR==2 {{print $4}}')"
-case "$AVAILABLE_KB" in
-  ''|*[!0-9]*)
-    echo "__PCIDS_STORAGE_ERROR__:无法读取目标路径可用空间: $LOCATION"
+DISK_BLOCKS="$(df -Pk "$LOCATION" | awk 'NR==2 {{print $2, $4}}')"
+read -r TOTAL_KB AVAILABLE_KB <<EOF
+$DISK_BLOCKS
+EOF
+case "$TOTAL_KB:$AVAILABLE_KB" in
+  :*|*:|*[!0-9:]*)
+    echo "__PCIDS_STORAGE_ERROR__:无法读取目标分区总容量和剩余空间: $LOCATION"
     exit 22
     ;;
 esac
-AVAILABLE_MB=$((AVAILABLE_KB / 1024))
-TARGET_MB=$((AVAILABLE_KB * SIZE_PERCENT / 100 / 1024))
-if [ "$TARGET_MB" -lt 1 ]; then TARGET_MB=1; fi
+TARGET_KB=$((TOTAL_KB * SIZE_PERCENT / 100))
+if [ "$TARGET_KB" -le 0 ] || [ "$TARGET_KB" -gt "$AVAILABLE_KB" ]; then
+  echo "__PCIDS_STORAGE_ERROR__:目标分区总容量 ${{TOTAL_KB}} KiB，计划占用 ${{TARGET_KB}} KiB（总容量的 $SIZE_PERCENT%），当前剩余 ${{AVAILABLE_KB}} KiB，无法按设定比例填充"
+  exit 23
+fi
 
 cleanup_files() {{
   rm -f -- "$LOCATION/$PREFIX".*.bin
@@ -76,20 +81,30 @@ cleanup_files() {{
 trap 'if [ "$STRATEGY" = "auto" ]; then cleanup_files; fi' EXIT INT TERM
 
 echo "[INFO] 目标服务器路径: $LOCATION"
-echo "[INFO] 注入前可用空间: $AVAILABLE_MB MB，计划占用: $TARGET_MB MB ($SIZE_PERCENT%)"
+echo "[INFO] 分区总容量: ${{TOTAL_KB}} KiB，注入前剩余: ${{AVAILABLE_KB}} KiB，计划占用: ${{TARGET_KB}} KiB（总容量的 $SIZE_PERCENT%）"
 echo "[EXEC] 正在创建存储占用文件..."
 
+write_file() {{
+  FILE_KB=$1
+  FILE_PATH=$2
+  dd if=/dev/zero of="$FILE_PATH" bs=1M count="$((FILE_KB / 1024))" status=none
+  if [ "$((FILE_KB % 1024))" -gt 0 ]; then
+    dd if=/dev/zero bs=1K count="$((FILE_KB % 1024))" status=none >> "$FILE_PATH"
+  fi
+}}
+
+FILE_COUNT=1
 if [ "$METHOD" = "multi" ]; then
-  EACH_MB=$((TARGET_MB / 5))
-  if [ "$EACH_MB" -lt 1 ]; then EACH_MB=1; fi
-  INDEX=1
-  while [ "$INDEX" -le 5 ]; do
-    dd if=/dev/zero of="$LOCATION/$PREFIX.$INDEX.bin" bs=1M count="$EACH_MB" status=none
-    INDEX=$((INDEX + 1))
-  done
-else
-  dd if=/dev/zero of="$LOCATION/$PREFIX.1.bin" bs=1M count="$TARGET_MB" status=none
+  FILE_COUNT=5
+  if [ "$TARGET_KB" -lt "$FILE_COUNT" ]; then FILE_COUNT=$TARGET_KB; fi
 fi
+INDEX=1
+while [ "$INDEX" -le "$FILE_COUNT" ]; do
+  FILE_SIZE=$((TARGET_KB / FILE_COUNT))
+  if [ "$INDEX" -le "$((TARGET_KB % FILE_COUNT))" ]; then FILE_SIZE=$((FILE_SIZE + 1)); fi
+  write_file "$FILE_SIZE" "$LOCATION/$PREFIX.$INDEX.bin"
+  INDEX=$((INDEX + 1))
+done
 
 AFTER_KB="$(df -Pk "$LOCATION" | awk 'NR==2 {{print $4}}')"
 AFTER_MB=$((AFTER_KB / 1024))

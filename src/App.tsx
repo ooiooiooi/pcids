@@ -262,6 +262,28 @@ const clearPersistedBootstrapData = () => {
   }
 }
 
+const fetchSessionAccess = async (token: string) => {
+  let permissions: unknown
+  let menus: unknown
+  try {
+    const response: any = await permissionApi.getSessionPermissions()
+    if (response?.code === 0) {
+      permissions = response.data?.permissions
+      menus = response.data?.menus
+    }
+  } catch (error: any) {
+    // Only older servers without the combined endpoint should use the legacy pair.
+    if (error?.response?.status !== 404 || localStorage.getItem('token') !== token) throw error
+    const [permissionsResponse, menusResponse]: any[] = await permissionApi.getLegacySessionPermissions()
+    if (permissionsResponse?.code === 0) permissions = permissionsResponse.data
+    if (menusResponse?.code === 0) menus = menusResponse.data
+  }
+  if (!Array.isArray(permissions) || !Array.isArray(menus)) {
+    throw new Error('无法读取当前账号权限')
+  }
+  return { permissions: permissions as string[], menus }
+}
+
 const loadAppBootstrapData = async (): Promise<AppBootstrapData | null> => {
   const token = localStorage.getItem('token')
   if (!token) {
@@ -269,26 +291,21 @@ const loadAppBootstrapData = async (): Promise<AppBootstrapData | null> => {
     return null
   }
 
-  if (appBootstrapCache?.token === token) {
-    if (appBootstrapCache.data) return appBootstrapCache.data
-    if (appBootstrapCache.promise) return appBootstrapCache.promise
-  }
+  if (appBootstrapCache?.token === token && appBootstrapCache.promise) return appBootstrapCache.promise
 
   const promise = Promise.all([
     authApi.getMe(),
-    permissionApi.getMyPermissions().catch(() => ({ code: 1, data: [] })),
-    permissionApi.getMenus().catch(() => ({ code: 1, data: [] })),
+    fetchSessionAccess(token),
     messageApi.getList({ page: 1, page_size: 100 }).catch(() => ({ code: 1, data: [] })),
   ])
-    .then(([meRes, permsRes, menusRes, msgRes]: any[]) => {
+    .then(([meRes, access, msgRes]: any[]) => {
       if (meRes?.code !== 0 || !meRes?.data) {
         return null
       }
 
       return {
         me: meRes.data,
-        permissions: permsRes?.code === 0 ? (permsRes.data || []) : [],
-        menus: menusRes?.code === 0 ? (menusRes.data || []) : [],
+        ...access,
         messages: msgRes?.code === 0 ? (msgRes.data || []) : [],
       }
     })
@@ -301,6 +318,7 @@ const loadAppBootstrapData = async (): Promise<AppBootstrapData | null> => {
   appBootstrapCache = { token, promise }
 
   const data = await promise
+  if (localStorage.getItem('token') !== token) return null
   if (!data) {
     if (appBootstrapCache?.token === token) {
       clearAppBootstrapCache()
@@ -469,9 +487,10 @@ const App: React.FC = () => {
   const [collapsed, setCollapsed] = useState(false)
   const [selectedKey, setSelectedKey] = useState('/workbench')
   const [openKeys, setOpenKeys] = useState<string[]>([])
-  const { menus, hasPermission, setPermissions, setMenus, clearPermissions } = usePermission()
+  const { menus, hasPermission, setAccess, clearPermissions } = usePermission()
   const [userInfo, setUserInfo] = useState<any>({})
   const [isInitializing, setIsInitializing] = useState(true)
+  const [accessUnavailable, setAccessUnavailable] = useState(false)
   
   // Profile Modal State
   const [isProfileOpen, setIsProfileOpen] = useState(false)
@@ -654,7 +673,7 @@ const App: React.FC = () => {
         if (!item) return
         const key = String(item.key)
         const children = ('children' in item ? (item.children as MenuItem[] | undefined) : undefined) || []
-        if (key.startsWith('/')) {
+        if (key.startsWith('/') && children.length === 0) {
           map.set(key, ancestors)
         }
         if (children.length > 0) {
@@ -677,9 +696,10 @@ const App: React.FC = () => {
         return
       }
 
+      setAccessUnavailable(false)
       try {
         const bootstrap = await loadAppBootstrapData()
-        if (cancelled) return
+        if (cancelled || localStorage.getItem('token') !== token) return
 
         if (!bootstrap?.me) {
           clearAppBootstrapCache()
@@ -694,14 +714,13 @@ const App: React.FC = () => {
 
         setUserInfo(bootstrap.me)
 
-        setPermissions(Array.isArray(bootstrap.permissions) ? bootstrap.permissions : [])
-        setMenus(Array.isArray(bootstrap.menus) ? bootstrap.menus : [])
+        setAccess(bootstrap.permissions, bootstrap.menus)
         setMessageRecords(normalizeServerMessages(bootstrap.messages || [], readMessageCenterReadCache()))
         setMessageNotifications([])
 
         setIsInitializing(false)
       } catch (error: any) {
-        if (cancelled) return
+        if (cancelled || localStorage.getItem('token') !== token) return
         clearAppBootstrapCache()
 
         if (isAuthFailureError(error)) {
@@ -714,12 +733,10 @@ const App: React.FC = () => {
           return
         }
 
-        const token = localStorage.getItem('token') || ''
-        const fallbackBootstrap = token ? readPersistedBootstrapData(token) : null
+        const fallbackBootstrap = readPersistedBootstrapData(token)
         if (fallbackBootstrap?.me) {
           setUserInfo(fallbackBootstrap.me)
-          setPermissions(fallbackBootstrap.permissions || [])
-          setMenus(fallbackBootstrap.menus || [])
+          setAccess(fallbackBootstrap.permissions || [], fallbackBootstrap.menus || [])
           setMessageRecords(normalizeServerMessages(fallbackBootstrap.messages || [], readMessageCenterReadCache()))
           setMessageNotifications([])
           setIsInitializing(false)
@@ -738,6 +755,8 @@ const App: React.FC = () => {
           // ignore invalid user cache
         }
 
+        clearPermissions()
+        setAccessUnavailable(true)
         setIsInitializing(false)
       }
     }
@@ -747,7 +766,46 @@ const App: React.FC = () => {
     return () => {
       cancelled = true
     }
-  }, [clearPermissions, navigate, setPermissions, setMenus])
+  }, [clearPermissions, navigate, setAccess])
+
+  useEffect(() => {
+    const token = localStorage.getItem('token')
+    if (isInitializing || !token) return
+
+    let active = true
+    let refreshing = false
+    const refreshAccess = async () => {
+      if (!active || refreshing || document.visibilityState !== 'visible' || localStorage.getItem('token') !== token) return
+      refreshing = true
+      try {
+        const access = await fetchSessionAccess(token)
+        if (!active || localStorage.getItem('token') !== token) return
+        setAccess(access.permissions, access.menus)
+        setAccessUnavailable(false)
+        const data = (appBootstrapCache?.token === token ? appBootstrapCache.data : null) ?? readPersistedBootstrapData(token)
+        if (data) persistBootstrapData(token, { ...data, ...access })
+      } catch {
+        // Retry on the next connection, focus, or refresh interval.
+      } finally {
+        refreshing = false
+      }
+    }
+    window.addEventListener('focus', refreshAccess)
+    window.addEventListener('online', refreshAccess)
+    document.addEventListener('visibilitychange', refreshAccess)
+    const retry = appBootstrapCache?.token === token && appBootstrapCache.data
+      ? undefined
+      : window.setTimeout(refreshAccess, 2_000)
+    const timer = window.setInterval(refreshAccess, 20_000)
+    return () => {
+      active = false
+      window.clearTimeout(retry)
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refreshAccess)
+      window.removeEventListener('online', refreshAccess)
+      document.removeEventListener('visibilitychange', refreshAccess)
+    }
+  }, [isInitializing, setAccess])
 
   useEffect(() => {
     const token = localStorage.getItem('token')
@@ -775,31 +833,16 @@ const App: React.FC = () => {
   useEffect(() => {
     if (isInitializing) return
 
-    const getAccessiblePaths = (items: any[]): string[] => {
-      let paths: string[] = []
-      for (const item of items) {
-        if (!item) continue
-        if (item.key && !item.children) {
-          paths.push(item.key as string)
-        }
-        if (item.children) {
-          paths = [...paths, ...getAccessiblePaths(item.children)]
-        }
-      }
-      return paths
-    }
-
-    const validPaths = getAccessiblePaths(menuItems)
     let targetPath = activePath
-
-    if (validPaths.length > 0 && !validPaths.includes(targetPath)) {
-      targetPath = validPaths[0]
+    const firstAccessiblePath = menuAncestorMap.keys().next().value
+    if (firstAccessiblePath && !menuAncestorMap.has(targetPath)) {
+      targetPath = firstAccessiblePath
       navigate(targetPath, { replace: true })
     }
 
     setSelectedKey(targetPath)
     setOpenKeys(menuAncestorMap.get(targetPath) || [])
-  }, [isInitializing, menuItems, menuAncestorMap, navigate, activePath])
+  }, [isInitializing, menuAncestorMap, navigate, activePath])
 
   useEffect(() => {
     if (!isMessageOpen) return
@@ -1220,9 +1263,19 @@ const App: React.FC = () => {
             }}
           >
             <div key={activePath} style={{ minWidth: 0, minHeight: '100%' }}>
-              <Suspense fallback={<PageLoading />}>
-                <Outlet context={{ openMessage: () => setIsMessageOpen(true) }} />
-              </Suspense>
+              {menuAncestorMap.has(activePath) ? (
+                <Suspense fallback={<PageLoading />}>
+                  <Outlet context={{ openMessage: () => setIsMessageOpen(true) }} />
+                </Suspense>
+              ) : menuAncestorMap.size > 0 ? (
+                <PageLoading />
+              ) : (
+                <Alert
+                  type={accessUnavailable ? 'warning' : 'info'}
+                  showIcon
+                  message={accessUnavailable ? '暂时无法读取账号权限，正在重试' : '当前没有可访问的页面'}
+                />
+              )}
             </div>
           </Content>
         </Layout>

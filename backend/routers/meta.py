@@ -20,7 +20,7 @@ from backend.utils.meta_catalog import (
     list_meta_burners,
     list_meta_ides,
 )
-from backend.utils.permission import require_permission
+from backend.utils.permission import require_any_permission, require_permission
 
 
 def _meta_error_response(status_code: int, message: str, data: Any = None, headers=None) -> JSONResponse:
@@ -66,7 +66,7 @@ class MetaBurnerCreateRequest(BaseModel):
 async def get_meta_ides(
     _db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("meta:view")),
+    _: None = Depends(require_any_permission("meta:view", "burning:view", "script:view")),
 ):
     return {"code": 0, "message": "success", "data": list_meta_ides(_db)}
 

@@ -386,3 +386,60 @@ def test_execution_rechecks_confirmation_and_never_retries_deterministic_failure
         assert calls == (["execute"] if should_execute else [])
         if not should_execute:
             assert task.last_error == ("制品校验值计算失败" if change == "hash" else "版本一致性比对失败")
+
+
+@pytest.mark.parametrize("failure", ["board", "readback"])
+def test_burning_log_separates_target_selection_and_readback_failures(context, monkeypatch, failure):
+    import asyncio
+    from backend.models import Burner, Script
+    from backend.utils import db as database
+
+    with context.sessions() as db:
+        script = Script(name="pwlink_v2_arm_mcu_flash", type="bat", task_type="board", content="fixture")
+        burner = Burner(name="PWLINK Test", type="PWLINK2", sn="fake-probe", host_type="local", status=1)
+        db.add_all([script, burner])
+        db.flush()
+        task = BurningTask(
+            status=1, repository_id=context.repo_id, task_type="board", script_id=script.id, burner_id=burner.id,
+            software_name="test-firmware.hex", board_name="STM32F407VGT6开发板",
+            config_json=json.dumps({
+                "target_chip": "STM32F407VGT6", "interface_type": "SWD",
+                "install_source": "local", "write_verify": True, "retries": 1,
+            }),
+        )
+        db.add(task)
+        db.commit()
+        task_id = task.id
+
+    async def execute(*args, **kwargs):
+        if failure == "board":
+            return False, "[ERROR] STM32 device ID mismatch for STM32F407VGT6: detected 0x418, expected 0x413", "generic script error"
+        return False, "[WRITE_VERIFY] FAIL: Readback data mismatch at 0x08000000: expected 0x40, read 0xFF; all 4096 readback bytes are 0xFF", "generic script error"
+
+    async def no_delay(*args):
+        return None
+
+    monkeypatch.setattr(tasks, "_get_burner_runtime_issue", lambda *args, **kwargs: "")
+    monkeypatch.setattr(tasks, "_execute_script_content_locally", execute)
+    monkeypatch.setattr(tasks.asyncio, "sleep", no_delay)
+    monkeypatch.setattr(database, "SessionLocal", context.sessions)
+    run_token = "failure-log-test"
+    tasks.TASK_ACTIVE_RUN_TOKENS[task_id] = run_token
+    try:
+        asyncio.run(tasks.simulate_burning_process(task_id, 1, "admin", None, run_token))
+    finally:
+        tasks.TASK_ACTIVE_RUN_TOKENS.pop(task_id, None)
+
+    with context.sessions() as db:
+        task = db.get(BurningTask, task_id)
+        assert task.status == 3, task.result
+        assert "所选产品：STM32F407VGT6开发板" in task.result
+        if failure == "board":
+            assert "target-check: 板卡型号检查未通过" in task.result
+            assert "STM32F105/F107 系列" in task.last_error
+            assert task.attempt_count == 1 and not task.rollback_count
+        else:
+            assert "write-verify: 写入后校验未通过" in task.result
+            assert "Flash 地址 0x08000000" in task.last_error
+            assert "4096 字节全部为 0xFF" in task.last_error
+            assert json.loads(task.config_json)["_write_verify_result"] is False

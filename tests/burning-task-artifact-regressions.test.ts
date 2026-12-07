@@ -26,5 +26,5 @@ test('task creation waits for interactive Web artifact downloads', () => {
 test('artifact paging uses the server total and preserves manual navigation', () => {
   assert.match(burningSource, /total: artifactTotal/)
   assert.match(burningSource, /onChange: \(page, pageSize\) => \{[\s\S]*?setArtifactPage\(page\)/)
-  assert.match(burningSource, /if \(artifactPage > lastPage\) setArtifactPage\(lastPage\)/)
+  assert.match(burningSource, /const nextPage = Math\.min\(responsePage, lastPage\)[\s\S]*?if \(nextPage !== artifactPage\) setArtifactPage\(nextPage\)/)
 })

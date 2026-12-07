@@ -85,7 +85,7 @@ function apiHarness() {
   vm.runInNewContext(compiled.outputText, {
     exports: {},
     require(name: string) {
-      if (name === 'axios') return { create: () => request }
+      if (name === 'axios') return { create: () => request, isCancel: (error: any) => error?.__CANCEL__ === true }
       if (name === 'antd') return { message: { error: (text: string) => messages.push(text) } }
       if (name === './backendErrorCenter') return { resolveBackendServiceErrorFromAxios: () => null }
       if (name === './backendRuntime') return { API_BASE_URL: '/api' }

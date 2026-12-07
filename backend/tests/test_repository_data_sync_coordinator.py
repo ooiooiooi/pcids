@@ -272,10 +272,10 @@ class RepositoryCodeArtsWebStatusProbeTests(unittest.TestCase):
         }
         probe = Mock(return_value=True)
         db = SimpleNamespace()
-        user = SimpleNamespace(id=7)
+        user = SimpleNamespace(id=7, username="operator")
 
         with (
-            patch("backend.routers.repositories._require_project_membership"),
+            patch("backend.routers.repositories._get_current_user_project_role", return_value="member"),
             patch(
                 "backend.routers.repositories._get_project_codearts_config",
                 return_value=project_config,
