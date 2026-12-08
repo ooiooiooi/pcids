@@ -1,7 +1,7 @@
 /**
  * API 服务封装
  */
-import axios, { AxiosInstance } from 'axios'
+import axios, { AxiosInstance, type AxiosRequestConfig } from 'axios'
 import { message } from 'antd'
 import { resolveBackendServiceErrorFromAxios, notifyBackendServiceError } from './backendErrorCenter'
 import { API_BASE_URL } from './backendRuntime'
@@ -286,8 +286,29 @@ export const burnerApi = {
 }
 
 // 脚本服务
+export type ScriptBindingReviewStatus = 'clear' | 'review' | 'issues'
+
+export type ScriptBindingReviewItem = {
+  id: number
+  name: string
+  task_type: string
+  script_source: 'system' | 'custom'
+  status: ScriptBindingReviewStatus
+  config_state: 'missing' | 'skipped' | 'invalid' | 'valid'
+  boards: { binding: string; matched: number | null }[]
+  burners: { binding: string; matched: number | null; enabled: number | null }[]
+  issues: { code: string; severity: 'error' | 'warning'; field: string; message: string; binding: string | null }[]
+}
+
+export type ScriptBindingReviewResult = {
+  checks: { board_catalog: boolean; burner_catalog: boolean }
+  summary: Record<ScriptBindingReviewStatus, number>
+  results: ScriptBindingReviewItem[]
+  missing_ids: number[]
+}
+
 export const scriptApi = {
-  getList: (params?: { page?: number; page_size?: number; keyword?: string; script_type?: string; script_source?: string; task_type?: string; sort_field?: string; sort_order?: string; catalog?: 'burning' }) =>
+  getList: (params?: { page?: number; page_size?: number; keyword?: string; script_type?: string; script_source?: string; task_type?: string; sort_field?: string; sort_order?: string; catalog?: 'burning'; chip_type?: string; associated_burner?: string }) =>
     request.get('/scripts', { params }),
   getById: (id: number, catalog?: 'burning') => request.get(`/scripts/${id}`, { params: { catalog } }),
   create: (data: { name: string; type: string; content: string; task_type?: string }) =>
@@ -296,15 +317,43 @@ export const scriptApi = {
     request.put(`/scripts/${id}`, data),
   delete: (id: number) => request.delete(`/scripts/${id}`),
   getContent: (id: number) => request.get(`/scripts/${id}/content`),
+  reviewBindings: (scriptIds: number[], signal: AbortSignal) => request.post<unknown, {
+    code: number
+    data?: ScriptBindingReviewResult
+  }>('/scripts/binding-review', { script_ids: scriptIds }, {
+    signal,
+    skipAutoErrorMessage: true,
+  } as AxiosRequestConfig & { skipAutoErrorMessage: boolean }),
 }
 
 // 烧录任务服务
+export type TaskPlanPreview = {
+  task_type: 'board' | 'os' | 'hybrid'
+  transport: string
+  source: 'auto' | 'local' | 'server' | 'codearts'
+  availability: Record<'local' | 'server' | 'codearts', boolean>
+  artifact: { name: string; version: string }
+  board_name: string | null
+  burner_name: string | null
+  script_name: string | null
+  storage_mode: string
+  retain_artifact: boolean
+  timeout_seconds: number
+  retries: number
+  blocked_count: number
+  stages: { code: string; status: 'ready' | 'pending' | 'blocked' | 'skipped'; description: string }[]
+}
+
 export const taskApi = {
   getList: (params?: { page?: number; page_size?: number; status?: number; sort_field?: string; sort_order?: string; board_name?: string; keyword?: string; project_key?: string }, silent = false) =>
     request.get('/tasks', { params, ...(silent ? { skipAutoErrorMessage: true, suppressBackendServiceError: true } : {}) } as any),
   preflight: (data: Record<string, any>) => request.post('/tasks/preflight', data, {
     timeout: 15 * 60 * 1000, skipAutoErrorMessage: true, suppressBackendServiceError: true,
   } as any),
+  previewPlan: (data: Record<string, unknown>, signal: AbortSignal) => request.post<unknown, {
+    code: number
+    data?: TaskPlanPreview
+  }>('/tasks/plan-preview', data, { signal, skipAutoErrorMessage: true } as AxiosRequestConfig & { skipAutoErrorMessage: boolean }),
   create: (data: { software_name: string; repository_id?: number; task_type?: 'board' | 'os' | 'hybrid'; board_name?: string; config_json?: string; target_ip?: string; target_port?: number; product_id?: number; burner_id?: number; script_id?: number; agent_url?: string; keep_local?: number; integrity?: number; expected_checksum?: string; version_check?: number; history_checksum?: string; override_confirmed?: number; override_token?: string; auto_execute?: boolean }) =>
     request.post('/tasks', data, {
       // Web-session artifacts may require the user to finish a browser download first.
@@ -377,6 +426,17 @@ export const businessSyncApi = {
 }
 
 // 制品仓库服务
+export type RepositoryDigestAlgorithm = 'sha256' | 'md5'
+
+export type LocalArtifactVerificationResult = {
+  status: 'matched' | 'mismatch' | 'unregistered'
+  version: string | null
+  bytes: number
+  actual: Record<RepositoryDigestAlgorithm, string>
+  registered: Partial<Record<RepositoryDigestAlgorithm, string>>
+  matches: Partial<Record<RepositoryDigestAlgorithm, boolean>>
+}
+
 export const repositoryApi = {
   getList: (params?: { page?: number; page_size?: number; keyword?: string; _ts?: number; project_key?: string; artifact_location?: string; focus_id?: number; catalog?: 'burning' }) =>
     request.get('/repositories', { params }),
@@ -388,6 +448,14 @@ export const repositoryApi = {
   deleteArtifact: (id: number, scope: 'local' | 'server' | 'all') =>
     request.delete(`/repositories/${id}/artifact`, { params: { scope } }),
   getById: (id: number, catalog?: 'burning') => request.get(`/repositories/${id}`, { params: { catalog } }),
+  verifyLocalArtifact: (id: number, signal: AbortSignal) => request.post<unknown, {
+    code: number
+    data?: LocalArtifactVerificationResult
+  }>(`/repositories/${id}/verify-local`, undefined, {
+    signal,
+    timeout: 5 * 60 * 1000,
+    skipAutoErrorMessage: true,
+  } as AxiosRequestConfig & { skipAutoErrorMessage: boolean }),
   uploadFile: (file: File) => {
     const form = new FormData()
     form.append('file', file)

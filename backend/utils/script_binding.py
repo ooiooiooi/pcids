@@ -10,6 +10,12 @@ from fastapi import HTTPException
 from backend.utils.db import DEFAULT_BURNER_CATALOG, DEFAULT_SYSTEM_SCRIPT_CATALOG, LEGACY_BURNER_NAME_MAP
 
 
+class ScriptBindingError(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 def _normalize_value(value: Any) -> str:
     return (
         str(value or "")
@@ -75,6 +81,35 @@ _VALUE_OPTION_KEY_PAIRS = {
     "cable_index": "cable_index_options",
 }
 
+_RUNTIME_ASSOCIATION_SEPARATORS = str.maketrans({"，": ",", ";": ",", "/": ",", "|": ","})
+
+
+def runtime_association_tokens(value: Any) -> List[str]:
+    source = str(value or "").translate(_RUNTIME_ASSOCIATION_SEPARATORS)
+    return [item.strip() for item in source.split(",") if _normalize_value(item)]
+
+
+def association_token_matches(token: str, candidates: Iterable[Any]) -> bool:
+    normalized_token = _normalize_value(token)
+    if not normalized_token:
+        return False
+    for value in candidates:
+        candidate = _normalize_value(value)
+        if normalized_token == candidate:
+            return True
+        if len(normalized_token) > 4 and len(candidate) > 4:
+            if normalized_token in candidate or candidate in normalized_token:
+                return True
+    return False
+
+
+def match_runtime_association(association: Any, candidates: Iterable[Any]) -> bool:
+    tokens = runtime_association_tokens(association)
+    if not tokens:
+        return True
+    values = tuple(candidates)
+    return any(association_token_matches(token, values) for token in tokens)
+
 
 def tokenize_association_text(value: Any) -> List[str]:
     return [
@@ -91,7 +126,7 @@ def canonicalize_burner_name(value: Any) -> Optional[str]:
     return _CANONICAL_BURNER_NAME_MAP.get(normalized)
 
 
-def normalize_burner_association(value: Any) -> str:
+def _normalize_burner_association(value: Any) -> str:
     result: List[str] = []
     seen = set()
     invalid_tokens: List[str] = []
@@ -105,11 +140,17 @@ def normalize_burner_association(value: Any) -> str:
         seen.add(canonical)
         result.append(canonical)
     if invalid_tokens:
-        raise HTTPException(
-            status_code=400,
-            detail=f"关联设备型号包含未登记的烧录器: {', '.join(invalid_tokens)}",
+        raise ScriptBindingError(
+            "unregistered_burner_model", f"关联设备型号包含未登记的烧录器: {', '.join(invalid_tokens)}",
         )
     return ",".join(result)
+
+
+def normalize_burner_association(value: Any) -> str:
+    try:
+        return _normalize_burner_association(value)
+    except ScriptBindingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _ensure_option_values_list(config: Dict[str, Any], option_field: str, label: str) -> List[str]:
@@ -117,10 +158,10 @@ def _ensure_option_values_list(config: Dict[str, Any], option_field: str, label:
     if raw_options is None or raw_options == "":
         return []
     if not isinstance(raw_options, list):
-        raise HTTPException(status_code=400, detail=f"{label}选项必须为数组")
+        raise ScriptBindingError("invalid_option_list", f"{label}选项必须为数组")
     normalized_options = [str(item).strip() for item in raw_options if str(item).strip()]
     if not normalized_options:
-        raise HTTPException(status_code=400, detail=f"{label}选项不能为空")
+        raise ScriptBindingError("empty_option_list", f"{label}选项不能为空")
     return normalized_options
 
 
@@ -129,11 +170,13 @@ def _validate_default_value_against_options(config: Dict[str, Any], value_field:
     if not options:
         return
     current_value = config.get(value_field)
-    if current_value in {None, ""}:
+    if current_value is None or current_value == "":
         return
+    if not isinstance(current_value, (str, int, float, bool)):
+        raise ScriptBindingError("default_not_scalar", f"{label}默认值必须是单个值")
     normalized_current = str(current_value).strip()
     if normalized_current not in options:
-        raise HTTPException(status_code=400, detail=f"{label}默认值不在可选范围内")
+        raise ScriptBindingError("default_outside_options", f"{label}默认值不在可选范围内")
 
 
 def _validate_default_config_keys(canonical_burners: Iterable[str], default_config: Dict[str, Any]) -> None:
@@ -142,19 +185,18 @@ def _validate_default_config_keys(canonical_burners: Iterable[str], default_conf
         allowed_keys.update(_ALLOWED_CONFIG_KEYS_BY_BURNER.get(burner_name, set()))
     invalid_keys = sorted(str(key) for key in default_config.keys() if str(key) not in allowed_keys)
     if invalid_keys:
-        raise HTTPException(
-            status_code=400,
-            detail=f"默认参数配置包含当前设备型号不支持的字段: {', '.join(invalid_keys)}",
+        raise ScriptBindingError(
+            "unsupported_config_fields", f"默认参数配置包含当前设备型号不支持的字段: {', '.join(invalid_keys)}",
         )
 
 
-def validate_script_binding_payload(task_type: str, associated_burner: Any, default_config: Optional[Dict[str, Any]]) -> str:
+def evaluate_script_binding(task_type: str, associated_burner: Any, default_config: Optional[Dict[str, Any]]) -> str:
     normalized_task_type = str(task_type or "board").strip().lower() or "board"
     raw_burner_text = str(associated_burner or "").strip()
     if normalized_task_type != "board" or not raw_burner_text:
         return raw_burner_text
 
-    normalized_burner_text = normalize_burner_association(raw_burner_text)
+    normalized_burner_text = _normalize_burner_association(raw_burner_text)
     canonical_burners = tokenize_association_text(normalized_burner_text)
     if not default_config:
         return normalized_burner_text
@@ -166,3 +208,10 @@ def validate_script_binding_payload(task_type: str, associated_burner: Any, defa
             _validate_default_value_against_options(default_config, value_field, option_field, label)
 
     return normalized_burner_text
+
+
+def validate_script_binding_payload(task_type: str, associated_burner: Any, default_config: Optional[Dict[str, Any]]) -> str:
+    try:
+        return evaluate_script_binding(task_type, associated_burner, default_config)
+    except ScriptBindingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

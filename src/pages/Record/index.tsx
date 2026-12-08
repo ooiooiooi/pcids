@@ -6,6 +6,7 @@ import { renderListPaginationTotal } from '../../utils/pagination'
 import { getRepositoryProjectContext, REPOSITORY_PROJECT_CONTEXT_EVENT } from '../../utils/repositoryProjectContext'
 import UserIdentity from '../../components/UserIdentity'
 import EllipsisText from '../../components/EllipsisText'
+import TaskExecutionTrace from '../../components/TaskExecutionTrace'
 import { formatDateTime } from '../../utils/dateTime'
 
 const { RangePicker } = DatePicker
@@ -213,6 +214,7 @@ const Record: React.FC = () => {
     ? '请输入序列号/板卡名称/操作人'
     : '请输入IP地址/设备号/软件名称/板卡名称/操作人'
   const detailLogData = parseRecordLogData(detailRecord?.log_data)
+  const firmwareCheck = activeTab === 'burn' ? detailLogData.firmware_check : null
   const detailRows = detailRecord ? [
     { label: '任务编号', value: detailRecord.task_no || '-' },
     { label: '项目名称', value: getRecordProjectName(detailRecord) },
@@ -224,6 +226,11 @@ const Record: React.FC = () => {
     { label: '操作人', value: detailRecord.operator || '-' },
     { label: '操作时间', value: formatDateTime(detailRecord.operation_time) },
     { label: activeTab === 'burn' ? '烧录结果' : '安装结果', value: detailRecord.result || '-' },
+    ...(firmwareCheck ? [
+      { label: '固件地址检查', value: `${firmwareCheck.range_count} 个区间，写入 ${firmwareCheck.programmed_bytes} 字节` },
+      { label: '地址规则 SHA-256', value: firmwareCheck.policy_sha256 },
+      { label: '固件 SHA-256', value: firmwareCheck.sha256 },
+    ] : []),
     { label: '详细内容', value: detailRecord.detail_content || detailLogData.detail_content || detailLogData.last_error || '-' },
     { label: '提取时间', value: formatDateTime(detailLogData.extract_time || detailRecord.created_at) },
     { label: '备注', value: detailRecord.remark || '-' },
@@ -321,6 +328,13 @@ const Record: React.FC = () => {
               </div>
             ))}
           </div>
+          {detailRecord && (
+            <TaskExecutionTrace
+              key={detailRecord.id}
+              value={detailLogData.execution_trace}
+              taskName={String(detailRecord.task_no || detailRecord.id)}
+            />
+          )}
         </Modal>
       </div>
     </div>

@@ -44,6 +44,7 @@ import ActionConfirm, { ActionConfirmDialog } from '../../components/ActionConfi
 import { usePermission } from '../../hooks'
 import EllipsisText from '../../components/EllipsisText'
 import DownloadProgressCard, { type DownloadSnapshot, type RepositoryDownload } from './DownloadProgressCard'
+import LocalArtifactVerification from './LocalArtifactVerification'
 
 type AnyNode = DataNode & Record<string, any>
 type InstallSource = 'local' | 'server' | 'codearts'
@@ -2336,6 +2337,12 @@ const Repository: React.FC = () => {
                       </div>
                     ))}
                   </div>
+                  {selectedNode.repo_id && selectedNode.node_type === 'file' && canDownloadProjectArtifact && getNodeLocationState(selectedNode).localExists ? (
+                    <LocalArtifactVerification
+                      key={JSON.stringify([selectedNode.repo_id, selectedNode.updated_at, selectedNode.version, selectedNode.sha256, selectedNode.local_path])}
+                      repositoryId={Number(selectedNode.repo_id)}
+                    />
+                  ) : null}
                 </div>
               ) : null}
             </div>

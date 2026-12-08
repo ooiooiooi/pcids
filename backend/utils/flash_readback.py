@@ -27,47 +27,50 @@ def _occupied_ranges(parts, address_bits):
     return [(address, bytes(data)) for address, data in result]
 
 
-def _hex_ranges(path):
+def _hex_ranges(stream, max_parts=None):
     # Format specification: https://www.keil.com/support/docs/1584/default.htm
     parts, base, ended = [], 0, False
-    with path.open('rb') as stream:
-        for number, line in enumerate(stream, 1):
-            line = line.strip()
-            if not line:
-                continue
-            if ended:
-                raise ValueError('HEX data after EOF at line %d' % number)
-            try:
-                if not line.startswith(b':') or len(line) > 521:
-                    raise ValueError('Invalid HEX record')
-                record = binascii.unhexlify(line[1:])
-                if len(record) < 5 or len(record) != record[0] + 5 or sum(record) % 256:
-                    raise ValueError('Invalid HEX length or checksum')
-                offset = int.from_bytes(record[1:3], 'big')
-                kind, data = record[3], record[4:-1]
-                if kind == 0:
-                    parts.append((base + offset, data))
-                elif kind in (1, 2, 3, 4, 5):
-                    expected = {1: 0, 2: 2, 3: 4, 4: 2, 5: 4}[kind]
-                    if offset or len(data) != expected:
-                        raise ValueError('Invalid HEX control record')
-                    if kind == 1:
-                        ended = True
-                    elif kind in (2, 4):
-                        base = int.from_bytes(data, 'big') << (4 if kind == 2 else 16)
-                    # Start-address records describe execution, not bytes to verify.
-                else:
-                    raise ValueError('Unsupported HEX record type')
-            except (ValueError, binascii.Error) as exc:
-                raise ValueError('HEX line %d: %s' % (number, exc)) from exc
+    record_count = 0
+    for number, line in enumerate(stream, 1):
+        line = line.strip()
+        if not line:
+            continue
+        record_count += 1
+        if max_parts is not None and record_count > max_parts:
+            raise ValueError('HEX record count exceeds %d' % max_parts)
+        if ended:
+            raise ValueError('HEX data after EOF at line %d' % number)
+        try:
+            if not line.startswith(b':') or len(line) > 521:
+                raise ValueError('Invalid HEX record')
+            record = binascii.unhexlify(line[1:])
+            if len(record) < 5 or len(record) != record[0] + 5 or sum(record) % 256:
+                raise ValueError('Invalid HEX length or checksum')
+            offset = int.from_bytes(record[1:3], 'big')
+            kind, data = record[3], record[4:-1]
+            if kind == 0:
+                parts.append((base + offset, data))
+            elif kind in (1, 2, 3, 4, 5):
+                expected = {1: 0, 2: 2, 3: 4, 4: 2, 5: 4}[kind]
+                if offset or len(data) != expected:
+                    raise ValueError('Invalid HEX control record')
+                if kind == 1:
+                    ended = True
+                elif kind in (2, 4):
+                    base = int.from_bytes(data, 'big') << (4 if kind == 2 else 16)
+                # Start-address records describe execution, not bytes to verify.
+            else:
+                raise ValueError('Unsupported HEX record type')
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError('HEX line %d: %s' % (number, exc)) from exc
     if not ended:
         raise ValueError('HEX EOF record is missing')
     return _occupied_ranges(parts, 32)
 
 
-def _elf_ranges(path):
+def _elf_ranges(stream, max_parts=None, max_bytes=None):
     # System V ABI: https://www.sco.com/developers/gabi/latest/ch5.pheader.html
-    image = path.read_bytes()
+    image = stream.read()
     if len(image) < 16 or image[:4] != b'\x7fELF' or image[4] not in (1, 2) or image[5] not in (1, 2) or image[6] != 1:
         raise ValueError('Invalid ELF identification')
     bits = 32 if image[4] == 1 else 64
@@ -89,7 +92,10 @@ def _elf_ranges(path):
     program_format = endian + ('IIIIIIII' if bits == 32 else 'IIQQQQQQ')
     if not count or offset < header[7] or entry_size < struct.calcsize(program_format) or offset + count * entry_size > len(image):
         raise ValueError('Invalid ELF program header table')
+    if max_parts is not None and count > max_parts:
+        raise ValueError('ELF program header count exceeds %d' % max_parts)
     parts = []
+    total_size = 0
     for index in range(count):
         entry = struct.unpack_from(program_format, image, offset + index * entry_size)
         if entry[0] != 1:  # Only PT_LOAD contains the programming image.
@@ -98,6 +104,9 @@ def _elf_ranges(path):
         if size > memory_size or start + size > len(image):
             raise ValueError('Invalid ELF load segment bounds')
         if size:
+            total_size += size
+            if max_bytes is not None and total_size > max_bytes:
+                raise ValueError('ELF load bytes exceed %d' % max_bytes)
             # BSS (p_memsz - p_filesz) is initialized by the loader, not in flash.
             parts.append((address, image[start:start + size]))
     return _occupied_ranges(parts, bits)
@@ -105,14 +114,20 @@ def _elf_ranges(path):
 
 def firmware_ranges(path, address=None):
     path = Path(path)
-    if path.suffix.lower() == '.bin':
+    with path.open('rb') as stream:
+        return firmware_ranges_from_stream(stream, path.suffix, address)
+
+
+def firmware_ranges_from_stream(stream, suffix, address=None, *, max_parts=None, max_bytes=None):
+    suffix = suffix.lower()
+    if suffix == '.bin':
         if address is None or str(address).strip() == '':
             raise ValueError('Binary firmware requires a start address')
-        return _occupied_ranges([(int(str(address), 16 if str(address).lower().startswith('0x') else 10), path.read_bytes())], 64)
-    if path.suffix.lower() in {'.hex', '.ihex'}:
-        return _hex_ranges(path)
-    if path.suffix.lower() in {'.elf', '.axf'}:
-        return _elf_ranges(path)
+        return _occupied_ranges([(int(str(address), 16 if str(address).lower().startswith('0x') else 10), stream.read())], 64)
+    if suffix in {'.hex', '.ihex'}:
+        return _hex_ranges(stream, max_parts)
+    if suffix in {'.elf', '.axf'}:
+        return _elf_ranges(stream, max_parts, max_bytes)
     raise ValueError('Unsupported firmware format for readback')
 
 

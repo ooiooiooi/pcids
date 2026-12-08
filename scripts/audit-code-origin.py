@@ -35,7 +35,7 @@ LABELS = {
 MODULES = [
     ('任务编排与部署', ['backend/routers/tasks.py', 'backend/utils/task_', 'scripts/pcids_install.py'], ['FastAPI', 'SQLAlchemy', 'Paramiko', 'pyserial', '厂商 CLI']),
     ('制品管理与同步', ['backend/routers/repositories.py', 'backend/utils/repository_', 'tools/codearts_release_debugger/browser_runtime/codearts_web_session.js'], ['HTTPX', 'Playwright', 'Node.js', 'cryptography']),
-    ('烧录适配与固件验证', ['backend/utils/flash_readback.py', 'backend/utils/burner_', 'backend/utils/runtime_dependencies.py', 'tools/burners/'], ['pyOCD', '厂商 CLI/SDK', 'Keil 器件包']),
+    ('烧录适配与固件验证', ['backend/utils/flash_readback.py', 'backend/utils/firmware_policy.py', 'backend/utils/burner_', 'backend/utils/runtime_dependencies.py', 'tools/burners/'], ['pyOCD', '厂商 CLI/SDK', 'Keil 器件包']),
     ('协议与异常注入', ['backend/routers/protocol_tests.py', 'backend/routers/injections.py', 'backend/utils/can_adapters.py', 'backend/utils/gpio_', 'backend/utils/wch_gpio.py', 'backend/utils/network_injection.py', 'backend/utils/power_supply.py'], ['pyserial', '厂商 SDK', '操作系统接口']),
     ('权限认证与安全', ['backend/routers/auth.py', 'backend/routers/license.py', 'backend/utils/license_manager.py', 'backend/utils/artifact_crypto.py', 'backend/utils/key_management.py', 'backend/utils/permission.py', 'src/services/permissionState.ts', 'src/hooks/usePermission.tsx'], ['python-jose', 'passlib', 'bcrypt', 'cryptography', 'React']),
     ('记录及报告', ['backend/routers/records.py', 'backend/utils/report_pdf.py'], ['SQLAlchemy', 'ReportLab']),

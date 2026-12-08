@@ -2893,6 +2893,7 @@ def _ensure_schema_uncached():
     ensure_column("burners", "name_key", "VARCHAR(100)")
     ensure_table("CREATE UNIQUE INDEX IF NOT EXISTS uq_burners_name_key ON burners (name_key)")
     ensure_column("products", "usage_description", "TEXT")
+    ensure_column("products", "firmware_policy_json", "TEXT")
     ensure_column("products", "board_image", "VARCHAR(500)")
     ensure_column("products", "burn_interface", "TEXT")
     ensure_column("products", "chip_model", "VARCHAR(100)")

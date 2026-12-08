@@ -3,7 +3,7 @@ from __future__ import annotations
 """
 烧录任务路由
 """
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, cast
 from datetime import datetime, timezone
 import ftplib
 import glob
@@ -26,6 +26,7 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import closing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,11 +98,20 @@ from backend.utils.artifact_crypto import (
     ArtifactKeyValidationError,
     ArtifactPermissionDeniedError,
     build_encrypted_artifact_path,
+    compute_decrypted_artifact_hashes as _compute_decrypted_artifact_hashes,
     decrypt_artifact_to_path,
     iter_decrypted_artifact,
 )
 from backend.utils.datetime_utils import database_time_to_local
+from backend.utils.firmware_policy import (
+    FirmwarePolicy,
+    FirmwarePolicyError,
+    inspect_firmware,
+    inspect_firmware_file,
+    parse_firmware_policy,
+)
 from backend.utils.permission import require_permission
+from backend.utils.script_binding import match_runtime_association as _match_association
 from backend.utils.task_scope import apply_task_scope as _apply_task_scope
 from backend.utils.ssh_client import SSHClientSession, SSHCommandResult, remote_shell_command, upload_ssh_install_files
 from backend.utils.verification_result import parse_write_verification_result, execution_success_message
@@ -109,6 +119,7 @@ from backend.utils.task_execution import (
     ExecutionMonitor,
     build_execution_plan,
     build_runtime_env,
+    determine_execution_transport,
     get_option_values,
     get_task_timeout_seconds,
     get_task_type,
@@ -116,6 +127,7 @@ from backend.utils.task_execution import (
     is_consistency_execution_allowed,
     normalize_execution_config,
     parse_json_object,
+    resolve_execution_plan_config,
     safe_int,
     validate_script_execution_config,
 )
@@ -124,6 +136,8 @@ from backend.utils.agent_security import build_agent_headers, require_agent_toke
 from backend.utils.text_normalization import normalize_text, normalize_text_payload, parse_json_object
 from backend.utils.app_paths import get_task_runs_root
 from backend.utils.task_checkpoint import read_checkpoint, save_checkpoint
+from backend.utils.task_plan_preview import ArtifactAvailability, PlanMetadata, Source, describe_task_plan, installation_transport
+from backend.utils.task_trace import build_task_trace
 from backend.utils.burner_environment import BurnerEnvironmentError, ensure_burner_environment, restore_burner_environment
 
 router = APIRouter()
@@ -2411,17 +2425,6 @@ def _compute_hashes(file_path: str):
     return md5.hexdigest(), sha256.hexdigest()
 
 
-def _compute_decrypted_artifact_hashes(file_path: str) -> tuple[str, str, int]:
-    md5 = hashlib.md5()
-    sha256 = hashlib.sha256()
-    size = 0
-    for chunk in iter_decrypted_artifact(file_path):
-        md5.update(chunk)
-        sha256.update(chunk)
-        size += len(chunk)
-    return md5.hexdigest(), sha256.hexdigest(), size
-
-
 def _clone_task_for_execution(db: Session, source: BurningTask, current_user: User, config: dict) -> BurningTask:
     cloned = BurningTask(
         task_no=generate_task_no(db),
@@ -2560,7 +2563,7 @@ def _execution_revision(db: Session, task: BurningTask) -> str:
     for model, identifier, fields in (
         (Script, task.script_id, ("content", "default_config_json", "task_type")),
         (Burner, task.burner_id, ("type", "sn", "port", "agent_url", "host_type", "host_address", "config_json")),
-        (Product, task.product_id, ("chip_model", "burn_interface", "config_description")),
+        (Product, task.product_id, ("chip_model", "burn_interface", "config_description", "firmware_policy_json")),
     ):
         row = db.query(model).populate_existing().filter(model.id == identifier).first() if identifier else None
         snapshots[model.__tablename__] = {key: getattr(row, key, None) for key in fields} if row else None
@@ -2594,6 +2597,18 @@ def _verify_override_token(token: Optional[str], task: BurningTask, config: dict
     return all(payload.get(key) == value for key, value in expected.items())
 
 
+def _submission_artifact_checks(
+    path: str, repo_name: Optional[str], address: object, policy: Optional[FirmwarePolicy],
+) -> tuple[str, str, Optional[dict]]:
+    if policy is None:
+        md5v, sha256v, _ = _compute_decrypted_artifact_hashes(path)
+        return md5v, sha256v, None
+    suffix = Path(repo_name or path).suffix
+    with closing(iter_decrypted_artifact(path)) as chunks:
+        inspection = inspect_firmware(chunks, suffix, address, policy)
+    return inspection.md5, inspection.sha256, inspection.summary()
+
+
 async def _submission_checks(db: Session, task: BurningTask, repo: Repository, config: dict,
                              burner: Optional[Burner], user: User, *, preflight_only: bool = False,
                              cleanup_tracker: Optional[dict] = None) -> dict:
@@ -2603,6 +2618,11 @@ async def _submission_checks(db: Session, task: BurningTask, repo: Repository, c
     task.expected_checksum = _get_repository_checksum(repo) or None
     config["expected_checksum"] = task.expected_checksum
     config["_execution_revision"] = _execution_revision(db, task)
+    product = db.get(Product, task.product_id) if task.product_id and _get_task_type(task, config) == "board" else None
+    try:
+        firmware_policy = parse_firmware_policy(getattr(product, "firmware_policy_json", None))
+    except FirmwarePolicyError as exc:
+        raise HTTPException(status_code=400, detail=f"板卡固件地址规则不可用：{exc}") from exc
     baseline = _repository_baseline(db, repo)
     if task.version_check and not baseline.available:
         raise HTTPException(status_code=400, detail="当前软件暂无历史烧录基线，无法启用版本校验")
@@ -2623,7 +2643,11 @@ async def _submission_checks(db: Session, task: BurningTask, repo: Repository, c
     try:
         if not path:
             raise OSError("Artifact missing")
-        md5v, sha256v, _ = await asyncio.to_thread(_compute_decrypted_artifact_hashes, path)
+        md5v, sha256v, firmware_check = await asyncio.to_thread(
+            _submission_artifact_checks, path, repo.name, config.get("start_address"), firmware_policy,
+        )
+    except FirmwarePolicyError as exc:
+        raise HTTPException(status_code=400, detail=f"固件地址检查失败：{exc}") from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail="制品校验值计算失败，请检查文件或重新下载") from exc
     finally:
@@ -2640,7 +2664,7 @@ async def _submission_checks(db: Session, task: BurningTask, repo: Repository, c
     mismatch = bool(task.version_check and not baseline.matches(current_version, md5v, sha256v))
     return {"baseline_id": baseline.task_id, "baseline": baseline.checksum, "md5": md5v, "sha256": sha256v,
             "history_version": baseline.version, "current_version": current_version,
-            "integrity_passed": integrity_passed, "version_mismatch": mismatch}
+            "integrity_passed": integrity_passed, "version_mismatch": mismatch, "firmware_check": firmware_check}
 
 
 def _validate_submit_stage_consistency_override(task: BurningTask, config: dict, checks: dict,
@@ -3641,55 +3665,6 @@ async def test_os_connection(
             ),
         },
     }
-
-
-def _split_association_tokens(value: Optional[str]) -> list[str]:
-    source = str(value or "").strip()
-    if not source:
-        return []
-    normalized = source
-    for separator in ["，", ";", "/", "|"]:
-        normalized = normalized.replace(separator, ",")
-    return [_normalize_association_value(item) for item in normalized.split(",") if _normalize_association_value(item)]
-
-
-def _normalize_association_value(value: Optional[str]) -> str:
-    return (
-        str(value or "")
-        .strip()
-        .lower()
-        .replace("_", "")
-        .replace("-", "")
-        .replace(" ", "")
-        .replace("(", "")
-        .replace(")", "")
-        .replace("（", "")
-        .replace("）", "")
-    )
-
-
-def _association_token_matches_candidate(token: str, candidate: str) -> bool:
-    if not token or not candidate:
-        return False
-    if token == candidate:
-        return True
-    if len(token) <= 4 or len(candidate) <= 4:
-        return False
-    return token in candidate or candidate in token
-
-
-def _match_association(association: Optional[str], candidates: list[Optional[str]]) -> bool:
-    tokens = _split_association_tokens(association)
-    if not tokens:
-        return True
-    normalized_candidates = [_normalize_association_value(item) for item in candidates if _normalize_association_value(item)]
-    if not normalized_candidates:
-        return False
-    return any(
-        _association_token_matches_candidate(token, candidate)
-        for token in tokens
-        for candidate in normalized_candidates
-    )
 
 
 def _score_script_match(
@@ -6756,9 +6731,25 @@ async def simulate_burning_process(
     from backend.utils.db import SessionLocal
     db = SessionLocal()
     task: Optional[BurningTask] = None
+    execution_monitor: Optional[ExecutionMonitor] = None
+    execution_trace: Optional[dict] = None
     work_copy_path: Optional[str] = None
     finalized = False
     token_context = CURRENT_TASK_RUN_TOKEN.set(run_token)
+
+    def archive_execution_trace() -> None:
+        nonlocal execution_trace
+        if task is None or execution_monitor is None or execution_trace is not None:
+            return
+        trace_outcome = {
+            int(TaskStatus.SUCCESS): "success", int(TaskStatus.TERMINATED): "terminated",
+        }.get(int(task.status or 0), "failed")
+        execution_trace = build_task_trace(execution_monitor.events, outcome=trace_outcome)
+        if execution_trace is not None:
+            task.report_snapshot_json = json.dumps({
+                **_safe_json_loads(task.report_snapshot_json), "execution_trace": execution_trace,
+            }, ensure_ascii=False)
+
     try:
         if TASK_ACTIVE_RUN_TOKENS.get(task_id) != run_token:
             return
@@ -6767,6 +6758,12 @@ async def simulate_burning_process(
             return
         logger.info("task.process.start | %s", json.dumps({"task_id": task_id, "operator": operator_username}, ensure_ascii=False))
 
+        def persist_phase(event):
+            if TASK_ACTIVE_RUN_TOKENS.get(task_id) == run_token:
+                save_checkpoint(task_id, event)
+
+        execution_monitor = ExecutionMonitor(task.id, checkpoint=persist_phase)
+        execution_monitor.record("runtime_prepare", "running", "准备任务配置与制品工作文件")
         config = _parse_task_config(task)
         task_type = _get_task_type(task, config)
         is_burning_task = task_type == "board"
@@ -6948,13 +6945,10 @@ async def simulate_burning_process(
         execution_plan = build_execution_plan(task, config, repo, burner, resolved_script, used_file_path)
         config = execution_plan.normalized_config
         timeout_seconds_value = execution_plan.timeout_seconds or 120
-        def persist_phase(event):
-            if TASK_ACTIVE_RUN_TOKENS.get(task_id) == run_token:
-                save_checkpoint(task_id, event)
-        execution_monitor = ExecutionMonitor(task.id, checkpoint=persist_phase)
+        execution_monitor.record("runtime_prepare", "success", "任务配置与制品准备完成")
         execution_monitor.record(
             "dispatch",
-            "running",
+            "success",
             "已生成执行计划",
             transport=execution_plan.transport,
             task_type=execution_plan.task_type,
@@ -7046,6 +7040,43 @@ async def simulate_burning_process(
         def _set_task_result(*parts: Optional[str]) -> None:
             task.result = _compose_execution_result(*parts)
 
+        firmware_inspection = None
+        if is_burning_task and product:
+            try:
+                db.refresh(product)
+                firmware_policy = parse_firmware_policy(product.firmware_policy_json)
+                if firmware_policy is not None:
+                    if not used_file_path:
+                        raise FirmwarePolicyError("制品工作文件不存在")
+                    execution_monitor.record("firmware_address", "running", "正在核对固件地址规则")
+                    firmware_inspection = await asyncio.to_thread(
+                        inspect_firmware_file, used_file_path, config.get("start_address"), firmware_policy,
+                    )
+            except (FirmwarePolicyError, OSError) as exc:
+                _ensure_task_not_terminated(db, task.id)
+                reason = str(exc) if isinstance(exc, FirmwarePolicyError) else "无法读取制品工作文件"
+                task.status = int(TaskStatus.FAILED)
+                task.last_error = f"固件地址检查失败：{reason}"
+                execution_monitor.record("firmware_address", "error", task.last_error)
+                _set_task_result()
+                db.commit()
+                finalized = True
+                return
+            if firmware_inspection is not None:
+                _ensure_task_not_terminated(db, task.id)
+                firmware_summary = firmware_inspection.summary()
+                task.report_snapshot_json = json.dumps({
+                    **_safe_json_loads(task.report_snapshot_json), "firmware_check": firmware_summary,
+                }, ensure_ascii=False)
+                execution_monitor.record(
+                    "firmware_address", "success", "固件地址检查通过",
+                    _lines=(
+                        f"固件地址区间数：{firmware_summary['range_count']}",
+                        f"固件写入字节数：{firmware_inspection.programmed_bytes}",
+                        f"板卡规则 SHA-256：{firmware_inspection.policy_sha256}",
+                    ),
+                )
+
         def _append_script_execution_log(attempt_no: int, log_text: Optional[str]) -> None:
             text = str(log_text or "").strip()
             if not text:
@@ -7089,10 +7120,13 @@ async def simulate_burning_process(
                     execution_monitor.record("artifact", "running", "正在计算制品 MD5/SHA256", file=used_file_path)
                     _set_task_result("正在计算制品 MD5/SHA256...")
                     db.commit()
-                    md5v, sha256v = await asyncio.wait_for(
-                        asyncio.to_thread(_compute_hashes, used_file_path),
-                        timeout=min(max(timeout_seconds_value, 30), 120),
-                    )
+                    if firmware_inspection is None:
+                        md5v, sha256v = await asyncio.wait_for(
+                            asyncio.to_thread(_compute_hashes, used_file_path),
+                            timeout=min(max(timeout_seconds_value, 30), 120),
+                        )
+                    else:
+                        md5v, sha256v = firmware_inspection.md5, firmware_inspection.sha256
                     task.current_md5 = md5v
                     task.current_sha256 = sha256v
                     execution_monitor.record(
@@ -7231,6 +7265,7 @@ async def simulate_burning_process(
 
             await asyncio.sleep(2)
             _ensure_task_not_terminated(db, task.id)
+            execution_monitor.record("connection", "success", "连接参数已准备并进入执行准备阶段")
             if is_burning_task:
                 execution_monitor.record("prepare", "running", "正在准备物理烧录脚本", erase_mode=erase_mode or "", interface=interface_type or "", burner=burner_name or "")
                 _set_task_result(
@@ -7355,6 +7390,10 @@ async def simulate_burning_process(
                 script_execution_log = "执行前完整性校验失败：本地制品 MD5/SHA256 与任务期望值不一致，已停止执行烧录脚本。"
                 execution_monitor.record("integrity", "failed", "执行前完整性校验失败，已停止执行脚本")
             
+            entered_execution = not script_failure_reason
+            if entered_execution:
+                execution_monitor.record("execution", "running", "开始执行任务脚本或安装适配器")
+
             if script_failure_reason:
                 pass
             elif is_hybrid_task:
@@ -7582,6 +7621,10 @@ async def simulate_burning_process(
                 config["_write_verify_result"] = verification
                 task.config_json = json.dumps(config, ensure_ascii=False)
             _append_script_execution_log(task.attempt_count, script_execution_log)
+            if entered_execution:
+                execution_monitor.record(
+                    "execution", "success" if script_execution_success else "failed", "脚本或安装适配器返回结果",
+                )
 
             if not script_execution_success:
                 is_success = False
@@ -7597,6 +7640,7 @@ async def simulate_burning_process(
                 success_prefix = execution_success_message(task_type, config.get("_write_verify_result"))
                 execution_monitor.record("task", "success", "任务执行完成", attempt=task.attempt_count)
                 task.result = _compose_execution_result(f"{success_prefix}总耗时 {_task_duration_seconds(task)} 秒。", "\n\n".join(script_execution_logs))
+                archive_execution_trace()
                 db.commit()
                 logger.info(
                     "task.process.success | %s",
@@ -7673,6 +7717,7 @@ async def simulate_burning_process(
         _ensure_task_not_terminated(db, task.id)
         task.status = int(TaskStatus.FAILED)
         task.finished_at = datetime.utcnow()
+        archive_execution_trace()
         db.commit()
         logger.warning(
             "task.process.failed | %s",
@@ -7682,6 +7727,7 @@ async def simulate_burning_process(
     except RuntimeError as exc:
         if str(exc) == "task_terminated" and task:
             _finalize_task_as_terminated(task)
+            archive_execution_trace()
             db.commit()
             finalized = True
         elif str(exc) == "task_stale":
@@ -7708,6 +7754,7 @@ async def simulate_burning_process(
                 task.finished_at = datetime.utcnow()
             if int(task.status or 0) == int(TaskStatus.SUCCESS):
                 task.progress_percent = 100
+            archive_execution_trace()
             db.commit()
             config = parse_json_object(task.config_json) if task.config_json else {}
 
@@ -7760,6 +7807,8 @@ async def simulate_burning_process(
                 "expected_checksum": task.expected_checksum,
                 "current_md5": task.current_md5,
                 "current_sha256": task.current_sha256,
+                "firmware_check": _safe_json_loads(task.report_snapshot_json).get("firmware_check"),
+                "execution_trace": execution_trace,
                 "integrity_passed": task.integrity_passed,
                 "version_check": task.version_check,
                 "history_checksum": task.history_checksum,
@@ -8282,6 +8331,7 @@ def task_to_dict(
         } if creator else None,
         "repository_id": t.repository_id,
         "repository_name": normalize_text(snapshot.get("repository_name", getattr(repo, "name", None))),
+        "firmware_check": snapshot.get("firmware_check"),
         "project_key": getattr(repo, "project_key", None) if repo else None,
         "project_name": normalize_text(
             _resolve_repository_project_name(db, repo, repository_by_project_key)
@@ -8689,6 +8739,60 @@ def _prepare_submission_config(db: Session, task: BurningTask, current_user: Use
     return selected_repo, selected_burner, config
 
 
+@router.post("/plan-preview", response_model=Response)
+def preview_task_plan(
+    task_data: TaskCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _: None = Depends(require_permission("burning:add")),
+):
+    task = BurningTask(**task_data.model_dump(exclude={"auto_execute", "override_token", "project_key"}))
+    repo, burner, config = _prepare_submission_config(db, task, current_user, task_data.project_key)
+    script_id = task.script_id or _safe_int(config.get("script_id"), default=0)
+    script = db.get(Script, script_id) if script_id else None
+    product = db.get(Product, task.product_id) if task.product_id else None
+    config = resolve_execution_plan_config(config, burner, script, repo.name)
+    task_type = _get_task_type(task, config)
+    source = str(config.get("install_source") or "").strip().lower()
+    if source not in {"", "local", "server", "codearts"}:
+        raise HTTPException(status_code=400, detail="不支持的制品来源")
+    detail = _safe_json_loads(repo.file_detail_json)
+    location = _get_repository_location_state(repo, detail)
+    availability = ArtifactAvailability(
+        local=bool(_resolve_existing_local_repository_artifact_path(repo)),
+        server=bool(location.get("server_exists") and location.get("server_path")),
+        codearts=bool(location.get("remote_downloadable")),
+    )
+    version_enabled = bool(config.get("version_check", task.version_check))
+    try:
+        firmware_policy = parse_firmware_policy(getattr(product, "firmware_policy_json", None)) if task_type == "board" else None
+    except FirmwarePolicyError as exc:
+        raise HTTPException(status_code=400, detail=f"板卡固件地址规则不可用：{exc}") from exc
+    transport = determine_execution_transport(task_type, burner, config)
+    plan = PlanMetadata(
+        task_type=task_type,
+        transport=installation_transport(task_type, transport, str(config.get("os_type") or "").strip().lower()),
+        source=cast(Source, source or "auto"),
+        availability=availability,
+        storage_mode=_resolve_artifact_storage_mode(source, getattr(burner, "host_type", None), getattr(burner, "agent_url", None)),
+        retain_artifact=bool(config.get("keep_local", task.keep_local)),
+        verify_integrity=bool(config.get("integrity", task.integrity)),
+        verify_version=version_enabled,
+        write_verify=bool(config.get("write_verify")),
+        baseline_available=version_enabled and _repository_baseline(db, repo).available,
+        firmware_policy=firmware_policy is not None,
+        timeout_seconds=get_task_timeout_seconds(config, default=120),
+        retries=_safe_int(config.get("retries"), default=0),
+    )
+    return {"code": 0, "message": "success", "data": {
+        **describe_task_plan(plan),
+        "artifact": {"name": repo.name, "version": _get_repository_version_text(repo)},
+        "board_name": getattr(product, "name", None),
+        "burner_name": getattr(burner, "name", None),
+        "script_name": getattr(script, "name", None),
+    }}
+
+
 @router.post("/preflight", response_model=Response)
 async def preflight_task(task_data: TaskCreate, db: Session = Depends(get_db),
                          current_user: User = Depends(get_current_user),
@@ -8948,7 +9052,10 @@ async def get_task(
     return {
         "code": 0,
         "message": "success",
-        "data": task_to_dict(db, task)
+        "data": {
+            **task_to_dict(db, task),
+            "execution_trace": _safe_json_loads(task.report_snapshot_json).get("execution_trace"),
+        },
     }
 
 
@@ -8970,6 +9077,7 @@ async def get_task_status(
             "status": task.status,
             "status_text": _resolve_task_status_text(getattr(task, "status", None)),
             "progress_percent": getattr(task, "progress_percent", None),
+            "firmware_check": _safe_json_loads(task.report_snapshot_json).get("firmware_check"),
             "result": task.result,
             "last_error": task.last_error,
             "attempt_count": getattr(task, "attempt_count", None),
@@ -9026,11 +9134,14 @@ async def stream_task_events(
                 if not task:
                     yield json.dumps({"code": 404, "message": "任务不存在"}, ensure_ascii=False) + "\n"
                     return
+                snapshot = _safe_json_loads(task.report_snapshot_json)
                 payload = {
                     "id": task.id,
                     "status": task.status,
                     "status_text": _resolve_task_status_text(getattr(task, "status", None)),
                     "progress_percent": getattr(task, "progress_percent", None),
+                    "firmware_check": snapshot.get("firmware_check"),
+                    "execution_trace": snapshot.get("execution_trace"),
                     "result": task.result,
                     "last_error": task.last_error,
                     "attempt_count": getattr(task, "attempt_count", None),

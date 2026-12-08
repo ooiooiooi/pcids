@@ -44,6 +44,7 @@ const PRODUCT_FIELD_LABELS: Record<string, string> = {
   interface: '通信接口',
   config_description: '配置说明',
   usage_description: '使用说明',
+  firmware_policy_json: '固件地址规则',
   board_image: '板卡图片',
 }
 
@@ -170,6 +171,7 @@ const Product: React.FC = () => {
         interface: values.interface?.length ? JSON.stringify(values.interface) : undefined,
         config_description: values.config_description || undefined,
         usage_description: values.usage_description || undefined,
+        firmware_policy_json: String(values.firmware_policy_json || '').trim() || null,
         board_image: values.board_image,
       }
       await productApi.create(payload)
@@ -204,6 +206,7 @@ const Product: React.FC = () => {
         interface: values.interface?.length ? JSON.stringify(values.interface) : undefined,
         config_description: values.config_description || undefined,
         usage_description: values.usage_description || undefined,
+        firmware_policy_json: String(values.firmware_policy_json || '').trim() || null,
         board_image: values.board_image || undefined,
       }
       await productApi.update(editingProduct.id, payload)
@@ -325,6 +328,7 @@ const Product: React.FC = () => {
                   interface: parseMultiValue(record.interface),
                   config_description: record.config_description,
                   usage_description: record.usage_description,
+                  firmware_policy_json: record.firmware_policy_json || '',
                   board_image: record.board_image,
                 })
                 setEditImageUrl(resolveMediaUrl(record.board_image))
@@ -407,6 +411,21 @@ const Product: React.FC = () => {
 
       <ProductFormField label="使用说明" name="usage_description" form={form}>
         <Input.TextArea name="usage_description" autoComplete="off" placeholder="请输入内容" autoSize={{ minRows: 3, maxRows: 3 }} />
+      </ProductFormField>
+
+      <ProductFormField
+        label="固件地址规则"
+        name="firmware_policy_json"
+        form={form}
+        help="填写后检查固件中的写入地址，结束地址不含在区间内。擦除范围由烧录脚本和设备决定。留空关闭地址检查。"
+      >
+        <Input.TextArea
+          name="firmware_policy_json"
+          spellCheck={false}
+          maxLength={8192}
+          placeholder={'{\n  "allowed": [{"start": "0x08000000", "end": "0x08020000"}],\n  "reserved": [],\n  "alignment": 4,\n  "max_program_bytes": 131072\n}'}
+          autoSize={{ minRows: 3, maxRows: 8 }}
+        />
       </ProductFormField>
 
       <ProductFormField

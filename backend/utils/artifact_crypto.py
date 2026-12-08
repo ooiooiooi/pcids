@@ -288,6 +288,17 @@ def iter_decrypted_artifact(file_path: str, *, chunk_size: int = DEFAULT_CHUNK_S
         raise ArtifactDecryptionError(f"解密制品文件失败: {str(exc)}") from exc
 
 
+def compute_decrypted_artifact_hashes(file_path: str) -> tuple[str, str, int]:
+    md5 = hashlib.md5()
+    sha256 = hashlib.sha256()
+    size = 0
+    for chunk in iter_decrypted_artifact(file_path):
+        md5.update(chunk)
+        sha256.update(chunk)
+        size += len(chunk)
+    return md5.hexdigest(), sha256.hexdigest(), size
+
+
 def decrypt_artifact_to_path(file_path: str, destination_path: str) -> str:
     destination = Path(destination_path).expanduser().resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)

@@ -9,6 +9,7 @@ import { ActionButtonGroup, ActionLinkButton, PagePrimaryButton } from '../../co
 import UserIdentity from '../../components/UserIdentity'
 import ActionConfirm from '../../components/ActionConfirm'
 import EllipsisText from '../../components/EllipsisText'
+import BindingReviewDialog from './BindingReviewDialog'
 
 const NONE_ASSOCIATED_IDE_VALUE = '__NONE_ASSOCIATED_IDE__'
 
@@ -230,13 +231,15 @@ const Script: React.FC = () => {
     keyword: '',
     script_type: undefined as string | undefined,
     script_source: undefined as string | undefined,
+    chip_type: undefined as string | undefined,
+    associated_burner: undefined as string | undefined,
     task_type: undefined as string | undefined,
     sort_field: 'updated_at',
     sort_order: 'desc',
   })
   const [searchKeyword, setSearchKeyword] = useState('')
-  const [filterChipType, setFilterChipType] = useState<string | undefined>()
-  const [filterBurner, setFilterBurner] = useState<string | undefined>()
+  const latestParams = useRef(params)
+  const listRequest = useRef(0)
   const [form] = Form.useForm()
   const [contentForm] = Form.useForm()
   const [contentEditingId, setContentEditingId] = useState<number | null>(null)
@@ -252,6 +255,7 @@ const Script: React.FC = () => {
   const [contentModalReadOnly, setContentModalReadOnly] = useState(false)
   const [deletingScriptId, setDeletingScriptId] = useState<number | null>(null)
   const [ideOptions, setIdeOptions] = useState<string[]>([])
+  const [reviewScriptIds, setReviewScriptIds] = useState<number[] | null>(null)
   const canViewScript = hasPermission('script:view')
   const canEditScript = hasPermission('script:edit')
   const ideSelectOptions = useMemo(() => ([
@@ -262,29 +266,14 @@ const Script: React.FC = () => {
   const [products, setProducts] = useState<any[]>([])
   const [burners, setBurners] = useState<any[]>([])
   const associatedBurnerOptions = buildAssociatedBurnerOptions(burners)
-  const productChipMap = useMemo(() => {
-    return products.reduce((acc, product) => {
-      if (product?.name) {
-        acc[product.name] = product?.chip_type || ''
-      }
-      return acc
-    }, {} as Record<string, string>)
-  }, [products])
   const chipTypeOptions = useMemo(() => {
     return Array.from(new Set(products.map((item) => String(item?.chip_type || '').trim()).filter(Boolean)))
       .map((chipType) => ({ value: chipType, label: chipType }))
   }, [products])
-  const filteredScripts = useMemo(() => {
-    return dataSource.filter((item) => {
-      const matchesChip = !filterChipType || productChipMap[String(item?.associated_board || '')] === filterChipType
-      const matchesBurner = !filterBurner || String(item?.associated_burner || '') === filterBurner
-      return matchesChip && matchesBurner
-    })
-  }, [dataSource, filterChipType, filterBurner, productChipMap])
-  const displayTotal = filterChipType || filterBurner ? filteredScripts.length : total
-
   useEffect(() => {
-    fetchScripts()
+    latestParams.current = params
+    void fetchScripts()
+    return () => { listRequest.current += 1 }
   }, [params])
 
   useEffect(() => {
@@ -326,17 +315,18 @@ const Script: React.FC = () => {
   }
 
   const fetchScripts = async () => {
+    const requestId = ++listRequest.current
     setLoading(true)
     try {
-      const res: any = await scriptApi.getList(params)
-      if (res.code === 0) {
+      const res: any = await scriptApi.getList(latestParams.current)
+      if (requestId === listRequest.current && res.code === 0) {
         setDataSource(res.data || [])
         setTotal(res.total || 0)
       }
     } catch {
       // error handled by interceptor
     } finally {
-      setLoading(false)
+      if (requestId === listRequest.current) setLoading(false)
     }
   }
 
@@ -752,10 +742,11 @@ const Script: React.FC = () => {
     {
       title: '操作',
       key: 'action',
-      width: 176,
+      width: 214,
       fixed: 'right' as const,
       render: (_: any, record: any) => (
         <ActionButtonGroup compact>
+          {canViewScript && <ActionLinkButton onClick={() => setReviewScriptIds([Number(record.id)])}>复核</ActionLinkButton>}
           {!record.is_system ? (
             <>
               <Permission code="script:edit">
@@ -801,27 +792,47 @@ const Script: React.FC = () => {
           <h1>脚本管理</h1>
           <p className="client-page-subtitle">维护烧录脚本、适配板卡关系与执行参数</p>
         </div>
-        <Permission code="script:add">
-          <PagePrimaryButton icon={<PlusOutlined />} onClick={() => {
-            setIsModalOpen(true)
-            form.setFieldsValue({ associated_ide: NONE_ASSOCIATED_IDE_VALUE })
-          }}>
-            新增脚本
-          </PagePrimaryButton>
-        </Permission>
+        <Space>
+          {canViewScript && (
+            <Button disabled={!dataSource.length || loading} onClick={() => setReviewScriptIds(dataSource.map(row => Number(row.id)))}>
+              复核本页
+            </Button>
+          )}
+          <Permission code="script:add">
+            <PagePrimaryButton icon={<PlusOutlined />} onClick={() => {
+              setIsModalOpen(true)
+              form.setFieldsValue({ associated_ide: NONE_ASSOCIATED_IDE_VALUE })
+            }}>
+              新增脚本
+            </PagePrimaryButton>
+          </Permission>
+        </Space>
       </div>
 
       <div className="script-filter-bar" style={{ display: 'flex', gap: 16, alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+        <Select
+          aria-label="脚本来源"
+          className="rounded-select"
+          style={{ width: 140 }}
+          value={params.script_source ?? 'all'}
+          options={[
+            { value: 'all', label: '全部来源' },
+            { value: 'system', label: '内置脚本' },
+            { value: 'custom', label: '自定义脚本' },
+          ]}
+          onChange={(value) => setParams((prev) => ({
+            ...prev, page: 1, script_source: value === 'all' ? undefined : value,
+          }))}
+        />
         <Select
           className="rounded-select"
           placeholder="全部芯片类型"
           style={{ width: 166 }}
           allowClear
-          value={filterChipType}
+          value={params.chip_type}
           options={chipTypeOptions}
           onChange={(val) => {
-            setFilterChipType(val)
-            setParams((prev) => ({ ...prev, page: 1 }))
+            setParams((prev) => ({ ...prev, page: 1, chip_type: val }))
           }}
         />
         <Select
@@ -829,11 +840,10 @@ const Script: React.FC = () => {
           placeholder="全部设备型号"
           style={{ width: 154 }}
           allowClear
-          value={filterBurner}
+          value={params.associated_burner}
           options={associatedBurnerOptions}
           onChange={(val) => {
-            setFilterBurner(val)
-            setParams((prev) => ({ ...prev, page: 1 }))
+            setParams((prev) => ({ ...prev, page: 1, associated_burner: val }))
           }}
         />
         <Input
@@ -854,7 +864,7 @@ const Script: React.FC = () => {
       <div style={{ background: '#fff', borderRadius: 8 }}>
         <Table
           columns={columns}
-          dataSource={filteredScripts}
+          dataSource={dataSource}
           rowKey="id"
           loading={loading}
           scroll={{ x: 'max-content' }}
@@ -868,7 +878,7 @@ const Script: React.FC = () => {
             })
           }}
           pagination={{
-            total: displayTotal,
+            total,
             pageSize: params.page_size,
             current: params.page,
             showSizeChanger: false,
@@ -883,6 +893,7 @@ const Script: React.FC = () => {
         />
       </div>
 
+      {reviewScriptIds && <BindingReviewDialog scriptIds={reviewScriptIds} onClose={() => setReviewScriptIds(null)} />}
       <Modal
         title="新增脚本"
         className="pcids-modal pcids-modal--form device-form-modal script-form-modal script-form-modal--create"

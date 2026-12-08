@@ -3,19 +3,31 @@ from __future__ import annotations
 """
 脚本管理路由
 """
-from typing import Optional
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field, conint
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.utils.db import get_db, ensure_schema
 from backend.models.user import User
 from backend.models.script import Script
+from backend.models.product import Product
+from backend.models.burner import Burner
 from backend.models.task import BurningTask
 from backend.schemas import ScriptCreate, ScriptUpdate, Response, PaginatedResponse
 from backend.routers.auth import get_current_user
 from backend.utils.datetime_utils import database_time_to_local
 from backend.utils.permission import require_catalog_permission, require_permission
 from backend.utils.script_binding import validate_script_binding_payload
+from backend.utils.script_binding_review import (
+    BurnerReviewEntry,
+    ScriptReviewCatalog,
+    ScriptReviewInput,
+    inspect_saved_script,
+    summarize_script_reviews,
+)
+from backend.utils.meta_catalog import list_meta_ides
 from backend.utils.user_identity import user_identity
 
 router = APIRouter()
@@ -26,6 +38,11 @@ import time
 import os
 import shutil
 import sys
+
+
+class ScriptBindingReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    script_ids: List[conint(strict=True, gt=0, le=2**63 - 1)] = Field(min_length=1, max_length=100)
 
 
 def _normalize_script_type(script_type: Optional[str]) -> str:
@@ -248,6 +265,8 @@ async def get_scripts(
     db: Session = Depends(get_db),
     _current_user: User = Depends(get_current_user),
     catalog: Optional[str] = None,
+    chip_type: Optional[str] = None,
+    associated_burner: Optional[str] = None,
     _: None = Depends(require_catalog_permission("script:view")),
 ):
     """获取脚本列表"""
@@ -265,6 +284,17 @@ async def get_scripts(
         query = query.filter((Script.is_system == 0) | (Script.is_system.is_(None)))
     if task_type:
         query = query.filter(Script.task_type == task_type)
+    if chip_type:
+        # Match complete board names from the script's comma-separated associations.
+        board_names = func.trim(func.coalesce(Script.associated_board, ""))
+        board_names = func.replace(func.replace(board_names, ", ", ","), " ,", ",")
+        matches_chip = db.query(Product.id).filter(
+            Product.chip_type == chip_type,
+            func.instr("," + board_names + ",", "," + Product.name + ",") > 0,
+        ).exists()
+        query = query.filter(matches_chip)
+    if associated_burner:
+        query = query.filter(Script.associated_burner == associated_burner)
 
     total = query.count()
     
@@ -274,7 +304,7 @@ async def get_scripts(
     else:
         query = query.order_by(Script.updated_at.desc())
         
-    scripts = query.offset((page - 1) * page_size).limit(page_size).all()
+    scripts = query.order_by(Script.id.asc()).offset((page - 1) * page_size).limit(page_size).all()
     names = {s.modified_by for s in scripts if s.modified_by and not catalog}
     modifiers = {u.username: user_identity(u) for u in db.query(User).filter(User.username.in_(names)).all()} if names else {}
 
@@ -290,6 +320,57 @@ async def get_scripts(
         "page": page,
         "page_size": page_size,
     }
+
+
+def _script_review_catalog(db: Session, user: User) -> ScriptReviewCatalog:
+    permissions = set(user.get_permissions())
+    boards = None
+    burners = None
+    if permissions.intersection({"all", "product:view", "burning:add"}):
+        boards = tuple(tuple(row) for row in db.query(Product.name, Product.chip_model, Product.chip_type))
+    if permissions.intersection({"all", "burner:view", "burning:add"}):
+        burners = tuple(
+            BurnerReviewEntry((name, kind, serial, port), enabled is None or bool(enabled))
+            for name, kind, serial, port, enabled in db.query(Burner.name, Burner.type, Burner.sn, Burner.port, Burner.is_enabled)
+        )
+    ides = frozenset(str(item["name"]).strip().casefold() for item in list_meta_ides(db))
+    return ScriptReviewCatalog(boards, burners, ides)
+
+
+def _script_for_review(script: Script) -> ScriptReviewInput:
+    return ScriptReviewInput(
+        id=script.id,
+        name=script.name,
+        language=_normalize_script_type(script.type),
+        content=str(script.content or ""),
+        task_type=str(script.task_type or "board").strip().lower() or "board",
+        is_system=bool(script.is_system),
+        status=int(script.status or 0),
+        associated_board=script.associated_board,
+        associated_burner=script.associated_burner,
+        ide=script.associated_ide or script.ide_name,
+        default_config=script.default_config_json,
+    )
+
+
+@router.post("/binding-review", response_model=Response)
+def review_script_bindings(
+    data: ScriptBindingReviewRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _: None = Depends(require_permission("script:view")),
+):
+    ensure_schema()
+    script_ids = tuple(dict.fromkeys(data.script_ids))
+    scripts = {script.id: script for script in db.query(Script).filter(Script.id.in_(script_ids))}
+    catalog = _script_review_catalog(db, current_user)
+    results = [inspect_saved_script(_script_for_review(scripts[script_id]), catalog) for script_id in script_ids if script_id in scripts]
+    return {"code": 0, "message": "success", "data": {
+        "checks": {"board_catalog": catalog.boards is not None, "burner_catalog": catalog.burners is not None},
+        "summary": summarize_script_reviews(results),
+        "results": results,
+        "missing_ids": [script_id for script_id in script_ids if script_id not in scripts],
+    }}
 
 
 @router.get("/{script_id}", response_model=Response)

@@ -114,6 +114,7 @@ class ProductBase(BaseModel):
     interface: Optional[str] = None
     config_description: Optional[str] = None
     usage_description: Optional[str] = None
+    firmware_policy_json: Optional[str] = None
     board_image: Optional[str] = None
     created_by: Optional[str] = None
     modified_by: Optional[str] = None
@@ -131,6 +132,7 @@ class ProductCreate(BaseModel):
     interface: Optional[str] = None
     config_description: Optional[str] = None
     usage_description: Optional[str] = None
+    firmware_policy_json: Optional[str] = None
     board_image: Optional[str] = None
 
 
@@ -146,6 +148,7 @@ class ProductUpdate(BaseModel):
     interface: Optional[str] = None
     config_description: Optional[str] = None
     usage_description: Optional[str] = None
+    firmware_policy_json: Optional[str] = None
     board_image: Optional[str] = None
 
 

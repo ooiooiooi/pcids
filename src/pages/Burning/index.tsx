@@ -4,7 +4,7 @@ import { Table, Button, Space, Modal, App as AntdApp, Tag, Select, Input, InputN
 import { PlusOutlined, SearchOutlined, DesktopOutlined, AppstoreOutlined, MinusOutlined, SyncOutlined, LinkOutlined, QuestionCircleOutlined, CopyOutlined } from '@ant-design/icons'
 import { Fragment, useState, useEffect, useMemo, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { taskApi, productApi, burnerApi, scriptApi, repositoryApi, metaApi } from '../../services/api'
+import { taskApi, productApi, burnerApi, scriptApi, repositoryApi, metaApi, type TaskPlanPreview } from '../../services/api'
 import { Permission, usePermission } from '../../hooks'
 import { renderListPaginationTotal } from '../../utils/pagination'
 import { formatDateTime, parseServerDateTime } from '../../utils/dateTime'
@@ -12,6 +12,8 @@ import { resolveMediaUrl } from '../../utils/mediaUrl'
 import { API_BASE_URL } from '../../services/backendRuntime'
 import { getRepositoryProjectContext, REPOSITORY_PROJECT_CONTEXT_EVENT } from '../../utils/repositoryProjectContext'
 import BoardDetailPanel from '../../components/BoardDetailPanel'
+import TaskExecutionTrace from '../../components/TaskExecutionTrace'
+import TaskPlanPreviewDialog from './TaskPlanPreviewDialog'
 import { ActionButtonGroup, ActionLinkButton, PagePrimaryButton, PageSecondaryButton } from '../../components/ActionButton'
 import { buildScriptSelectParameterDescriptors, filterExecutionOptionsForScript, getCompatibleBoardScripts, getSupportedScriptConfigFields, hasConfiguredAssociation, isFieldVisibleForOperation, matchAssociation, resolveScriptConfigDisplayText } from './scriptLinkage'
 import UserIdentity from '../../components/UserIdentity'
@@ -564,6 +566,9 @@ const Burning: React.FC = () => {
   const [hybridConnectionPassed, setHybridConnectionPassed] = useState(false)
   const [wizardSubmitLoading, setWizardSubmitLoading] = useState(false)
   const wizardSubmitInFlight = useRef(false)
+  const [wizardPreviewLoading, setWizardPreviewLoading] = useState(false)
+  const [planPreview, setPlanPreview] = useState<TaskPlanPreview | null>(null)
+  const planPreviewRequest = useRef<AbortController | null>(null)
   const executingTaskIds = useRef(new Set<number>())
   const [versionMismatchDialog, setVersionMismatchDialog] = useState<{
     repositoryName: string
@@ -2355,36 +2360,39 @@ const Burning: React.FC = () => {
     scanBurnerOnlineStatus(visibleBurners)
   }, [isWizardOpen, platform, currentStep, recommendedBurnerIdsKey])
 
-  const handleWizardFinish = async () => {
+  const handleWizardFinish = async (mode: 'submit' | 'preview') => {
     if (wizardSubmitInFlight.current) return
+    const previewOnly = mode === 'preview'
     wizardSubmitInFlight.current = true
-    setWizardSubmitLoading(true)
+    if (previewOnly) setWizardPreviewLoading(true)
+    else setWizardSubmitLoading(true)
+    let previewRequest: AbortController | undefined
     try {
       if (!selectedRepository) {
         message.warning('请选择可执行文件')
         return
       }
-      if (!hasRepositoryVersion(selectedRepository)) {
+      if (!previewOnly && !hasRepositoryVersion(selectedRepository)) {
         message.warning('当前制品仓库记录未维护版本号，请先补齐版本后再创建任务')
         return
       }
-      if (platform === 'board' && !validateBoardConfig()) {
+      if (!previewOnly && platform === 'board' && !validateBoardConfig()) {
         return
       }
-      if (platform === 'os' && !validateOsConfig()) {
+      if (!previewOnly && platform === 'os' && !validateOsConfig()) {
         return
       }
-      if (platform === 'hybrid' && !validateHybridConfig()) {
+      if (!previewOnly && platform === 'hybrid' && !validateHybridConfig()) {
         return
       }
-      const freshRepository = await refreshSelectedRepositoryForSubmit()
+      const freshRepository = previewOnly ? selectedRepository : await refreshSelectedRepositoryForSubmit()
       const freshLocationState = getRepositoryLocationState(freshRepository)
       const currentInstallSource = String(wizardData.installSource || effectiveInstallSource || 'codearts').trim()
-      if (currentInstallSource === 'local' && !freshLocationState.localExists) {
+      if (!previewOnly && currentInstallSource === 'local' && !freshLocationState.localExists) {
         message.warning('当前本地离线文件已不存在，请重新下载后再创建任务')
         return
       }
-      if (currentInstallSource === 'server' && !freshLocationState.serverExists) {
+      if (!previewOnly && currentInstallSource === 'server' && !freshLocationState.serverExists) {
         message.warning('当前服务器副本已不存在，请重新下载到服务器后再创建任务')
         return
       }
@@ -2397,7 +2405,6 @@ const Burning: React.FC = () => {
       )
       const includeBoardConfigKey = (configKey: string) =>
         platform === 'board' || platform === 'hybrid' ? activeBoardConfigKeys.has(configKey) : false
-      setWizardSubmitLoading(true)
       const configPayload = {
         task_type: platform,
         platform,
@@ -2497,7 +2504,16 @@ const Burning: React.FC = () => {
         version_check: configPayload.version_check ? 1 : 0,
         history_checksum: configPayload.history_checksum,
         // 创建成功后由后端直接推上执行轨道，不会再额外生成新任务
-        auto_execute: true,
+        auto_execute: !previewOnly,
+      }
+      if (previewOnly) {
+        previewRequest = new AbortController()
+        planPreviewRequest.current = previewRequest
+        const result = await taskApi.previewPlan(submission, previewRequest.signal)
+        if (previewRequest.signal.aborted || getRepositoryProjectContext().projectKey !== submission.project_key) return
+        if (result.code !== 0 || !result.data) throw new Error('未取得执行计划')
+        setPlanPreview(result.data)
+        return
       }
       const preflightRes: any = await taskApi.preflight(submission)
       const checks = preflightRes?.data
@@ -2538,11 +2554,18 @@ const Burning: React.FC = () => {
       setIsWizardOpen(false)
       await fetchTasks(true)
     } catch (e: any) {
-      const errorText = getBurningRequestErrorMessage(e, '创建失败，请检查上方必填项和设备配置')
-      message.error(errorText)
+      if (!previewRequest?.signal.aborted) {
+        const fallback = previewOnly ? '无法预览，请检查任务必填项和资源配置' : '创建失败，请检查上方必填项和设备配置'
+        message.error(getBurningRequestErrorMessage(e, fallback))
+      }
     } finally {
       wizardSubmitInFlight.current = false
-      setWizardSubmitLoading(false)
+      if (previewOnly) {
+        if (planPreviewRequest.current === previewRequest) planPreviewRequest.current = null
+        setWizardPreviewLoading(false)
+      } else {
+        setWizardSubmitLoading(false)
+      }
     }
   }
 
@@ -3067,6 +3090,22 @@ const Burning: React.FC = () => {
       </ActionConfirmDialog>
   )
 
+  useEffect(() => {
+    setPlanPreview(null)
+    return () => planPreviewRequest.current?.abort()
+  }, [isWizardOpen, currentProject.projectKey])
+
+  const wizardSubmitActions = (
+    <Space wrap>
+      <PageSecondaryButton loading={wizardPreviewLoading} disabled={wizardSubmitLoading} onClick={() => void handleWizardFinish('preview')}>
+        预览执行计划
+      </PageSecondaryButton>
+      <PagePrimaryButton loading={wizardSubmitLoading} disabled={wizardPreviewLoading} onClick={() => void handleWizardFinish('submit')}>
+        完成
+      </PagePrimaryButton>
+    </Space>
+  )
+
   if (!isWizardOpen && location.state?.openWizard) {
     return <PageLoading label="正在打开安装向导…" />
   }
@@ -3538,7 +3577,7 @@ const Burning: React.FC = () => {
             </Row>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 40 }}>
               <PageSecondaryButton onClick={handlePrev}>&lt; 上一步</PageSecondaryButton>
-              <PagePrimaryButton loading={wizardSubmitLoading} onClick={handleWizardFinish}>完成</PagePrimaryButton>
+              {wizardSubmitActions}
             </div>
           </div>
         )}
@@ -3733,7 +3772,7 @@ const Burning: React.FC = () => {
             </Row>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 40 }}>
               <PageSecondaryButton onClick={handlePrev}>&lt; 上一步</PageSecondaryButton>
-              <PagePrimaryButton loading={wizardSubmitLoading} onClick={handleWizardFinish}>完成</PagePrimaryButton>
+              {wizardSubmitActions}
             </div>
           </div>
         )}
@@ -3906,10 +3945,11 @@ const Burning: React.FC = () => {
             </Row>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 40 }}>
               <Button onClick={handlePrev}>&lt; 上一步</Button>
-              <PagePrimaryButton loading={wizardSubmitLoading} onClick={handleWizardFinish}>完成</PagePrimaryButton>
+              {wizardSubmitActions}
             </div>
           </div>
         )}
+        <TaskPlanPreviewDialog plan={planPreview} onClose={() => setPlanPreview(null)} />
         {versionMismatchConfirmation}
       </div>
     )
@@ -4095,6 +4135,11 @@ const Burning: React.FC = () => {
                       </div>
                     </div>
 
+                    <TaskExecutionTrace
+                      key={detailTask.id}
+                      value={detailTask.execution_trace}
+                      taskName={String(detailTask.task_no || detailTask.id)}
+                    />
                     <div style={{ ...detailSectionTitleStyle, marginTop: 24, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                       <span>执行日志</span>
                       <Button
@@ -4191,6 +4236,20 @@ const Burning: React.FC = () => {
                         <div style={{ gridColumn: '1 / -1' }}>
                           <div style={detailFieldLabelStyle}>SHA256</div>
                           {renderDetailBlockValue(detailTask.current_sha256)}
+                        </div>
+                      ) : null}
+                      {detailTask.firmware_check ? (
+                        <div style={{ gridColumn: '1 / -1' }}>
+                          <div style={detailFieldLabelStyle}>固件地址检查</div>
+                          {renderDetailBlockValue(
+                            `${detailTask.firmware_check.range_count} 个区间，写入 ${detailTask.firmware_check.programmed_bytes} 字节`,
+                          )}
+                          <div style={detailFieldLabelStyle}>已检查地址跨度</div>
+                          {renderDetailBlockValue(
+                            `${detailTask.firmware_check.first_address} 至 ${detailTask.firmware_check.end_exclusive}（不含结束地址）`,
+                          )}
+                          <div style={detailFieldLabelStyle}>地址规则 SHA-256</div>
+                          {renderDetailBlockValue(detailTask.firmware_check.policy_sha256)}
                         </div>
                       ) : null}
                     </div>

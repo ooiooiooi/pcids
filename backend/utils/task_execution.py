@@ -139,6 +139,7 @@ class ExecutionEvent:
     message: str
     details: dict[str, Any] = field(default_factory=dict)
     ts_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+    monotonic_ns: int = field(default_factory=time.monotonic_ns)
 
 
 @dataclass
@@ -866,14 +867,12 @@ def determine_execution_transport(task_type: str, burner: Optional[Burner], conf
     return "local"
 
 
-def build_execution_plan(
-    task: BurningTask,
+def resolve_execution_plan_config(
     config: dict[str, Any],
-    repo: Optional[Repository],
     burner: Optional[Burner],
     script: Optional[Script],
-    used_file_path: Optional[str],
-) -> ExecutionPlan:
+    artifact_name: Optional[str],
+) -> dict[str, Any]:
     normalized_config = normalize_execution_config(config, script)
     script_name = str(getattr(script, "name", None) or "").strip().lower()
     if script_name == "al321_fpga_mcu_flash" and _is_al321_flash_operation(
@@ -889,9 +888,21 @@ def build_execution_plan(
         normalized_config,
         script,
         burner,
-        artifact_name=used_file_path,
+        artifact_name=artifact_name,
     )
     _validate_al321_flash_runtime_requirements(normalized_config, script, burner)
+    return normalized_config
+
+
+def build_execution_plan(
+    task: BurningTask,
+    config: dict[str, Any],
+    repo: Optional[Repository],
+    burner: Optional[Burner],
+    script: Optional[Script],
+    used_file_path: Optional[str],
+) -> ExecutionPlan:
+    normalized_config = resolve_execution_plan_config(config, burner, script, used_file_path)
     runtime_env = build_runtime_env(task, normalized_config, repo, burner, script, used_file_path)
     # 工具包可在服务启动后迁入项目目录；任务执行前必须重新发现一次。
     runtime_env.update(refresh_bundled_tools())

@@ -22,6 +22,7 @@ from backend.routers.auth import get_current_user
 from backend.utils.datetime_utils import database_time_to_local
 from backend.utils.permission import require_catalog_permission, require_permission
 from backend.utils.app_paths import get_product_upload_root
+from backend.utils.firmware_policy import FirmwarePolicyError, parse_firmware_policy
 
 router = APIRouter()
 
@@ -73,6 +74,14 @@ def _storage_image_url(value: Optional[str]) -> Optional[str]:
 def _get_chip_type_prefix(chip_type: Optional[str]) -> str:
     normalized = re.sub(r"[^A-Za-z0-9]+", "", str(chip_type or "").upper())
     return (normalized[:4] or "BOARD")
+
+
+def _canonical_firmware_policy(value: Optional[str]) -> Optional[str]:
+    try:
+        policy = parse_firmware_policy(value)
+    except FirmwarePolicyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return policy.serialize() if policy is not None else None
 
 
 def _generate_product_serial_number(db: Session, chip_type: Optional[str]) -> str:
@@ -192,6 +201,7 @@ def get_products(
             "serial_number": p.serial_number, "voltage": p.voltage,
             "temp_range": p.temp_range, "burn_interface": getattr(p, "burn_interface", None), "interface": p.interface,
             "config_description": p.config_description,
+            "firmware_policy_json": p.firmware_policy_json,
             "created_at": database_time_to_local(p.created_at), "updated_at": database_time_to_local(p.updated_at),
             "usage_description": getattr(p, "usage_description", None),
             "board_image": _public_image_url(request, getattr(p, "board_image", None)),
@@ -227,6 +237,7 @@ async def create_product(
     payload = product_data.model_dump()
     payload["serial_number"] = str(payload.get("serial_number") or "").strip() or _generate_product_serial_number(db, payload.get("chip_type"))
     payload["board_image"] = _storage_image_url(payload.get("board_image"))
+    payload["firmware_policy_json"] = _canonical_firmware_policy(payload.get("firmware_policy_json"))
     payload["created_by"] = current_user.username
     payload["modified_by"] = current_user.username
     product = Product(**payload)
@@ -250,14 +261,16 @@ async def update_product(
     _: None = Depends(require_permission("product:edit")),
 ):
     """更新产品"""
-    product = db.query(Product).filter(Product.id == product_id).first()
     ensure_schema()
+    product = db.query(Product).filter(Product.id == product_id).first()
     if not product:
         raise HTTPException(status_code=404, detail="产品不存在")
 
     update_payload = product_data.model_dump(exclude_unset=True)
     if "board_image" in update_payload:
         update_payload["board_image"] = _storage_image_url(update_payload.get("board_image"))
+    if "firmware_policy_json" in update_payload:
+        update_payload["firmware_policy_json"] = _canonical_firmware_policy(update_payload["firmware_policy_json"])
     old_name = str(getattr(product, "name", "") or "").strip()
     new_name = str(update_payload.get("name") or old_name).strip()
 

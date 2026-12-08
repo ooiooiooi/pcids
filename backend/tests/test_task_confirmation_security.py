@@ -60,6 +60,54 @@ def token(context, baseline_checksum="a" * 64):
     return checks["override_token"]
 
 
+def test_preview_uses_saved_metadata_without_preparing_artifacts_or_run_environment(context, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("static preview invoked an execution or file preparation helper")
+
+    monkeypatch.setattr(tasks, "_ensure_repository_file_available_for_execution", forbidden)
+    monkeypatch.setattr(tasks, "build_execution_plan", forbidden)
+    monkeypatch.setattr(tasks, "_compute_decrypted_artifact_hashes", forbidden)
+    request = {
+        **context.payload,
+        "auto_execute": True,
+        "override_token": "fixture-override",
+        "config_json": json.dumps({
+            **json.loads(context.payload["config_json"]),
+            "login_password": "fixture-password",
+            "private_key_path": "fixture-key-path",
+        }),
+    }
+    response = context.client.post("/api/tasks/plan-preview", json=request)
+    assert response.status_code == 200, response.text
+    plan = response.json()["data"]
+    assert plan["transport"] == "hdc" and plan["source"] == "local"
+    assert plan["availability"]["local"] is True and plan["blocked_count"] == 0
+    assert [stage["code"] for stage in plan["stages"]] == [
+        "artifact", "integrity", "version", "prepare_transport", "execute", "record", "cleanup",
+    ]
+    assert all(value not in response.text for value in ("fixture-override", "fixture-password", "fixture-key-path"))
+    with context.sessions() as db:
+        assert db.query(BurningTask).count() == 1
+
+    context.file.unlink()
+    response = context.client.post("/api/tasks/plan-preview", json=request)
+    assert response.status_code == 200, response.text
+    plan = response.json()["data"]
+    assert plan["availability"]["local"] is False and plan["blocked_count"] == 1
+    assert plan["stages"][0]["status"] == "blocked"
+
+
+def test_preview_reports_missing_history_baseline(context):
+    with context.sessions() as db:
+        db.query(BurningTask).delete()
+        db.commit()
+    response = context.client.post("/api/tasks/plan-preview", json=context.payload)
+    assert response.status_code == 200, response.text
+    plan = response.json()["data"]
+    assert plan["blocked_count"] == 1
+    assert next(stage for stage in plan["stages"] if stage["code"] == "version")["status"] == "blocked"
+
+
 @pytest.mark.parametrize("history_source", ["same_row", "same_name", "detached_record", "version_only"])
 def test_same_name_version_change_requires_confirmation_even_with_unchanged_file(context, history_source):
     with context.sessions() as db:

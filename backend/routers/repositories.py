@@ -62,7 +62,9 @@ from backend.utils.artifact_crypto import (
     ArtifactEncryptionError,
     ArtifactKeyValidationError,
     ArtifactPermissionDeniedError,
+    ArtifactSecurityError,
     build_encrypted_artifact_path,
+    compute_decrypted_artifact_hashes,
     iter_decrypted_artifact,
     store_encrypted_artifact,
 )
@@ -9274,16 +9276,8 @@ async def get_repository(
     return repository_to_dict(repo, db=db)
 
 
-@router.get("/{repo_id_db}/download")
-async def download_repository_file(
-    repo_id_db: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:download")),
-):
-    repo = _apply_repository_scope(db.query(Repository), db, current_user).filter(Repository.id == repo_id_db).first()
-    if not repo:
-        raise HTTPException(status_code=404, detail="项目不存在")
+def _get_authorized_local_artifact(db: Session, current_user: User, repo_id_db: int) -> tuple[Repository, str]:
+    repo = _get_scoped_repository_or_404(db, current_user, repo_id_db)
     file_detail = _safe_json_loads(getattr(repo, "file_detail_json", None))
     location_state = _get_repository_location_state(repo, file_detail)
     if not location_state["local_exists"] or not location_state["local_path"]:
@@ -9303,6 +9297,68 @@ async def download_repository_file(
 
     if not os.path.exists(file_path) or not os.path.isfile(file_path):
         raise HTTPException(status_code=404, detail="文件不存在")
+    return repo, file_path
+
+
+def _registered_artifact_digests(repo: Repository) -> dict[str, str]:
+    detail = _safe_json_loads(repo.file_detail_json)
+    checksums = detail.get("checksums")
+    if not isinstance(checksums, dict):
+        checksums = {}
+    registered = {}
+    for algorithm, width in (("sha256", 64), ("md5", 32)):
+        for value in (getattr(repo, algorithm, None), detail.get(algorithm), checksums.get(algorithm)):
+            normalized = str(value or "").strip().lower()
+            if len(normalized) == width and re.fullmatch(r"[0-9a-f]+", normalized):
+                registered[algorithm] = normalized
+                break
+    return registered
+
+
+def _local_artifact_revision(path: str) -> tuple[int, int, int, int, int]:
+    state = os.stat(path)
+    return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
+
+
+@router.post("/{repo_id_db}/verify-local", response_model=Response)
+def verify_local_repository_file(
+    repo_id_db: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _: None = Depends(require_permission("repository:download")),
+):
+    repo, file_path = _get_authorized_local_artifact(db, current_user, repo_id_db)
+    registered = _registered_artifact_digests(repo)
+    version = repo.version
+    try:
+        observed = _local_artifact_revision(file_path)
+        md5, sha256, byte_count = compute_decrypted_artifact_hashes(file_path)
+        if observed != _local_artifact_revision(file_path):
+            raise HTTPException(status_code=409, detail="核验期间本地制品发生变化，请重新核验")
+    except (OSError, ArtifactSecurityError) as exc:
+        raise HTTPException(status_code=400, detail="无法读取本地制品，请检查文件、密钥和读取权限") from exc
+
+    actual = {"sha256": sha256, "md5": md5}
+    compared = {algorithm: actual[algorithm] == digest for algorithm, digest in registered.items()}
+    status = "unregistered"
+    if compared:
+        status = "matched" if all(compared.values()) else "mismatch"
+    _log_event("repository.verify_local", **_current_user_log_context(current_user), repo_db_id=repo_id_db, result=status)
+    return {"code": 0, "message": "success", "data": {
+        "status": status, "version": version, "bytes": byte_count, "actual": actual,
+        "registered": registered, "matches": compared,
+    }}
+
+
+@router.get("/{repo_id_db}/download")
+async def download_repository_file(
+    repo_id_db: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    _: None = Depends(require_permission("repository:download")),
+):
+    repo, file_path = _get_authorized_local_artifact(db, current_user, repo_id_db)
+    project_key = repo.project_key
 
     repo.download_count = (repo.download_count or 0) + 1
     repo.last_download_time = datetime.utcnow()
