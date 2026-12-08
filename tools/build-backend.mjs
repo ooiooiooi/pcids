@@ -141,8 +141,6 @@ function main() {
     'backend',
     '--collect-submodules',
     'passlib.handlers',
-    '--collect-all',
-    'reportlab',
     '--add-data',
     `${path.join(backendSourcePath, 'utils', 'flash_readback.py')}${addDataSeparator}backend/utils`,
     '--exclude-module',

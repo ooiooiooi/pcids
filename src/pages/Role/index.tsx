@@ -12,6 +12,12 @@ import { patchTreeHiddenInputs } from '../../utils/treeAccessibility'
 import ActionConfirm from '../../components/ActionConfirm'
 import EllipsisText from '../../components/EllipsisText'
 
+const hiddenRepositoryPermissionCodes = new Set([
+  'repository:delete',
+  'repository:download',
+  'repository:edit',
+])
+
 const getFirstFormErrorMessage = (errorInfo: any, fallback = '请检查表单填写内容') => {
   const firstField = Array.isArray(errorInfo?.errorFields)
     ? errorInfo.errorFields.find((field: any) => Array.isArray(field?.errors) && field.errors.length > 0)
@@ -43,6 +49,16 @@ const Role: React.FC = () => {
   const [createPermissionError, setCreatePermissionError] = useState(false)
   const [editPermissionError, setEditPermissionError] = useState(false)
   const [deletingRoleId, setDeletingRoleId] = useState<number | null>(null)
+
+  const hiddenPermissionIds = useMemo(() => new Set(
+    allPermissions
+      .filter((permission) => hiddenRepositoryPermissionCodes.has(permission.code))
+      .map((permission) => Number(permission.id)),
+  ), [allPermissions])
+  const visiblePermissions = useMemo(
+    () => allPermissions.filter((permission) => !hiddenPermissionIds.has(Number(permission.id))),
+    [allPermissions, hiddenPermissionIds],
+  )
 
   useEffect(() => { fetchRoles() }, [params])
   useEffect(() => { fetchPermissionsAndMenus() }, [])
@@ -106,7 +122,9 @@ const Role: React.FC = () => {
 
   const handleUpdate = async (values: any) => {
     try {
-      if (!checkedPermIds.length) {
+      const existingHiddenIds = (editingRole.permission_ids || []).filter((id: number) => hiddenPermissionIds.has(id))
+      const permissionIds = Array.from(new Set([...checkedPermIds, ...existingHiddenIds]))
+      if (!permissionIds.length) {
         setEditPermissionError(true)
         message.error('请至少选择一项菜单权限')
         return
@@ -116,7 +134,7 @@ const Role: React.FC = () => {
         description: values.description || undefined,
         status: values.status ? 1 : 0,
         data_scope: values.data_scope,
-        permission_ids: checkedPermIds,
+        permission_ids: permissionIds,
       }
       const res: any = await roleApi.update(editingRole.id, payload)
       if (res?.code !== 0) throw new Error(res?.message || '更新失败')
@@ -144,7 +162,7 @@ const Role: React.FC = () => {
 
   const permByMenuId = useMemo(() => {
     const map = new Map<number, any[]>()
-    for (const p of allPermissions || []) {
+    for (const p of visiblePermissions) {
       const mid = Number(p.menu_id || 0)
       if (!mid) continue
       const arr = map.get(mid) || []
@@ -160,7 +178,7 @@ const Role: React.FC = () => {
       })
     }
     return map
-  }, [allPermissions])
+  }, [visiblePermissions])
 
   type AnyNode = DataNode & { kind: 'group' | 'perm'; perm_id?: number }
 
@@ -220,10 +238,13 @@ const Role: React.FC = () => {
     return keys
   }, [permissionTreeData])
 
-  const allPermIds = useMemo(() => allPermissions.map((p: any) => Number(p.id)).filter((x: any) => Number.isFinite(x)), [allPermissions])
+  const allPermIds = useMemo(() => visiblePermissions.map((p: any) => Number(p.id)).filter(Number.isFinite), [visiblePermissions])
   const isAllSelected = useMemo(() => allPermIds.length > 0 && allPermIds.every((id) => checkedPermIds.includes(id)), [allPermIds, checkedPermIds])
 
-  const checkedKeys = useMemo(() => checkedPermIds.map((id) => `perm_${id}`), [checkedPermIds])
+  const checkedKeys = useMemo(
+    () => checkedPermIds.filter((id) => !hiddenPermissionIds.has(id)).map((id) => `perm_${id}`),
+    [checkedPermIds, hiddenPermissionIds],
+  )
 
   const normalizeCheckedKeyList = (keys: any): string[] => {
     const raw = Array.isArray(keys) ? keys : Array.isArray(keys?.checked) ? keys.checked : []

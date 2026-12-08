@@ -1,6 +1,7 @@
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import React, { Suspense, useState, useEffect, useMemo } from 'react'
-import { Layout, Menu, Badge, Drawer, Modal, Tabs, Form, Input, Button, Upload, App as AntdApp, Alert, List, Spin, Dropdown, ConfigProvider } from 'antd'
+import { Layout, Menu, Badge, Modal, Tabs, Form, Input, Button, Upload, App as AntdApp, Alert, List, Spin, Dropdown, ConfigProvider } from 'antd'
+import TaskDrawer from './components/TaskDrawer'
 import type { MenuProps } from 'antd'
 import {
   BellOutlined,
@@ -1293,12 +1294,10 @@ const App: React.FC = () => {
       >
         {profileModalContent}
       </Modal>
-      <Drawer
+      <TaskDrawer
         title="消息中心"
-        placement="right"
         onClose={() => setIsMessageOpen(false)}
         open={isMessageOpen}
-        width={400}
         extra={
           <Button type="link" onClick={handleReadAll} disabled={!unreadCount}>
             全部已读
@@ -1306,7 +1305,7 @@ const App: React.FC = () => {
         }
       >
         <div
-          style={{ height: 'calc(100vh - 120px)', overflowY: 'auto', paddingRight: 4 }}
+          style={{ height: '100%', overflowY: 'auto', paddingRight: 4 }}
           onScroll={(event) => {
             const target = event.currentTarget
             const reachedBottom = target.scrollTop + target.clientHeight >= target.scrollHeight - 48
@@ -1333,7 +1332,7 @@ const App: React.FC = () => {
             ) : null}
           </div>
         </div>
-      </Drawer>
+      </TaskDrawer>
     </Layout>
   )
 }

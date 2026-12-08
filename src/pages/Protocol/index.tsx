@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import TaskDrawer from '../../components/TaskDrawer'
 import {
   App as AntdApp,
   AutoComplete,
@@ -6,7 +7,6 @@ import {
   Button,
   Checkbox,
   Col,
-  Drawer,
   Dropdown,
   Empty,
   Form,
@@ -3682,9 +3682,8 @@ const extractPayloadDisplayText = (value: any) => {
         )}
       </div>
 
-      <Drawer
-        title={<span style={{ fontSize: 16, fontWeight: 700 }}>任务详情</span>}
-        placement="right"
+      <TaskDrawer
+        title="任务详情"
         width={500}
         open={isDetailOpen}
         onClose={() => {
@@ -3696,7 +3695,6 @@ const extractPayloadDisplayText = (value: any) => {
           setDetailAnomalyCount(0)
           setDetailTab('summary')
         }}
-        closable
         extra={
           selectedRecord ? (
             <Permission code="protocol:export"><Dropdown
@@ -3721,7 +3719,6 @@ const extractPayloadDisplayText = (value: any) => {
             </Dropdown></Permission>
           ) : null
         }
-        styles={{ body: { padding: 0, background: '#fff' } }}
       >
         {detailLoading && <div style={{ padding: 24 }}>加载中...</div>}
         {!detailLoading && !selectedRecord && <Empty description="暂无数据" style={{ marginTop: 80 }} />}
@@ -3735,13 +3732,12 @@ const extractPayloadDisplayText = (value: any) => {
                 { key: 'logs', label: selectedRecordLogMeta.title },
                 { key: 'config', label: '协议配置参数' },
               ]}
-              style={{ padding: '0 20px' }}
             />
-            <div style={{ padding: '8px 20px 20px' }}>
+            <div style={{ paddingTop: 2 }}>
               {detailTab === 'summary' && (
                 <div>
-                  <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 20 }}>测试基本信息</div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '110px 1fr', rowGap: 14, columnGap: 10, marginBottom: 24, color: '#1f2a5c' }}>
+                  <div className="task-drawer-section-title">测试基本信息</div>
+                  <div className="task-drawer-fields" style={{ marginBottom: 24 }}>
                     <span style={{ color: '#8c8c8c' }}>测试任务编号</span>
                     <span>{selectedRecord.task_no || '-'}</span>
                     <span style={{ color: '#8c8c8c' }}>测试对象</span>
@@ -3762,7 +3758,7 @@ const extractPayloadDisplayText = (value: any) => {
                     <span>{selectedRecordElapsedText}</span>
                   </div>
 
-                  <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 16 }}>{selectedRecordLogMeta.title === '操作日志' ? '操作统计' : '通信统计'}</div>
+                  <div className="task-drawer-section-title">{selectedRecordLogMeta.title === '操作日志' ? '操作统计' : '通信统计'}</div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                     <div style={{ border: '1px solid #f0f0f0', borderRadius: 12, padding: 16 }}>
                       <div style={{ color: '#8c8c8c', marginBottom: 10 }}>{selectedRecordLogMeta.countLabels.tx}</div>
@@ -3782,7 +3778,7 @@ const extractPayloadDisplayText = (value: any) => {
                     </div>
                   </div>
 
-                  <div style={{ marginTop: 28, fontSize: 14, fontWeight: 700, marginBottom: 14 }}>异常记录</div>
+                  <div className="task-drawer-section-title" style={{ marginTop: 24 }}>异常记录</div>
                   {detailAnomalyCount > 0 ? (
                     <div style={{ color: '#ff4d4f' }}>检测到 {detailAnomalyCount} 条异常相关日志，请切换到日志页签查看。</div>
                   ) : (
@@ -3793,14 +3789,14 @@ const extractPayloadDisplayText = (value: any) => {
 
               {detailTab === 'logs' && (
                 <div>
-                  <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 16 }}>{selectedRecordLogMeta.title}</div>
+                  <div className="task-drawer-section-title">{selectedRecordLogMeta.title}</div>
                   {renderDetailLogTable(selectedRecord)}
                 </div>
               )}
 
               {detailTab === 'config' && (
                 <div>
-                  <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 18 }}>
+                  <div className="task-drawer-section-title">
                     {(protocolLabelMap[String(selectedRecord.protocol || '').toLowerCase()] || selectedRecord.protocol || '协议')}参数快照
                   </div>
                   <div style={{ display: 'grid', gap: 12 }}>
@@ -3879,7 +3875,7 @@ const extractPayloadDisplayText = (value: any) => {
             </div>
           </div>
         )}
-      </Drawer>
+      </TaskDrawer>
     </div>
   )
 }

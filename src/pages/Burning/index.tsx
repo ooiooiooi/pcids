@@ -1,6 +1,7 @@
 import { repositoryFromSubmitResponse } from './submission'
 import { localizeBurningFailure } from './failureMessage'
-import { Table, Button, Space, Modal, App as AntdApp, Tag, Select, Input, InputNumber, Row, Col, Typography, Checkbox, Drawer, Badge, Tabs, Tooltip } from 'antd'
+import { Table, Button, Space, Modal, App as AntdApp, Tag, Select, Input, InputNumber, Row, Col, Typography, Checkbox, Badge, Tabs, Tooltip } from 'antd'
+import TaskDrawer from '../../components/TaskDrawer'
 import { PlusOutlined, SearchOutlined, DesktopOutlined, AppstoreOutlined, MinusOutlined, SyncOutlined, LinkOutlined, QuestionCircleOutlined, CopyOutlined } from '@ant-design/icons'
 import { Fragment, useState, useEffect, useMemo, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
@@ -3994,18 +3995,11 @@ const Burning: React.FC = () => {
         }} 
       />
 
-      <Drawer
+      <TaskDrawer
         className="burning-detail-drawer"
-        rootStyle={{ top: 'var(--pcids-app-header-height)' }}
         title="烧录安装任务详情"
-        placement="right"
-        width={392}
         onClose={() => setIsDetailOpen(false)}
         open={isDetailOpen}
-        styles={{
-          header: { padding: '18px 20px 0', borderBottom: 'none' },
-          body: { padding: '0 20px 20px' },
-        }}
       >
         {detailLoading && <div style={{ padding: 20, textAlign: 'center' }}>加载中...</div>}
         {detailTask && !detailLoading && (
@@ -4204,7 +4198,7 @@ const Burning: React.FC = () => {
           />
         )}
         {!detailTask && !detailLoading && <div style={{ padding: 20, textAlign: 'center', color: '#999' }}>暂无数据</div>}
-      </Drawer>
+      </TaskDrawer>
 
       <Modal 
         title={

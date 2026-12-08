@@ -1839,6 +1839,7 @@ def _build_protocol_report_html(session: ProtocolSession, logs: list, print_mode
     )
 
     script = ""
+    script_policy = "'unsafe-inline'" if print_mode else "'none'"
     if print_mode:
         script = """
 <script>
@@ -1853,6 +1854,7 @@ def _build_protocol_report_html(session: ProtocolSession, logs: list, print_mode
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src {script_policy}"/>
 <title>通信协议测试报告</title>
   <style>
 /* ══════════════════════════════════════
@@ -1939,7 +1941,7 @@ body {{
   background: #f7f8fa; font-weight: 600; color: #4e5969;
   width: 22%; white-space: nowrap;
 }}
-.info-table td {{ color: #1d2129; }}
+.info-table td {{ color: #1d2129; overflow-wrap: anywhere; }}
 .info-table td code {{
   font-family: "Consolas", "Monaco", monospace;
   background: #f2f3f5; padding: 1px 5px; border-radius: 3px;
@@ -2044,12 +2046,14 @@ body {{
 }}
 
 @media print {{
-  body {{ background: #fff; font-size: 11.5px; }}
+  body {{ background: #fff; }}
   .toolbar {{ display: none; }}
   .page-wrap {{
     margin: 0; padding: 0; box-shadow: none; max-width: none;
   }}
   .section {{ page-break-inside: avoid; }}
+  .section--logs {{ page-break-inside: auto; }}
+  .section-title, .section-desc {{ break-after: avoid; }}
   .log-table {{ page-break-inside: auto; }}
   .log-table tr {{ page-break-inside: avoid; page-break-after: auto; }}
   .signature-section {{ page-break-inside: avoid; }}
@@ -2129,7 +2133,7 @@ body {{
     </div>
   </div>
 
-  <div class="section">
+  <div class="section section--logs">
     <div class="section-title">四、通信日志明细</div>
     <div class="section-desc">按时间倒序记录的完整通信报文（取自任务日志窗口）</div>
     <table class="log-table" id="logTable">
@@ -2203,11 +2207,14 @@ def download_protocol_report_pdf(
     if not PDF_EXPORT_SLOTS.acquire(blocking=False):
         raise HTTPException(status_code=429, detail="PDF 导出繁忙，请稍后重试", headers={"Retry-After": "2"})
     try:
-        from backend.utils.report_pdf import render_report_pdf
+        from backend.utils.report_pdf import ReportPdfError, render_report_pdf
         ensure_schema()
         session = _get_owned_protocol_session(db, session_id, current_user, "测试记录不存在")
         logs = db.query(ProtocolLog).filter(ProtocolLog.session_id == session_id).order_by(ProtocolLog.timestamp.asc()).all()
-        content = render_report_pdf(_build_protocol_report_html(session, logs, False))
+        try:
+            content = render_report_pdf(_build_protocol_report_html(session, logs, False))
+        except ReportPdfError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
         return FastAPIResponse(content=content, media_type="application/pdf", headers={
             "Content-Disposition": f'attachment; filename="protocol_report_{session.id}.pdf"',
         })

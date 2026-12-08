@@ -569,6 +569,7 @@ function startPythonBackend(port: number): childProcess.ChildProcess {
     PCIDS_PROTOCOL_ADAPTERS_DIR: resolveProtocolAdaptersDir(),
     PCIDS_CODEARTS_WEB_RUNTIME: resolveCodeArtsWebRuntimeDir(),
     PCIDS_NODE_BIN: process.execPath,
+    ...(app.isPackaged ? { PCIDS_PDF_ELECTRON: process.execPath } : {}),
     PCIDS_RUNTIME_ROOT: runtimeRoot,
     PCIDS_DATA_DIR: dataRoot,
     PCIDS_ARTIFACT_MASTER_KEY_AUTO_REPAIR: app.isPackaged

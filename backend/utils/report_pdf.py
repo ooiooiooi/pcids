@@ -1,55 +1,64 @@
-"""Portable PDF download renderer with built-in Chinese CID font support."""
-from html.parser import HTMLParser
-from io import BytesIO
-from xml.sax.saxutils import escape
+"""Print the protocol report with a local Chromium renderer."""
+import os
+from pathlib import Path
+from shutil import which
+import subprocess
+from tempfile import TemporaryDirectory
 
 
-class ReportText(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.lines = []
-        self.current = []
-        self.hidden = 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in {'script', 'style', 'head'}:
-            self.hidden += 1
-        if not self.hidden and tag in {'p', 'div', 'tr', 'h1', 'h2', 'h3', 'br'}:
-            self.flush()
-
-    def handle_endtag(self, tag):
-        if tag in {'script', 'style', 'head'}:
-            self.hidden = max(0, self.hidden - 1)
-        if not self.hidden and tag in {'p', 'div', 'tr', 'h1', 'h2', 'h3'}:
-            self.flush()
-        elif not self.hidden and tag in {'td', 'th'}:
-            self.current.append(' | ')
-
-    def handle_data(self, text):
-        if not self.hidden and text.strip():
-            self.current.append(text.strip())
-
-    def flush(self):
-        text = ' '.join(self.current).strip(' |')
-        if text:
-            self.lines.append(text)
-        self.current = []
+class ReportPdfError(RuntimeError):
+    pass
 
 
-def render_report_pdf(html):
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-    from reportlab.lib.styles import ParagraphStyle
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
-    parser = ReportText()
-    parser.feed(html)
-    parser.flush()
-    pdfmetrics.registerFont(UnicodeCIDFont('STSong-Light'))
-    style = ParagraphStyle('report', fontName='STSong-Light', fontSize=10, leading=16, wordWrap='CJK')
-    output = BytesIO()
-    document = SimpleDocTemplate(output, title='通信协议验证报告', leftMargin=36, rightMargin=36)
-    flow = []
-    for line in parser.lines:
-        flow.extend([Paragraph(escape(line), style), Spacer(1, 5)])
-    document.build(flow)
-    return output.getvalue()
+def _find_chromium():
+    candidates = [os.environ.get("PCIDS_BROWSER_EXECUTABLE")]
+    for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        root = os.environ.get(variable)
+        if root:
+            candidates.extend((
+                Path(root) / "Google/Chrome/Application/chrome.exe",
+                Path(root) / "Microsoft/Edge/Application/msedge.exe",
+            ))
+    candidates.extend((
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "chromium", "chromium-browser", "google-chrome", "msedge",
+    ))
+    for candidate in candidates:
+        if candidate:
+            executable = which(str(candidate))
+            if executable:
+                return executable
+    raise ReportPdfError("PDF 导出需要本机 Chromium、Chrome 或 Edge 浏览器")
+
+
+def render_report_pdf(html: str) -> bytes:
+    with TemporaryDirectory(prefix="pcids-report-") as directory:
+        workspace = Path(directory)
+        source = workspace / "report.html"
+        output = workspace / "report.pdf"
+        source.write_text(html, encoding="utf-8")
+        env = os.environ.copy()
+        electron = env.get("PCIDS_PDF_ELECTRON")
+        if electron:
+            env.pop("ELECTRON_RUN_AS_NODE", None)
+            command = [electron, "--pcids-report-pdf", str(source), str(output)]
+        else:
+            command = [
+                _find_chromium(), "--headless", "--no-first-run",
+                "--no-pdf-header-footer", "--print-to-pdf-no-header",
+                f"--user-data-dir={workspace / 'profile'}",
+                f"--print-to-pdf={output}", source.as_uri(),
+            ]
+        try:
+            subprocess.run(
+                command, env=env, timeout=60, check=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            pdf = output.read_bytes()
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ReportPdfError("PDF 渲染失败，请重试") from error
+        if not pdf.startswith(b"%PDF-") or not pdf.rstrip().endswith(b"%%EOF"):
+            raise ReportPdfError("PDF 渲染结果不完整，请重试")
+        return pdf

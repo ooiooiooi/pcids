@@ -1,7 +1,8 @@
-import { Card, Table, Button, Input, Modal, Form, App as AntdApp, Tag, Select, Tabs, Row, Col, InputNumber, Radio, Drawer, Divider, Checkbox } from 'antd'
+import { Card, Table, Button, Input, Modal, Form, App as AntdApp, Tag, Select, Tabs, Row, Col, InputNumber, Radio, Divider, Checkbox } from 'antd'
 import type { InputProps } from 'antd'
-import { SearchOutlined, CaretRightOutlined, PlusOutlined, ApiOutlined, DatabaseOutlined, DisconnectOutlined, SafetyCertificateOutlined, ReloadOutlined, ThunderboltOutlined, CloseOutlined, EyeOutlined, EyeInvisibleOutlined } from '@ant-design/icons'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { SearchOutlined, CaretRightOutlined, PlusOutlined, ApiOutlined, DatabaseOutlined, DisconnectOutlined, SafetyCertificateOutlined, ReloadOutlined, ThunderboltOutlined, EyeOutlined, EyeInvisibleOutlined } from '@ant-design/icons'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import TaskDrawer from '../../components/TaskDrawer'
 import { injectionApi, productApi } from '../../services/api'
 import { Permission, usePermission } from '../../hooks'
 import { renderListPaginationTotal } from '../../utils/pagination'
@@ -1091,7 +1092,7 @@ const Injection: React.FC = () => {
     setMonitorDetail(null)
   }
 
-  const renderMonitorConsole = () => {
+  const renderMonitorDrawer = () => {
     const normalizedType = normalizeInjectionType(monitorDetail?.type)
     const detailConfig = typeof monitorDetail?.config === 'string'
       ? parseConfig(monitorDetail.config)
@@ -1099,8 +1100,6 @@ const Injection: React.FC = () => {
     const statusMeta = statusMap[monitorDetail?.exec_status ?? 1] || { color: 'processing', text: '进行中' }
     const canRecover = Boolean(monitorDetail?.can_recover) && (monitorDetail?.exec_status ?? 1) === 1
     let title = '异常注入实时监控台'
-    let accentColor = '#7C8CFF'
-    let accentShadow = 'rgba(124,140,255,0.16)'
     let actionText = ''
     let fallbackLog = '等待执行日志...'
     let cards: Array<{ label: string; value: any }> = []
@@ -1108,8 +1107,6 @@ const Injection: React.FC = () => {
     if (normalizedType === 'power_off') {
       const durationSeconds = Number(detailConfig.duration_seconds || detailConfig.duration || 0)
       title = '断电模拟实时监控台'
-      accentColor = '#FF7A45'
-      accentShadow = 'rgba(255,122,69,0.16)'
       actionText = '紧急恢复上电'
       cards = [
         { label: '执行目标', value: monitorDetail?.target || '-' },
@@ -1121,8 +1118,6 @@ const Injection: React.FC = () => {
       const durationSeconds = Number(detailConfig.duration_seconds || detailConfig.duration || 30)
       const recoveryStrategy = detailConfig.recovery_strategy || detailConfig.strategy || monitorDetail?.recovery_strategy || 'auto'
       title = '网络中断实时监控台'
-      accentColor = '#5FD3B3'
-      accentShadow = 'rgba(95,211,179,0.16)'
       actionText = '紧急恢复网络'
       cards = [
         { label: '目标IP', value: detailConfig.target_ip || monitorDetail?.target || '-' },
@@ -1137,8 +1132,6 @@ const Injection: React.FC = () => {
         : (detailConfig.location || '/tmp')
       const storageSize = Number(detailConfig.size || 0) > 0 ? `${detailConfig.size}%` : '-'
       title = '存储注入实时监控台'
-      accentColor = '#7C8CFF'
-      accentShadow = 'rgba(124,140,255,0.16)'
       cards = [
         { label: '目标IP', value: detailConfig.target_ip || monitorDetail?.target || '-' },
         { label: '填充位置', value: storageLocation },
@@ -1149,8 +1142,6 @@ const Injection: React.FC = () => {
       const durationSeconds = Number(detailConfig.duration_seconds || detailConfig.duration || 600)
       const changeMeta = permissionChangeMeta[detailConfig.change_type || 'remove_write'] || permissionChangeMeta.remove_write
       title = '权限缺失实时监控台'
-      accentColor = '#8B5CF6'
-      accentShadow = 'rgba(139,92,246,0.16)'
       actionText = '紧急恢复权限'
       fallbackLog = `等待权限缺失执行日志...\n[PARAM] 故障类型: ${changeMeta.title}\n[PARAM] 作用路径: ${detailConfig.target_path || '-'}`
       cards = [
@@ -1162,50 +1153,49 @@ const Injection: React.FC = () => {
     }
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', height: '100%', background: '#F6F7FB' }}>
-        <div style={{ padding: '16px 18px', borderBottom: '1px solid #E6E8F2', background: '#fff' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <div style={{ width: 12, height: 12, borderRadius: '50%', background: accentColor, boxShadow: `0 0 0 6px ${accentShadow}` }} />
-            <div style={{ fontSize: 15, fontWeight: 700, color: '#1F2937' }}>{title}</div>
-            <Tag color={statusMeta.color} style={{ marginInlineEnd: 0 }}>
-              {statusMeta.text}
-            </Tag>
-          </div>
-        </div>
-        <div style={{ flex: 1, minHeight: 0, padding: 12, overflow: 'auto' }}>
-          {monitorRefreshFailed && <div role="status" style={{ color: '#ad6800', marginBottom: 12 }}>监控暂时无法更新，正在重试</div>}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 12 }}>
-            {cards.map((item) => (
-              <Card key={item.label} size="small" styles={{ body: { padding: 12 } }} style={{ borderRadius: 10, borderColor: '#E6EAF5' }}>
-                <div style={{ fontSize: 12, color: '#7B8194' }}>{item.label}</div>
-                <div style={{ marginTop: 6, fontWeight: 600, color: '#1F2937', wordBreak: 'break-all' }}>{item.value}</div>
-              </Card>
-            ))}
-          </div>
-          <div style={{ border: '1px solid #D9DDEA', borderRadius: 10, background: '#fff', minHeight: 520, padding: 14 }}>
-            <div style={{ color: '#4B5563', fontSize: 12, lineHeight: 1.85, whiteSpace: 'pre-wrap', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
+      <TaskDrawer
+        title={title}
+        open={isMonitorOpen}
+        destroyOnHidden
+        onClose={closeMonitorDrawer}
+        extra={<Tag color={statusMeta.color}>{statusMeta.text}</Tag>}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', height: '100%', paddingTop: 16 }}>
+          <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
+            {monitorRefreshFailed && <div role="status" style={{ color: '#ad6800', marginBottom: 12 }}>监控暂时无法更新，正在重试</div>}
+            <div className="task-drawer-section-title">任务基本信息</div>
+            <div className="task-drawer-fields" style={{ marginBottom: 24 }}>
+              {cards.map((item) => (
+                <Fragment key={item.label}>
+                  <div>{item.label}</div>
+                  <div>{item.value}</div>
+                </Fragment>
+              ))}
+            </div>
+            <div className="task-drawer-section-title">执行日志</div>
+            <div style={{ background: '#F7F8FA', borderRadius: 8, padding: '12px 14px', minHeight: 160, color: '#4E5969', fontSize: 12, lineHeight: 1.7, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontFamily: 'monospace' }}>
               {monitorDetail?.result || fallbackLog}
             </div>
           </div>
-        </div>
-        <div style={{ borderTop: '1px solid #E6E8F2', padding: 14, background: '#fff', display: 'grid', gap: 12 }}>
-          {actionText ? (
-            <Button
-              type="primary"
-              danger
-              icon={<ThunderboltOutlined />}
-              disabled={!canRecover || !canExecuteInjection}
-              onClick={() => handleEmergencyRecover()}
-              style={{ width: '100%', height: 42, borderRadius: 10, boxShadow: 'none' }}
-            >
-              {actionText}
+          <div style={{ paddingTop: 14, display: 'grid', gap: 12 }}>
+            {actionText ? (
+              <Button
+                type="primary"
+                danger
+                icon={<ThunderboltOutlined />}
+                disabled={!canRecover || !canExecuteInjection}
+                onClick={() => handleEmergencyRecover()}
+                style={{ height: 42, borderRadius: 10, boxShadow: 'none' }}
+              >
+                {actionText}
+              </Button>
+            ) : null}
+            <Button style={{ height: 40, borderRadius: 10 }} onClick={closeMonitorDrawer}>
+              关闭监控台
             </Button>
-          ) : null}
-          <Button style={{ width: '100%', height: 40, borderRadius: 10 }} onClick={closeMonitorDrawer}>
-            关闭监控台
-          </Button>
+          </div>
         </div>
-      </div>
+      </TaskDrawer>
     )
   }
 
@@ -1791,18 +1781,7 @@ const Injection: React.FC = () => {
         </Form>
       </Modal>
 
-      <Drawer
-        title={null}
-        placement="right"
-        open={isMonitorOpen}
-        width={420}
-        destroyOnHidden
-        closeIcon={<CloseOutlined />}
-        onClose={closeMonitorDrawer}
-        styles={{ body: { padding: 0 } }}
-      >
-        {renderMonitorConsole()}
-      </Drawer>
+      {renderMonitorDrawer()}
 
       <Modal
         title="注入详情"

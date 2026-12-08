@@ -3294,6 +3294,26 @@ body {
   height: 100%;
 }
 
+.task-drawer-section-title {
+  margin-bottom: 14px;
+  color: #1d2129;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.task-drawer-fields {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 14px 16px;
+  color: #1d2129;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.task-drawer-fields > :nth-child(odd) {
+  color: #86909c;
+}
+
 .ant-card,
 .ant-card-body,
 .ant-modal-body,
