@@ -64,7 +64,7 @@ def category(path):
         return 'test_output'
     if path.startswith('.codex/') or path == 'tmp_codearts_api.txt':
         return 'debug_reference'
-    if path.startswith(('backend/tests/', 'tests/', 'e2e/')):
+    if path.startswith(('backend/tests/', 'tests/', 'e2e/', 'artifact_preflight_samples/')):
         return 'tests'
     if path.startswith(('src/assets/', 'assets/', 'public/')):
         return 'ui_assets_unknown'
