@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from backend.models import Base, BurningTask, Repository, Script, User
 from backend.models.log import LoginLog, OperationLog, ProtocolSession
 from backend.models.repository import RepositoryProjectMember
-from backend.routers import logs, protocol_tests, repositories, scripts, tasks, users
+from backend.routers import auth, logs, protocol_tests, repositories, scripts, tasks, users
 from backend.routers.auth import get_current_user
 from backend.utils.db import get_db
 
@@ -38,12 +38,13 @@ def client(tmp_path, monkeypatch):
     app = FastAPI()
     for module, prefix in (
         (users, "users"), (scripts, "scripts"), (logs, "logs"),
-        (tasks, "tasks"), (protocol_tests, "protocol-tests"), (repositories, "repositories"),
+        (tasks, "tasks"), (protocol_tests, "protocol-tests"), (repositories, "repositories"), (auth, "auth"),
     ):
         app.include_router(module.router, prefix=f"/api/{prefix}")
         if hasattr(module, "ensure_schema"):
             monkeypatch.setattr(module, "ensure_schema", lambda: None)
-    current = SimpleNamespace(id=1, username="admin", role=SimpleNamespace(data_scope="all"),
+    current = SimpleNamespace(id=1, username="admin", display_name="Administrator", email=None,
+                              role_id=None, avatar_url=None, role=SimpleNamespace(data_scope="all"),
                               get_permissions=lambda: ["all"])
     app.dependency_overrides[get_current_user] = lambda: current
     def database():
@@ -51,6 +52,12 @@ def client(tmp_path, monkeypatch):
             yield db
     app.dependency_overrides[get_db] = database
     return TestClient(app)
+
+
+def test_current_profile_exposes_the_display_name_separately_from_the_account(client):
+    profile = client.get("/api/auth/me").json()["data"]
+    assert profile["username"] == "admin"
+    assert profile["display_name"] == "Administrator"
 
 
 @pytest.mark.parametrize("endpoint,identity_key", [

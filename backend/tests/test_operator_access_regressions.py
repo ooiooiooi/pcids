@@ -191,7 +191,7 @@ def test_audit_log_time_display_and_filter_use_the_same_timezone(operator_app, m
     ("delete_file", "repository:delete"),
     ("delete_user", "repository:perm_change"),
 ])
-def test_project_mutations_require_both_role_and_group(operator_app, monkeypatch, tmp_path, project_group, action, role_code):
+def test_project_mutations_are_controlled_by_project_group_only(operator_app, monkeypatch, tmp_path, project_group, action, role_code):
     client, sessions, operator = operator_app
     monkeypatch.setattr(repositories, "wake_repository_data_sync_coordinator", lambda: None)
     monkeypatch.setattr(repositories, "_repository_allowed_roots", lambda: [str(tmp_path)])
@@ -211,29 +211,63 @@ def test_project_mutations_require_both_role_and_group(operator_app, monkeypatch
         db.commit()
     path = {"delete_project": project, "delete_file": "/repositories/88/artifact?scope=local", "delete_user": f"{project}/members/30"}[action]
 
-    def set_group(value):
-        operator.username = "admin"
+    def set_group(value, unlock=True):
+        if unlock:
+            operator.username = "admin"
         try:
             response = client.put(f"{project}/permissions", json={"group": project_group, action: value})
             assert response.status_code == 200
         finally:
-            operator.username = "operator"
+            if unlock:
+                operator.username = "operator"
         assert client.get(f"{project}/permissions").json()["data"]["_effective_permissions"][action] is value
 
-    set_group(True)
-    assert client.delete(path).status_code == 403
+    # 项目组未授权时，即便账号拥有对应角色码也应被拒绝
     operator.permissions.add(role_code)
-    set_group(False)
-    assert client.delete(path).status_code == 403
-    set_group(True)
-    operator.permissions.remove(role_code)
+    set_group(False, unlock=project_group != "admin")
     assert client.delete(path).status_code == 403
     if action == "delete_file":
         assert artifact.is_file()
-    operator.permissions.add(role_code)
+    operator.permissions.remove(role_code)
+    # 项目组授权后即放行，无需账号角色码（角色管理不再参与项目动作判定）
+    set_group(True, unlock=project_group != "admin")
     assert client.delete(path).json()["code"] == 0
     if action == "delete_file":
         assert not artifact.exists()
+
+
+def test_builtin_admin_uses_its_actual_project_group_for_artifact_actions(operator_app, monkeypatch, tmp_path):
+    client, sessions, operator = operator_app
+    operator.id, operator.username = 1, "admin"
+    monkeypatch.setattr(repositories, "wake_repository_data_sync_coordinator", lambda: None)
+    monkeypatch.setattr(repositories, "_repository_allowed_roots", lambda: [str(tmp_path)])
+    project = "/repositories/projects/proj_admin_member"
+    artifact = tmp_path / "firmware.hex"
+    artifact.write_bytes(b"firmware")
+    with sessions() as db:
+        db.add(RepositoryProjectSetting(project_key="proj_admin_member", permission_config_json=json.dumps({
+            "admin": {"download_file": True, "delete_file": True},
+            "member": {"download_file": False, "delete_file": False},
+        })))
+        db.add(RepositoryProjectMember(project_key="proj_admin_member", user_id=1, role="member"))
+        db.add(Repository(id=88, project_key="proj_admin_member", name="firmware.hex", source_type="codearts_sync",
+                          file_detail_json=json.dumps({"local_exists": True, "local_path": str(artifact)})))
+        db.commit()
+
+    access = client.get(f"{project}/permissions").json()["data"]
+    assert access["_current_role"] == "member"
+    assert access["_effective_permissions"]["download_file"] is False
+    assert access["_effective_permissions"]["delete_file"] is False
+    assert client.get("/repositories/88/download").status_code == 403
+    assert client.delete("/repositories/88/artifact?scope=local").status_code == 403
+    assert artifact.is_file()
+
+    access = client.put(f"{project}/permissions", json={"group": "member", "delete_file": True}).json()["data"]
+    assert access["_current_role"] == "member"
+    assert access["_effective_permissions"]["delete_file"] is True
+    assert access["_effective_permissions"]["download_file"] is False
+    assert client.delete("/repositories/88/artifact?scope=local").json()["code"] == 0
+    assert not artifact.exists()
 
 
 def test_actual_login_reflects_role_updates_and_rejects_escalation(operator_app, monkeypatch):
@@ -292,7 +326,8 @@ def test_actual_login_reflects_role_updates_and_rejects_escalation(operator_app,
     assert client.put("/users/30/reset-password", headers=operator_headers).status_code == 200
     assert client.put(f"/roles/{role_id}", json={"permission_ids": [view_id]}, headers=admin_headers).status_code == 200
     assert current_access(operator_headers) == {"repository:view"}
-    assert client.get(f"{project}/invite-candidates", headers=operator_headers).status_code == 403
+    # 项目成员及权限由项目用户组控制，与账号角色无关：角色去掉 repository:perm_change 后仍可访问
+    assert client.get(f"{project}/invite-candidates", headers=operator_headers).status_code == 200
     monkeypatch.setattr(db_utils, "engine", sessions.kw["bind"])
     monkeypatch.setattr(db_utils, "SessionLocal", sessions)
     monkeypatch.setattr(db_utils, "_is_initial_seed_completed", lambda: True)

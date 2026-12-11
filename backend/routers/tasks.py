@@ -4,7 +4,7 @@ from __future__ import annotations
 烧录任务路由
 """
 from typing import Any, Awaitable, Callable, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 import ftplib
 import glob
 import hashlib
@@ -26,6 +26,7 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import closing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,9 +102,16 @@ from backend.utils.artifact_crypto import (
     iter_decrypted_artifact,
 )
 from backend.utils.datetime_utils import database_time_to_local
+from backend.utils.burner_automation import (
+    WINDOWS_BURNER_NAMES, build_system_script_content, bundled_burner_environment,
+    bundled_burner_script_path, prepare_windows_burner_batch,
+)
 from backend.utils.permission import require_permission
 from backend.utils.task_scope import apply_task_scope as _apply_task_scope
-from backend.utils.ssh_client import SSHClientSession, SSHCommandResult, remote_shell_command, upload_ssh_install_files
+from backend.utils.ssh_client import (
+    SSHClientSession, SSHCommandResult, remote_shell_command,
+    require_linux_image_install_result, upload_ssh_install_files,
+)
 from backend.utils.verification_result import parse_write_verification_result, execution_success_message
 from backend.utils.task_execution import (
     ExecutionMonitor,
@@ -137,6 +145,7 @@ except Exception:
 
 TASK_RUNTIME_PROCESSES: dict[int, asyncio.subprocess.Process] = {}
 TASK_ACTIVE_RUN_TOKENS: dict[int, str] = {}
+TASK_LIVE_RESULTS: dict[int, tuple[str, str]] = {}
 AGENT_ACTIVE_DEVICES: dict[str, str] = {}
 AGENT_FENCED_RUNS: set[str] = set()
 AGENT_RECOVERY_NOTICE = "等待 Agent 确认远程任务已停止，设备占用暂不释放"
@@ -161,6 +170,14 @@ def _is_task_active_status(status: Optional[int]) -> bool:
 
 def _is_task_terminated_status(status: Optional[int]) -> bool:
     return int(status or 0) in {int(TaskStatus.TERMINATING), int(TaskStatus.TERMINATED)}
+
+
+def _visible_task_result(task: BurningTask) -> Optional[str]:
+    task_id = getattr(task, "id", None)
+    live_result = TASK_LIVE_RESULTS.get(task_id)
+    if live_result and _is_task_active_status(task.status) and TASK_ACTIVE_RUN_TOKENS.get(task_id) == live_result[0]:
+        return live_result[1]
+    return task.result
 
 
 def _is_sqlite_write_lock_error(exc: OperationalError) -> bool:
@@ -473,7 +490,7 @@ async def _run_subprocess_command(
             await asyncio.wait_for(communicate_coro, timeout=timeout_seconds)
         else:
             await communicate_coro
-    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         if os.name == "nt":
             try:
                 killer = await asyncio.create_subprocess_exec(
@@ -501,7 +518,7 @@ async def _run_subprocess_command(
             except ProcessLookupError:
                 pass
             await proc.wait()
-        if isinstance(exc, asyncio.CancelledError):
+        if not isinstance(exc, asyncio.TimeoutError):
             raise
         if not stream_output:
             try:
@@ -1204,12 +1221,16 @@ def _request_task_termination(
             "result": f"任务终止请求已提交。终止原因：{normalized_reason}",
         },
     )
-    return bool(result.rowcount == 1)
+    if result.rowcount == 1:
+        db.commit()
+        return True
+    db.rollback()
+    return False
 
 
 def _finalize_task_as_terminated(task: BurningTask) -> None:
     termination_reason = str(getattr(task, "termination_reason", None) or "").strip() or "未填写终止原因"
-    previous_result = str(getattr(task, "result", None) or "").strip()
+    previous_result = str(_visible_task_result(task) or "").strip()
     task.status = int(TaskStatus.TERMINATED)
     task.finished_at = datetime.utcnow()
     task.last_error = "任务已终止"
@@ -1220,15 +1241,19 @@ def _finalize_task_as_terminated(task: BurningTask) -> None:
         task.result = f"{previous_result}\n{summary}"
 
 
+def _mark_task_failed(task: BurningTask) -> None:
+    task.status = int(TaskStatus.FAILED)
+    task.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _finalize_task_after_unhandled_exception(task: BurningTask, exc: BaseException) -> None:
     if _is_task_terminated_status(getattr(task, "status", None)):
         _finalize_task_as_terminated(task)
         return
     detail = str(exc).strip() or exc.__class__.__name__
-    previous_result = str(getattr(task, "result", None) or "").strip()
+    previous_result = str(_visible_task_result(task) or "").strip()
     notice = f"[ERROR] 任务执行发生未处理异常：{detail}"
-    task.status = int(TaskStatus.FAILED)
-    task.finished_at = datetime.utcnow()
+    _mark_task_failed(task)
     task.last_error = f"任务执行异常：{detail}"
     task.result = "\n".join(part for part in [previous_result, notice] if part)
 
@@ -1402,6 +1427,8 @@ async def _terminate_task_runtime_processes(task_id: int, task: Optional[Burning
 
 
 def _claim_task_execution_start(db: Session, task: BurningTask, is_burning_task: bool, running_result: str) -> None:
+    if task.id is None:
+        _insert_execution_copy(db, task)
     if is_burning_task:
         result = db.execute(
             text(
@@ -2266,7 +2293,6 @@ async def execute_task(
     payload: dict = Body(default={}),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("burning:add"))
 ):
     """
     模拟执行烧录任务
@@ -2288,7 +2314,7 @@ async def execute_task(
     if not repo or not repo.file_url:
         raise HTTPException(status_code=400, detail="当前任务没有可用的制品文件，请先确认软件包已正确绑定后再执行")
 
-    cloned_task = _clone_task_for_execution(db, source_task, current_user, task_config)
+    cloned_task = _clone_task_for_execution(source_task, current_user, task_config)
     cloned_task.override_confirmed = verification_task.override_confirmed
     cloned_task.serial_number = verification_task.serial_number
     cloned_task.expected_checksum = verification_task.expected_checksum
@@ -2302,12 +2328,11 @@ async def execute_task(
         **task_config,
         "source_task_id": source_task.id,
         "source_task_no": source_task.task_no,
-        "execution_task_id": cloned_task.id,
-        "execution_task_no": cloned_task.task_no,
     }
 
     if not checks["integrity_passed"]:
         _record_submission_integrity_failure(cloned_task, task_config, checks)
+        _insert_execution_copy(db, cloned_task)
         db.commit()
         _cleanup_repository_artifacts_after_execution(db, repo, cloned_task, task_config)
         return {
@@ -2421,9 +2446,8 @@ def _compute_decrypted_artifact_hashes(file_path: str) -> tuple[str, str, int]:
     return md5.hexdigest(), sha256.hexdigest(), size
 
 
-def _clone_task_for_execution(db: Session, source: BurningTask, current_user: User, config: dict) -> BurningTask:
-    cloned = BurningTask(
-        task_no=generate_task_no(db),
+def _clone_task_for_execution(source: BurningTask, current_user: User, config: dict) -> BurningTask:
+    return BurningTask(
         created_by_user_id=current_user.id,
         repository_id=source.repository_id,
         software_name=source.software_name,
@@ -2462,9 +2486,17 @@ def _clone_task_for_execution(db: Session, source: BurningTask, current_user: Us
         product_id=source.product_id,
         burner_id=source.burner_id,
     )
-    db.add(cloned)
+
+
+def _insert_execution_copy(db: Session, task: BurningTask) -> None:
+    task.task_no = generate_task_no(db)
+    db.add(task)
     db.flush()
-    return cloned
+    task.config_json = json.dumps({
+        **parse_json_object(task.config_json),
+        "execution_task_id": task.id,
+        "execution_task_no": task.task_no,
+    }, ensure_ascii=False)
 
 def _normalize_checksum(v: Optional[str]) -> Optional[str]:
     if not v:
@@ -2724,8 +2756,7 @@ def _record_submission_integrity_failure(task: BurningTask, config: dict, checks
     task.current_sha256 = checks["sha256"]
     task.integrity_passed = 0
     task.consistency_passed = 0 if checks["version_mismatch"] else 1
-    task.status = int(TaskStatus.FAILED)
-    task.finished_at = datetime.now()
+    _mark_task_failed(task)
     task.last_error = "完整性校验失败"
     task.result = "完整性校验失败，已记录制品 MD5/SHA256，未执行烧录、安装、重试或回滚。"
 
@@ -2740,6 +2771,14 @@ def _parse_task_config(task: BurningTask) -> dict:
 def _get_task_type(task: BurningTask, config: Optional[dict] = None) -> str:
     cfg = config if config is not None else _parse_task_config(task)
     return get_task_type(task, cfg)
+
+
+def _get_task_write_verify_result(task: BurningTask) -> Optional[bool]:
+    config = _parse_task_config(task)
+    result = config.get("_write_verify_result")
+    if not isinstance(result, bool) or _get_task_type(task, config) != "board":
+        return None
+    return result
 
 
 def _normalize_burner_lookup_value(value: Optional[str]) -> str:
@@ -5722,16 +5761,29 @@ async def _execute_script_content_locally(
 ) -> tuple[bool, str, str]:
     import stat
     import tempfile
+    from contextlib import ExitStack
 
     normalized_type = _normalize_script_type(script_type)
     script_ext = _get_script_extension(normalized_type)
     output_decoder = _resolve_subprocess_output_decoder(script_name)
+    bundled_script = None
+    if os.name == "nt" and normalized_type == "bat" and script_name in WINDOWS_BURNER_NAMES:
+        # Match the shipped definition so an Agent request with custom content still runs that content.
+        bundled_definition = build_system_script_content(script_name, WINDOWS_BURNER_NAMES[script_name])
+        if script_content.splitlines() == bundled_definition.splitlines():
+            bundled_script = bundled_burner_script_path(script_name)
+            if not bundled_script.is_file():
+                reason = f"缺少随程序安装的烧录脚本：{bundled_script}。请检查 PCIDS 安装文件。"
+                return False, reason, reason
 
     temp_script_path = ""
     environment_log = ""
     script_started = False
     script_succeeded = False
+    script_resources = ExitStack()
     try:
+        if os.name == "nt" and normalized_type == "bat" and script_name in WINDOWS_BURNER_NAMES:
+            env = script_resources.enter_context(bundled_burner_environment(script_name, env))
         try:
             environment_log = await asyncio.to_thread(ensure_burner_environment, script_name, env)
             logger.info(
@@ -5766,216 +5818,11 @@ async def _execute_script_content_locally(
         # it can therefore break unrelated vendor batch scripts.  Keep each
         # batch in the active code page; scripts with known parser-sensitive
         # diagnostics are normalized locally below.
-        content_to_write = script_content
-        # cmd.exe can parse a complete parenthesized batch block before it
-        # executes the branch condition.  AL321's Flash-only block contains
-        # diagnostic text in Chinese alongside nested cmd/PowerShell syntax;
-        # on legacy Windows code-page handling, those bytes can corrupt the
-        # parser even for an SRAM task that never executes the Flash block.
-        # Keep command structure and runtime values intact while making the
-        # generated AL321 batch source ASCII-only for cmd.exe.
-        if normalized_type == "bat" and script_name in {
-            "al321_fpga_mcu_flash",
-            "gowin_usb_cable_fpga_flash",
-            "pwlink_v2_arm_mcu_flash",
-            "hdsc_ccid_arm_mcu_flash",
-            "altera_blaster_ii_fpga_flash",
-            "altera_blaster_ii_cpld_flash",
-            "xds510plus_dsp_flash",
-            "mplab_icd3_pic_flash",
-        }:
-            batch_burner_label = {
-                "al321_fpga_mcu_flash": "AL321",
-                "gowin_usb_cable_fpga_flash": "Gowin",
-                "pwlink_v2_arm_mcu_flash": "PWLINK2",
-                "hdsc_ccid_arm_mcu_flash": "HDSC CCID",
-                "altera_blaster_ii_fpga_flash": "Altera Blaster II",
-                "altera_blaster_ii_cpld_flash": "Altera Blaster II",
-                "xds510plus_dsp_flash": "SEED XDS510Plus",
-                "mplab_icd3_pic_flash": "MPLAB ICD3",
-            }.get(script_name, "PCIDS")
-            if script_name == "pwlink_v2_arm_mcu_flash":
-                # This script runs as ASCII on Windows. Map the UI values
-                # before passing them to cmd.exe, which cannot compare them there.
-                erase_mode = env.get("ERASE_MODE", "")
-                completion_action = env.get("COMPLETION_ACTION", "")
-                env = {
-                    **env,
-                    "ERASE_MODE": {"全片擦除": "chip", "扇区擦除": "sector"}.get(erase_mode, erase_mode),
-                    "COMPLETION_ACTION": {
-                        "复位运行": "reset-run", "仅复位": "reset-halt", "不处理": "none",
-                    }.get(completion_action, completion_action),
-                }
-            batch_log_replacements = {
-                "echo [ERROR] 检测到 !AL321_DEVICE_COUNT! 个 AL321 设备但未配置 BURNER_SN，禁止猜测。": (
-                    "echo [ERROR] Found !AL321_DEVICE_COUNT! AL321-compatible devices without BURNER_SN; refusing to guess."
-                ),
-                "echo [ERROR] 在 !AL321_DEVICE_COUNT! 个 AL321 设备中，序列号 %BURNER_SN% 的精确匹配数量为 !AL321_MATCHED_COUNT!，已拒绝执行。": (
-                    "echo [ERROR] BURNER_SN=%BURNER_SN% matched !AL321_MATCHED_COUNT! of !AL321_DEVICE_COUNT! AL321-compatible devices; refusing to proceed."
-                ),
-                "echo [INFO] 未配置 BURNER_SN，当前仅发现 1 个匹配设备: !AL321_ONLY_INSTANCE!": (
-                    "echo [INFO] One AL321-compatible device found without BURNER_SN: !AL321_ONLY_INSTANCE!"
-                ),
-                "echo [INFO] 已从 !AL321_DEVICE_COUNT! 个设备中精确选择 BURNER_SN=%BURNER_SN%。": (
-                    "echo [INFO] Selected BURNER_SN=%BURNER_SN% from !AL321_DEVICE_COUNT! AL321-compatible devices."
-                ),
-                "echo [ERROR] 已发现 AL321 ^(0403:6014^)，但 openFPGALoader 未在 JTAG 链上发现任何目标器件。": (
-                    "echo [ERROR] AL321 was found, but openFPGALoader found no target on the JTAG chain."
-                ),
-                "echo [ERROR] 请检查目标板上电、JTAG 连接、拨码模式以及 FPGA 是否真实挂载在该链路上。": (
-                    "echo [ERROR] Check target power, JTAG wiring, boot-mode switches, and the FPGA JTAG chain."
-                ),
-                "echo [ERROR] 请使用 tools\\burners\\AL321\\drivers 中的工具为该设备安装 WinUSB；如已知 cable 类型，可设置 AL321_OPENFPGALOADER_CABLE。": (
-                    "echo [ERROR] Install the AL321 WinUSB driver, or set AL321_OPENFPGALOADER_CABLE when the cable type is known."
-                ),
-                "echo [ERROR] 无法检测目标 FPGA，请检查驱动、连接状态或 probe firmware。": (
-                    "echo [ERROR] Cannot detect the target FPGA; check the USB driver, connection, and probe firmware."
-                ),
-                "echo [ERROR] 预检测显示未发现目标 FPGA 或 JTAG 链为空，请检查目标板上电、JTAG 连接、拨码模式以及 FPGA 是否处于可下载状态。": (
-                    "echo [ERROR] No target FPGA was found; check target power, JTAG wiring, boot-mode switches, and download mode."
-                ),
-            }
-            if script_name == "pwlink_v2_arm_mcu_flash":
-                batch_log_replacements.update(
-                    {
-                        "echo [ERROR] 未提供固件路径，请检查任务配置中的 FIRMWARE_PATH。": (
-                            "echo [ERROR] Missing FIRMWARE_PATH. Check the task configuration."
-                        ),
-                        "echo [ERROR] 固件文件不存在: %FIRMWARE_PATH%": (
-                            "echo [ERROR] Firmware file not found: %FIRMWARE_PATH%"
-                        ),
-                        "echo [ERROR] 未配置 TARGET_CHIP，禁止猜测目标芯片。": (
-                            "echo [ERROR] TARGET_CHIP is required."
-                        ),
-                        "echo [ERROR] 未配置 BURNER_SN，禁止自动选择烧录器。": (
-                            "echo [ERROR] BURNER_SN is required."
-                        ),
-                        "echo [ERROR] .bin 固件必须提供 START_ADDRESS。": (
-                            "echo [ERROR] START_ADDRESS is required for .bin firmware."
-                        ),
-                        "echo [ERROR] pyOCD 安全预检失败，禁止进入擦除或写入。": (
-                            "echo [ERROR] pyOCD preflight failed; refusing erase/program."
-                        ),
-                        "echo [ERROR] pyOCD 安全预检输出解析失败，禁止进入擦除或写入。": (
-                            "echo [ERROR] pyOCD preflight output could not be parsed."
-                        ),
-                        "echo [ERROR] 不支持的 pyOCD target: %TARGET_CHIP%": (
-                            "echo [ERROR] Unsupported pyOCD target: %TARGET_CHIP%"
-                        ),
-                        "echo [ERROR] 未发现指定 probe: BURNER_SN=%BURNER_SN%": (
-                            "echo [ERROR] Probe not found: BURNER_SN=%BURNER_SN%"
-                        ),
-                        "echo [ERROR] BURNER_SN=%BURNER_SN% 在 pyOCD probe JSON 中的 unique_id 精确匹配数量为 !PYOCD_PROBE_MATCH_COUNT!，已拒绝执行。": (
-                            "echo [ERROR] BURNER_SN=%BURNER_SN% matched !PYOCD_PROBE_MATCH_COUNT! probes; refusing to continue."
-                        ),
-                        "echo [INFO] 已完成 pyOCD 只读预检：target Python API 校验和 probe unique_id 精确匹配均通过。": (
-                            "echo [INFO] pyOCD read-only preflight passed."
-                        ),
-                    }
-                )
-            if script_name == "hdsc_ccid_arm_mcu_flash":
-                batch_log_replacements.update(
-                    {
-                        "echo [ERROR] 未提供固件路径，请检查任务配置中的 FIRMWARE_PATH。": (
-                            "echo [ERROR] Missing FIRMWARE_PATH. Check the task configuration."
-                        ),
-                        "echo [ERROR] 固件文件不存在: %FIRMWARE_PATH%": (
-                            "echo [ERROR] Firmware file not found: %FIRMWARE_PATH%"
-                        ),
-                        "echo [WARN] 旧任务将 HC32L130 标记为 SWD；已按 V6.04 L006 算法自动改用 UART/ISP。": (
-                            "echo [WARN] Legacy HC32L130 task requested SWD; switched to UART/ISP for V6.04 L006."
-                        ),
-                        "echo [ERROR] HDSC CCID V6.04 L006 为 HC32L130 使用 UART/ISP：RXD=PA9、TXD=PA10、BOOT=BOOT。": (
-                            "echo [ERROR] HC32L130 with HDSC CCID V6.04 L006 must use UART/ISP."
-                        ),
-                        "echo [ERROR] 当前任务接口为 %INTERFACE_TYPE%，请将任务接口改为 UART 后重试。": (
-                            "echo [ERROR] Set INTERFACE_TYPE to UART and retry."
-                        ),
-                        "echo [ERROR] HDSC CCID 烧录需要 TARGET_CHIP。": (
-                            "echo [ERROR] TARGET_CHIP is required for HDSC CCID."
-                        ),
-                        "echo [ERROR] 未找到内置 HDSC CCID agent: %HDSC_CCID_AGENT%": (
-                            "echo [ERROR] HDSC CCID agent not found: %HDSC_CCID_AGENT%"
-                        ),
-                        "echo [ERROR] 请检查 PCIDS_BUNDLED_TOOLS_DIR，或设置 HDSC_CCID_AGENT。": (
-                            "echo [ERROR] Check PCIDS_BUNDLED_TOOLS_DIR or set HDSC_CCID_AGENT."
-                        ),
-                    }
-                )
-            if script_name == "xds510plus_dsp_flash":
-                batch_log_replacements.update(
-                    {
-                        "echo [ERROR] 未提供固件路径，请检查任务配置中的 FIRMWARE_PATH。": (
-                            "echo [ERROR] Missing FIRMWARE_PATH. Check the task configuration."
-                        ),
-                        "echo [ERROR] 固件文件不存在: %FIRMWARE_PATH%": (
-                            "echo [ERROR] Firmware file not found: %FIRMWARE_PATH%"
-                        ),
-                        "echo [ERROR] XDS510plus 烧录需要目标配置文件 .ccxml，请填写 TARGET_CONFIG_FILE。": (
-                            "echo [ERROR] TARGET_CONFIG_FILE with ccxml is required for XDS510plus."
-                        ),
-                        "echo [ERROR] XDS510plus 目标配置文件不存在: %TARGET_CONFIG_FILE%": (
-                            "echo [ERROR] XDS510plus target config file not found: %TARGET_CONFIG_FILE%"
-                        ),
-                        "echo [ERROR] 目标配置不是 SEED XDS510Plus 配置: %TARGET_CONFIG_FILE%": (
-                            "echo [ERROR] TARGET_CONFIG_FILE is not a SEED XDS510Plus config: %TARGET_CONFIG_FILE%"
-                        ),
-                        "echo [ERROR] 目标配置未使用 SEED C28x 驱动: %TARGET_CONFIG_FILE%": (
-                            "echo [ERROR] TARGET_CONFIG_FILE does not use the SEED C28x driver: %TARGET_CONFIG_FILE%"
-                        ),
-                        "echo [ERROR] 未找到 CCS DSS 启动器 DSS_BAT。": (
-                            "echo [ERROR] DSS_BAT was not found."
-                        ),
-                        "echo [ERROR] 请安装包含 SEED XDS510Plus 插件的 Code Composer Studio 5.5。": (
-                            "echo [ERROR] Install Code Composer Studio 5.5 with the SEED XDS510Plus plugin."
-                        ),
-                        "echo [ERROR] CCS DSS 启动器不存在: %DSS_BAT%": (
-                            "echo [ERROR] DSS launcher not found: %DSS_BAT%"
-                        ),
-                        "echo [ERROR] CCS 5.5 Legacy UniFlash not found: %XDS510_UNIFLASH%": (
-                            "echo [ERROR] CCS 5.5 Legacy UniFlash not found: %XDS510_UNIFLASH%"
-                        ),
-                    }
-                )
-            if script_name == "mplab_icd3_pic_flash":
-                batch_log_replacements.update(
-                    {
-                        "echo [ERROR] 未提供固件路径，请检查任务配置中的 FIRMWARE_PATH。": (
-                            "echo [ERROR] Missing FIRMWARE_PATH. Check the task configuration."
-                        ),
-                        "echo [ERROR] 固件文件不存在: %FIRMWARE_PATH%": (
-                            "echo [ERROR] Firmware file not found: %FIRMWARE_PATH%"
-                        ),
-                        "echo [ERROR] 未找到 MPLAB IPE ipecmd.exe，请安装 MPLAB X IPE 后配置 IPECMD_EXE。": (
-                            "echo [ERROR] MPLAB IPE ipecmd.exe was not found. Install MPLAB X IPE or set IPECMD_EXE."
-                        ),
-                        "echo [INFO] Using MPLAB bundled Java: %MPLAB_JAVA_BIN%": (
-                            "echo [INFO] Using MPLAB bundled Java: %MPLAB_JAVA_BIN%"
-                        ),
-                        "echo [ERROR] MPLAB ICD3 烧录需要 TARGET_CHIP。": (
-                            "echo [ERROR] TARGET_CHIP is required for MPLAB ICD3."
-                        ),
-                        "echo [INFO] 已按配置跳过编程步骤。": (
-                            "echo [INFO] Programming step was skipped by configuration."
-                        ),
-                    }
-                )
-            for source_text, replacement_text in batch_log_replacements.items():
-                content_to_write = content_to_write.replace(source_text, replacement_text)
-            ascii_lines: list[str] = []
-            for line in content_to_write.splitlines(keepends=True):
-                if any(ord(char) > 127 for char in line) and line.lstrip().startswith("echo [ERROR]"):
-                    indent = line[: len(line) - len(line.lstrip())]
-                    line = f"{indent}echo [ERROR] {batch_burner_label} operation failed; inspect task parameters and preceding output.\n"
-                elif any(ord(char) > 127 for char in line) and line.lstrip().startswith("echo [WARN]"):
-                    indent = line[: len(line) - len(line.lstrip())]
-                    line = f"{indent}echo [WARN] {batch_burner_label} operation warning; inspect task parameters and preceding output.\n"
-                elif any(ord(char) > 127 for char in line) and line.lstrip().startswith("echo [INFO]"):
-                    indent = line[: len(line) - len(line.lstrip())]
-                    line = f"{indent}echo [INFO] {batch_burner_label} operation status.\n"
-                ascii_lines.append(line)
-            content_to_write = "".join(ascii_lines)
-            content_to_write = content_to_write.encode("ascii", errors="replace").decode("ascii")
+        content_to_write = (
+            prepare_windows_burner_batch(script_name, script_content)
+            if bundled_script is None and normalized_type == "bat"
+            else script_content
+        )
         use_windows_batch_compat = (
             normalized_type == "bat"
             and os.name == "nt"
@@ -6006,21 +5853,21 @@ async def _execute_script_content_locally(
         temp_file_kwargs = {"errors": "replace", "newline": ""} if use_windows_batch_compat else (
             {"newline": ""} if use_utf8_custom_batch else {}
         )
-        with tempfile.NamedTemporaryFile(
-            prefix=f"pcids_task_{task_id}_" if task_id else "pcids_task_",
-            suffix=script_ext,
-            delete=False,
-            mode="w",
-            encoding=script_encoding,
-            **temp_file_kwargs,
-        ) as temp_script:
-            temp_script.write(content_to_write)
-            temp_script_path = temp_script.name
+        if bundled_script is None:
+            with tempfile.NamedTemporaryFile(
+                prefix=f"pcids_task_{task_id}_" if task_id else "pcids_task_",
+                suffix=script_ext,
+                delete=False,
+                mode="w",
+                encoding=script_encoding,
+                **temp_file_kwargs,
+            ) as temp_script:
+                temp_script.write(content_to_write)
+                temp_script_path = temp_script.name
+            st = os.stat(temp_script_path)
+            os.chmod(temp_script_path, st.st_mode | stat.S_IEXEC)
 
-        st = os.stat(temp_script_path)
-        os.chmod(temp_script_path, st.st_mode | stat.S_IEXEC)
-
-        cmd = _build_script_exec_command(normalized_type, temp_script_path, script_name)
+        cmd = _build_script_exec_command(normalized_type, str(bundled_script) if bundled_script else temp_script_path, script_name)
         logger.info(
             "task.script.local_start | %s",
             json.dumps(
@@ -6030,6 +5877,7 @@ async def _execute_script_content_locally(
                     "timeout_seconds": timeout_seconds,
                     "burner_id": env.get("BURNER_ID"),
                     "task_id": env.get("TASK_ID"),
+                    **({"bundled_script": str(bundled_script)} if bundled_script else {}),
                 },
                 ensure_ascii=False,
             ),
@@ -6064,6 +5912,14 @@ async def _execute_script_content_locally(
             )
             return False, log_text, "脚本执行超时"
         output_failure_reason = _script_output_failure_reason(stdout, stderr)
+        if "[WRITE_VERIFY] RETRY:" in stdout:
+            logger.info(
+                "task.script.readback_retried | task_id=%s verified=%s",
+                env.get("TASK_ID"),
+                parse_write_verification_result(stdout) is True,
+            )
+            if monitor:
+                monitor.record("write-verify", "warning", "Flash 和器件信息同时读到 0xFF，已尝试软复位后重新读回")
         if not ok and output_failure_reason:
             return False, log_text, output_failure_reason
         if ok and output_failure_reason:
@@ -6116,6 +5972,7 @@ async def _execute_script_content_locally(
                 os.remove(temp_script_path)
         except Exception:
             pass
+        script_resources.close()
 
 
 async def _execute_script_via_agent(
@@ -6278,6 +6135,8 @@ async def _execute_remote_transfer_with_project_ssh(
                     return True, "\n".join(log_parts), ""
 
                 result = session.run(remote_shell_command(remote_command), timeout=timeout_seconds)
+                if bundled_install_script:
+                    result = require_linux_image_install_result(result)
                 if result.stdout:
                     log_parts.extend(["=== 远程输出 ===", result.stdout])
                 if result.stderr:
@@ -6580,18 +6439,7 @@ def _format_sylix_ftp_stage_error(stage: str, exc: Exception) -> str:
 
 
 SYLIXOS_STARTUP_FILE = "/etc/startup.sh"
-
-
-def _ftp_read_text_file(ftp_client: ftplib.FTP, remote_path: str) -> str:
-    chunks: list[bytes] = []
-    ftp_client.retrbinary(f"RETR {remote_path}", chunks.append)
-    data = b"".join(chunks)
-    return data.decode("utf-8", errors="ignore")
-
-
-def _ftp_write_text_file(ftp_client: ftplib.FTP, remote_path: str, content: str) -> None:
-    _ftp_ensure_remote_dirs(ftp_client, posixpath.dirname(remote_path) or "/")
-    ftp_client.storbinary(f"STOR {posixpath.basename(remote_path)}", io.BytesIO(content.encode("utf-8")))
+SYLIXOS_AUTOSTART_FTP_REJECTED = f"安装包已上传，但目标板 FTP 拒绝访问或更新 {SYLIXOS_STARTUP_FILE}"
 
 
 def _ensure_sylix_autostart_entry(ftp_client: ftplib.FTP, executable_path: str) -> str:
@@ -6599,20 +6447,24 @@ def _ensure_sylix_autostart_entry(ftp_client: ftplib.FTP, executable_path: str) 
     executable = str(executable_path or "").strip()
     if not executable.startswith("/"):
         executable = "/" + executable
+    command = executable.encode("utf-8")
+    content = bytearray()
     try:
-        content = _ftp_read_text_file(ftp_client, startup_path)
+        ftp_client.retrbinary(f"RETR {startup_path}", content.extend)
     except ftplib.error_perm as exc:
-        raw = str(exc)
-        if not raw.startswith("550"):
+        reply = str(exc).lower()
+        # FTP 550 can also mean access denied. Preserve the existing script in that case.
+        if content or not reply.startswith("550") or not any(
+            detail in reply for detail in ("no such file", "file not found", "does not exist")
+        ):
             raise
-        content = "#!/bin/sh\n"
-    lines = content.splitlines()
-    if executable not in {line.strip() for line in lines}:
-        if lines and lines[-1].strip():
-            lines.append("")
-        lines.append(executable)
-        content = "\n".join(lines).rstrip() + "\n"
-        _ftp_write_text_file(ftp_client, startup_path, content)
+        content.extend(b"#!/bin/sh\n")
+    if not any(line.strip() == command for line in content.splitlines()):
+        if content and not content.endswith(b"\n"):
+            content.extend(b"\n")
+        content.extend(command + b"\n")
+        ftp_client.cwd(posixpath.dirname(startup_path))
+        ftp_client.storbinary(f"STOR {posixpath.basename(startup_path)}", io.BytesIO(content))
     return startup_path
 
 
@@ -6640,7 +6492,7 @@ async def _execute_os_task_via_sylix(
     remote_artifact_path = posixpath.join(install_dir.rstrip("/") or "/", remote_name)
     log_parts = [f"翼辉部署方式：{deploy_mode}", f"目标主机：{target_ip}:{ftp_port}", f"安装目录：{install_dir}"]
 
-    def upload() -> tuple[bool, str]:
+    def upload() -> tuple[bool, str, str]:
         attempt_logs: list[str] = []
         last_error = ""
         for passive in (True, False):
@@ -6656,7 +6508,7 @@ async def _execute_os_task_via_sylix(
                 stage = "设置传输模式"
                 ftp_client.set_pasv(passive)
                 stage = "准备安装目录"
-                remote_dir = _ftp_ensure_remote_dirs(ftp_client, install_dir)
+                _ftp_ensure_remote_dirs(ftp_client, install_dir)
                 stage = "写入文件"
                 with open(used_file_path, "rb") as artifact_file:
                     ftp_client.storbinary(f"STOR {remote_name}", artifact_file)
@@ -6668,43 +6520,52 @@ async def _execute_os_task_via_sylix(
                     stage = "设置开机自启"
                     startup_path = _ensure_sylix_autostart_entry(ftp_client, remote_artifact_path)
                     attempt_logs.append(f"[INFO] 已写入开机自启：{startup_path} -> {remote_artifact_path}")
-                    if monitor:
-                        monitor.record(
-                            "sylix-autostart",
-                            "success",
-                            "开机自启写入完成",
-                            startup_file=startup_path,
-                            command=remote_artifact_path,
-                        )
                 stage = "结束会话"
                 ftp_client.quit()
                 attempt_logs.append(f"[INFO] FTP {mode_label} 上传成功：{remote_artifact_path}")
-                return True, "\n".join(attempt_logs + [f"安装包已通过 FTP 上传至：{remote_artifact_path}"])
+                return True, "\n".join(attempt_logs + [f"安装包已通过 FTP 上传至：{remote_artifact_path}"]), ""
             except Exception as exc:
                 last_error = _format_sylix_ftp_stage_error(stage, exc)
-                attempt_logs.append(f"[WARN] FTP {mode_label} 上传失败：{last_error}")
                 if ftp_client:
                     try:
                         ftp_client.close()
                     except Exception:
                         pass
-        return False, "\n".join(attempt_logs + [f"FTP 下发失败，PASV/PORT 模式均未成功：{last_error or '-'}"])
+                if stage == "设置开机自启":
+                    attempt_logs.append(f"[INFO] FTP {mode_label} 上传成功：{remote_artifact_path}")
+                    if isinstance(exc, ftplib.error_perm):
+                        last_error = (
+                            f"{SYLIXOS_AUTOSTART_FTP_REJECTED}（{exc}）。"
+                            "请检查该 FTP 账号对启动脚本的读写权限、/etc 的可写状态及剩余空间。"
+                        )
+                    else:
+                        last_error = f"安装包已上传，但配置开机自启 {SYLIXOS_STARTUP_FILE} 失败：{last_error}"
+                    return True, "\n".join(attempt_logs), last_error
+                attempt_logs.append(f"[WARN] FTP {mode_label} 上传失败：{last_error}")
+        failure = "\n".join(attempt_logs + [f"FTP 下发失败，PASV/PORT 模式均未成功：{last_error or '-'}"])
+        return False, failure, ""
 
     if monitor:
         monitor.record("sylix-upload", "running", "正在通过 FTP 下发翼辉安装包", host=target_ip, port=ftp_port)
-    ok, msg = await asyncio.to_thread(upload)
+    uploaded, msg, autostart_error = await asyncio.to_thread(upload)
     if monitor:
         monitor.record(
             "sylix-upload",
-            "success" if ok else "failed",
-            "翼辉 FTP 下发完成" if ok else "翼辉 FTP 下发失败",
+            "success" if uploaded else "failed",
+            "翼辉 FTP 下发完成" if uploaded else "翼辉 FTP 下发失败",
             host=target_ip,
             port=ftp_port,
-            reason="" if ok else msg,
+            reason="" if uploaded else msg,
         )
     log_parts.append(msg)
-    if not ok:
+    if not uploaded:
         return False, "\n".join(log_parts), msg
+    if autostart_error:
+        if monitor:
+            monitor.record("sylix-autostart", "failed", "开机自启配置失败", startup_file=SYLIXOS_STARTUP_FILE, reason=autostart_error)
+        return False, "\n".join(log_parts + [autostart_error]), autostart_error
+    if monitor and boot_autostart:
+        monitor.record("sylix-autostart", "success", "开机自启写入完成", startup_file=SYLIXOS_STARTUP_FILE, command=remote_artifact_path)
     return True, "\n".join(log_parts + ["翼辉安装包下发成功"]), ""
 
 
@@ -6744,6 +6605,17 @@ def _ensure_task_not_terminated(db: Session, task_id: int) -> None:
     ).scalar()
     if current_status is not None and _is_task_terminated_status(current_status):
         raise RuntimeError("task_terminated")
+
+
+def _commit_execution_result(db: Session, task_id: int) -> None:
+    # Serialize each task status update with a concurrent termination.
+    # The caller waits for the SQLite writer on a worker thread.
+    connection = db.connection()
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    _ensure_task_not_terminated(db, task_id)
+    db.commit()
+
 
 async def simulate_burning_process(
     task_id: int,
@@ -6843,10 +6715,10 @@ async def simulate_burning_process(
             task.config_json = json.dumps(config, ensure_ascii=False)
             db.commit()
         elif is_burning_task:
-            task.status = int(TaskStatus.FAILED)
+            _mark_task_failed(task)
             task.last_error = "未找到与当前烧录器匹配的烧录脚本"
             task.result = "未找到与当前烧录器匹配的烧录脚本，请先在脚本管理中维护关联关系。"
-            db.commit()
+            await asyncio.to_thread(_commit_execution_result, db, task_id)
             logger.warning(
                 "task.process.script_missing | %s",
                 json.dumps({"task_id": task.id, "burner_id": getattr(task, "burner_id", None)}, ensure_ascii=False),
@@ -6863,9 +6735,9 @@ async def simulate_burning_process(
             elif not image_metadata[1]:
                 image_error = "缺少制品库发布的镜像 SHA-256，请先同步 CodeArts 并确认制品提供了校验值"
             if image_error:
-                task.status = int(TaskStatus.FAILED)
+                _mark_task_failed(task)
                 task.last_error = task.result = image_error
-                db.commit()
+                await asyncio.to_thread(_commit_execution_result, db, task_id)
                 finalized = True
                 return
         task.report_snapshot_json = json.dumps({
@@ -6888,10 +6760,10 @@ async def simulate_burning_process(
                 )
             except HTTPException as exc:
                 _ensure_task_not_terminated(db, task.id)
-                task.status = int(TaskStatus.FAILED)
+                _mark_task_failed(task)
                 task.last_error = str(exc.detail)
                 task.result = str(exc.detail)
-                db.commit()
+                await asyncio.to_thread(_commit_execution_result, db, task_id)
                 finalized = True
                 return
             if encrypted_artifact_path:
@@ -6914,18 +6786,18 @@ async def simulate_burning_process(
                         )
                     except HTTPException as refresh_exc:
                         _ensure_task_not_terminated(db, task.id)
-                        task.status = int(TaskStatus.FAILED)
+                        _mark_task_failed(task)
                         task.last_error = f"执行前解密制品失败: {str(exc)}；重新下载失败: {refresh_exc.detail}"
                         task.result = f"执行前无法解密仓库制品，且自动重新下载失败：{refresh_exc.detail}"
-                        db.commit()
+                        await asyncio.to_thread(_commit_execution_result, db, task_id)
                         finalized = True
                         return
                     except (ArtifactDecryptionError, ArtifactKeyValidationError, ArtifactPermissionDeniedError) as refresh_exc:
                         _ensure_task_not_terminated(db, task.id)
-                        task.status = int(TaskStatus.FAILED)
+                        _mark_task_failed(task)
                         task.last_error = f"执行前重新下载后解密制品失败: {str(refresh_exc)}"
                         task.result = "执行前重新下载仓库制品后仍无法解密，请检查主密钥、文件权限或文件完整性后重试。"
-                        db.commit()
+                        await asyncio.to_thread(_commit_execution_result, db, task_id)
                         logger.exception(
                             "task.process.decrypt_artifact_refresh_failed | %s",
                             json.dumps({"task_id": task.id, "repository_id": task.repository_id, "error": str(refresh_exc)}, ensure_ascii=False),
@@ -6934,10 +6806,10 @@ async def simulate_burning_process(
                         return
                 except (ArtifactDecryptionError, ArtifactKeyValidationError, ArtifactPermissionDeniedError) as exc:
                     _ensure_task_not_terminated(db, task.id)
-                    task.status = int(TaskStatus.FAILED)
+                    _mark_task_failed(task)
                     task.last_error = f"执行前解密制品失败: {str(exc)}"
                     task.result = "执行前无法解密仓库制品，请检查主密钥、文件权限或文件完整性后重试。"
-                    db.commit()
+                    await asyncio.to_thread(_commit_execution_result, db, task_id)
                     logger.exception(
                         "task.process.decrypt_artifact_failed | %s",
                         json.dumps({"task_id": task.id, "repository_id": task.repository_id, "error": str(exc)}, ensure_ascii=False),
@@ -7042,6 +6914,11 @@ async def simulate_burning_process(
         def _set_task_result(*parts: Optional[str]) -> None:
             task.result = _compose_execution_result(*parts)
 
+        def _publish_live_result(*parts: Optional[str]) -> None:
+            # A busy SQLite writer must never stall the pipe that drains tool output.
+            if TASK_ACTIVE_RUN_TOKENS.get(task_id) == run_token:
+                TASK_LIVE_RESULTS[task_id] = (run_token, _compose_execution_result(*parts))
+
         def _append_script_execution_log(attempt_no: int, log_text: Optional[str]) -> None:
             text = str(log_text or "").strip()
             if not text:
@@ -7081,10 +6958,10 @@ async def simulate_burning_process(
             nonlocal artifact_hash_error
             _ensure_task_not_terminated(db, task.id)
             if used_file_path:
+                execution_monitor.record("artifact", "running", "正在计算制品 MD5/SHA256", file=used_file_path)
+                _set_task_result("正在计算制品 MD5/SHA256...")
+                await asyncio.to_thread(_commit_execution_result, db, task_id)
                 try:
-                    execution_monitor.record("artifact", "running", "正在计算制品 MD5/SHA256", file=used_file_path)
-                    _set_task_result("正在计算制品 MD5/SHA256...")
-                    db.commit()
                     md5v, sha256v = await asyncio.wait_for(
                         asyncio.to_thread(_compute_hashes, used_file_path),
                         timeout=min(max(timeout_seconds_value, 30), 120),
@@ -7165,31 +7042,30 @@ async def simulate_burning_process(
 
             if not task.version_check:
                 execution_monitor.record("consistency", "skipped", "VERSION CONSISTENCY CHECK OFF")
-            _set_task_result("执行前校验完成")
-            db.commit()
 
         async def rollback_step():
             _ensure_task_not_terminated(db, task.id)
             task.rollback_count = (getattr(task, "rollback_count", 0) or 0) + 1
             execution_monitor.record("rollback", "running", "开始执行自动回滚", rollback_count=task.rollback_count)
             _set_task_result("烧录失败，正在执行自动回滚..." if is_burning_task else "安装失败，正在执行自动回滚...")
-            db.commit()
+            await asyncio.to_thread(_commit_execution_result, db, task_id)
             await asyncio.sleep(2)
             task.rollback_result = "回滚完成"
             execution_monitor.record("rollback", "success", "自动回滚完成", rollback_count=task.rollback_count)
-            db.commit()
+            await asyncio.to_thread(_commit_execution_result, db, task_id)
 
         env_ok = await run_environment_script()
         if not env_ok:
             _ensure_task_not_terminated(db, task.id)
-            task.status = int(TaskStatus.FAILED)
-            db.commit()
+            _mark_task_failed(task)
+            await asyncio.to_thread(_commit_execution_result, db, task_id)
             logger.warning("task.process.environment_failed | %s", json.dumps({"task_id": task.id, "last_error": task.last_error}, ensure_ascii=False))
             finalized = True
             return
 
         for attempt in range(retries + 1):
             _ensure_task_not_terminated(db, task.id)
+            TASK_LIVE_RESULTS.pop(task_id, None)
             task.attempt_count = attempt + 1
             config["_write_verify_result"] = None
             task.config_json = json.dumps(config, ensure_ascii=False)
@@ -7223,7 +7099,7 @@ async def simulate_burning_process(
                     f"正在通过 {connection_protocol} 连接目标主机 {task.target_ip or '-'}:{task.target_port or '-'} "
                     f"（第 {task.attempt_count} 次，用户：{login_username}，认证方式：{auth_type}）"
                 )
-            db.commit()
+            await asyncio.to_thread(_commit_execution_result, db, task_id)
 
             await asyncio.sleep(2)
             _ensure_task_not_terminated(db, task.id)
@@ -7236,7 +7112,7 @@ async def simulate_burning_process(
             else:
                 execution_monitor.record("prepare", "running", "正在准备文件下发与执行环境", target=task.target_ip or "")
                 _set_task_result("混合协同链路检查通过，正在准备文件下发..." if is_hybrid_task else "目标主机连接成功，正在准备安装环境...")
-            db.commit()
+            await asyncio.to_thread(_commit_execution_result, db, task_id)
 
             await asyncio.sleep(3)
             _ensure_task_not_terminated(db, task.id)
@@ -7259,7 +7135,7 @@ async def simulate_burning_process(
                     if is_hybrid_task
                     else f"安装环境准备完成，开始下发安装包到 {install_dir or '/'}..."
                 )
-            db.commit()
+            await asyncio.to_thread(_commit_execution_result, db, task_id)
 
             if task_type == "os" and os_type == "yinghui":
                 _ensure_task_not_terminated(db, task.id)
@@ -7290,10 +7166,10 @@ async def simulate_burning_process(
                     execution_monitor.record("sylix-precheck", "failed", "翼辉 FTP 目标目录写入验证失败", reason=script_failure_reason)
                     script_execution_log = script_failure_reason
                     _append_script_execution_log(task.attempt_count, script_execution_log)
-                    task.status = int(TaskStatus.FAILED)
+                    _mark_task_failed(task)
                     task.last_error = script_failure_reason
                     task.result = _compose_execution_result("\n\n".join(script_execution_logs))
-                    db.commit()
+                    await asyncio.to_thread(_commit_execution_result, db, task_id)
                     finalized = True
                     return
                 finally:
@@ -7313,11 +7189,11 @@ async def simulate_burning_process(
             # We preserve compute_and_check which verifies file integrity/checksums.
             execution_monitor.record("precheck", "running", "开始执行制品完整性与版本校验")
             _set_task_result("开始执行制品完整性与版本校验...")
-            db.commit()
+            await asyncio.to_thread(_commit_execution_result, db, task_id)
             await compute_and_check()
             execution_monitor.record("precheck", "success", "执行前校验完成，准备进入烧录流程")
             _set_task_result("执行前校验完成，准备进入烧录流程...")
-            db.commit()
+            await asyncio.to_thread(_commit_execution_result, db, task_id)
 
             # Base success on consistency and integrity logic first
             is_success = True
@@ -7363,8 +7239,7 @@ async def simulate_burning_process(
                             rendered = execution_monitor.render()
                             if rendered and rendered != last_rendered:
                                 last_rendered = rendered
-                                _set_task_result("\n\n".join([*script_execution_logs, rendered]))
-                                db.commit()
+                                _publish_live_result("\n\n".join([*script_execution_logs, rendered]))
                             await asyncio.sleep(1)
 
                     live_monitor_task = asyncio.create_task(_flush_hybrid_monitor())
@@ -7386,8 +7261,7 @@ async def simulate_burning_process(
                             live_monitor_task.cancel()
                         rendered = execution_monitor.render()
                         if rendered:
-                            _set_task_result("\n\n".join([*script_execution_logs, rendered]))
-                            db.commit()
+                            _publish_live_result("\n\n".join([*script_execution_logs, rendered]))
                 except Exception as e:
                     script_execution_success = False
                     script_failure_reason = f"混合协同执行异常：{str(e).strip() or e.__class__.__name__}"
@@ -7434,7 +7308,7 @@ async def simulate_burning_process(
                                 execution_monitor.record("script", "failed", "执行前烧录器复检失败", reason=burner_issue)
                                 _append_script_execution_log(task.attempt_count, script_execution_log)
                                 _set_task_result("\n\n".join(script_execution_logs) or script_execution_log)
-                                db.commit()
+                                await asyncio.to_thread(_commit_execution_result, db, task_id)
                                 logger.warning(
                                     "task.process.recheck_failed | %s",
                                     json.dumps({"task_id": task.id, "burner_id": getattr(task, "burner_id", None), "issue": burner_issue}, ensure_ascii=False),
@@ -7443,13 +7317,13 @@ async def simulate_burning_process(
 
                         execution_monitor.record("script", "running", "开始执行脚本", script_name=resolved_script.name or "", mode="agent" if _build_task_agent_url(task, burner) else "local")
                         _set_task_result(f"开始执行物理烧录脚本：{resolved_script.name}..." if is_burning_task else f"开始执行安装脚本：{resolved_script.name}...")
-                        db.commit()
+                        await asyncio.to_thread(_commit_execution_result, db, task_id)
 
                         agent_runtime_url = _build_task_agent_url(task, burner)
                         if agent_runtime_url:
                             task.agent_run_id = uuid.uuid4().hex
                             task.agent_run_url = agent_runtime_url
-                            db.commit()
+                            await asyncio.to_thread(_commit_execution_result, db, task_id)
                             try:
                                 script_execution_success, script_execution_log, script_failure_reason = await _execute_script_via_agent(
                                     agent_runtime_url,
@@ -7465,26 +7339,26 @@ async def simulate_burning_process(
                             except Exception:
                                 task.agent_recovery_pending = 1
                                 _set_task_result(AGENT_RECOVERY_NOTICE)
-                                db.commit()
+                                await asyncio.to_thread(_commit_execution_result, db, task_id)
                                 logger.exception("task.process.agent_outcome_unknown | task_id=%s", task.id)
                                 return
                             task.agent_run_id = None
                             task.agent_run_url = None
-                            db.commit()
+                            await asyncio.to_thread(_commit_execution_result, db, task_id)
                         else:
                             live_script_chunks: list[str] = []
-                            last_live_commit_at = 0.0
+                            last_live_publish_at = 0.0
                             allow_live_script_output = _should_stream_local_script_output(
                                 resolved_script.name or "", resolved_script.type, is_burning_task,
                             )
 
                             async def _append_live_script_output(_stream_name: str, text: str) -> None:
-                                nonlocal last_live_commit_at
+                                nonlocal last_live_publish_at, live_text
                                 live_script_chunks.append(text)
                                 now = time.monotonic()
-                                if now - last_live_commit_at < 0.7:
+                                if now - last_live_publish_at < 0.7:
                                     return
-                                last_live_commit_at = now
+                                last_live_publish_at = now
                                 live_text = "".join(live_script_chunks).strip()
                                 if not live_text:
                                     return
@@ -7495,8 +7369,7 @@ async def simulate_burning_process(
                                     f"=== 脚本实时输出 ===\n"
                                     f"{live_text}"
                                 )
-                                _set_task_result("\n\n".join([*script_execution_logs, live_log]))
-                                db.commit()
+                                _publish_live_result("\n\n".join([*script_execution_logs, live_log]))
 
                             script_execution_success, script_execution_log, script_failure_reason = await _execute_script_content_locally(
                                 resolved_script.content,
@@ -7513,6 +7386,8 @@ async def simulate_burning_process(
                             elif script_failure_reason == "脚本执行失败":
                                 script_failure_reason = "烧录脚本执行失败" if is_burning_task else "安装脚本执行失败"
                     except RuntimeError as e:
+                        if str(e) in {"task_stale", "task_terminated"}:
+                            raise
                         if str(e) not in {"burner_recheck_failed", "script_timeout"}:
                             script_execution_success = False
                             script_failure_reason = f"脚本执行异常：{str(e).strip() or e.__class__.__name__}"
@@ -7528,6 +7403,8 @@ async def simulate_burning_process(
                                 json.dumps({"task_id": task.id, "error": str(e)}, ensure_ascii=False),
                             )
                     except Exception as e:
+                        if isinstance(e, OperationalError):
+                            raise
                         script_execution_success = False
                         script_failure_reason = f"脚本执行异常：{str(e).strip() or e.__class__.__name__}"
                         script_execution_log = _build_task_exception_log(
@@ -7593,7 +7470,7 @@ async def simulate_burning_process(
                 success_prefix = execution_success_message(task_type, config.get("_write_verify_result"))
                 execution_monitor.record("task", "success", "任务执行完成", attempt=task.attempt_count)
                 task.result = _compose_execution_result(f"{success_prefix}总耗时 {_task_duration_seconds(task)} 秒。", "\n\n".join(script_execution_logs))
-                db.commit()
+                await asyncio.to_thread(_commit_execution_result, db, task_id)
                 logger.info(
                     "task.process.success | %s",
                     json.dumps({"task_id": task.id, "attempt": task.attempt_count, "burner_id": getattr(task, "burner_id", None)}, ensure_ascii=False),
@@ -7639,7 +7516,8 @@ async def simulate_burning_process(
                     ),
                     "\n\n".join(script_execution_logs),
                 )
-            db.commit()
+            await asyncio.to_thread(_commit_execution_result, db, task_id)
+            TASK_LIVE_RESULTS.pop(task_id, None)
             logger.warning(
                 "task.process.attempt_failed | %s",
                 json.dumps(
@@ -7653,6 +7531,9 @@ async def simulate_burning_process(
                 ),
             )
 
+            if attempt_failure_reason.startswith(SYLIXOS_AUTOSTART_FTP_REJECTED):
+                execution_monitor.record("retry", "skipped", "目标板拒绝修改启动脚本，跳过自动重试")
+                break
             if board_mismatch or attempt_failure_reason in {"制品校验值计算失败", "版本一致性比对失败", "完整性校验失败", AGENT_BUSY}:
                 execution_monitor.record("retry", "skipped", "确定性校验失败，不执行设备回滚或重复重试")
                 break
@@ -7667,9 +7548,8 @@ async def simulate_burning_process(
                 await rollback_step()
 
         _ensure_task_not_terminated(db, task.id)
-        task.status = int(TaskStatus.FAILED)
-        task.finished_at = datetime.utcnow()
-        db.commit()
+        _mark_task_failed(task)
+        await asyncio.to_thread(_commit_execution_result, db, task_id)
         logger.warning(
             "task.process.failed | %s",
             json.dumps({"task_id": task.id, "last_error": task.last_error, "attempt_count": getattr(task, "attempt_count", None)}, ensure_ascii=False),
@@ -7677,8 +7557,9 @@ async def simulate_burning_process(
         finalized = True
     except RuntimeError as exc:
         if str(exc) == "task_terminated" and task:
+            db.refresh(task)
             _finalize_task_as_terminated(task)
-            db.commit()
+            await asyncio.to_thread(db.commit)
             finalized = True
         elif str(exc) == "task_stale":
             logger.info("task.process.stale_exit | %s", json.dumps({"task_id": task_id}, ensure_ascii=False))
@@ -7688,7 +7569,7 @@ async def simulate_burning_process(
                 db.rollback()
                 db.refresh(task)
                 _finalize_task_after_unhandled_exception(task, exc)
-                db.commit()
+                await asyncio.to_thread(db.commit)
                 finalized = True
     except Exception as exc:
         logger.exception("task.process.unhandled_exception | task_id=%s", task_id)
@@ -7696,7 +7577,7 @@ async def simulate_burning_process(
             db.rollback()
             db.refresh(task)
             _finalize_task_after_unhandled_exception(task, exc)
-            db.commit()
+            await asyncio.to_thread(db.commit)
             finalized = True
     finally:
         if task and finalized:
@@ -7704,7 +7585,7 @@ async def simulate_burning_process(
                 task.finished_at = datetime.utcnow()
             if int(task.status or 0) == int(TaskStatus.SUCCESS):
                 task.progress_percent = 100
-            db.commit()
+            await asyncio.to_thread(db.commit)
             config = parse_json_object(task.config_json) if task.config_json else {}
 
             os_type = str(config.get("os_type") or "").strip().lower()
@@ -7733,6 +7614,7 @@ async def simulate_burning_process(
                 history_product = db.get(Product, task.product_id)
                 if history_product:
                     task.serial_number = str(history_product.serial_number or "").strip() or None
+            termination_requested_at = _task_display_time(task.termination_requested_at)
             log_data = {
                 "serial_number": task.serial_number,
                 "task_id": task.id,
@@ -7767,7 +7649,7 @@ async def simulate_burning_process(
                 "status": getattr(task, "status", None),
                 "status_text": _resolve_task_status_text(getattr(task, "status", None)),
                 "termination_reason": getattr(task, "termination_reason", None),
-                "termination_requested_at": getattr(task, "termination_requested_at", None),
+                "termination_requested_at": termination_requested_at.isoformat() if termination_requested_at else None,
                 "terminated_by_user_id": getattr(task, "terminated_by_user_id", None),
             }
 
@@ -7788,7 +7670,7 @@ async def simulate_burning_process(
                     log_data=json.dumps(log_data, ensure_ascii=False),
                 )
                 db.add(record)
-                db.commit()
+                await asyncio.to_thread(db.commit)
                 _create_task_message(
                     db,
                     task,
@@ -7798,7 +7680,7 @@ async def simulate_burning_process(
                     detail_content,
                     os_name=os_name,
                 )
-                db.commit()
+                await asyncio.to_thread(db.commit)
                 logger.info(
                     "task.process.record_written | %s",
                     json.dumps({"task_id": task.id, "result": execution_result}, ensure_ascii=False),
@@ -7823,6 +7705,7 @@ async def simulate_burning_process(
         except Exception:
             pass
         if TASK_ACTIVE_RUN_TOKENS.get(task_id) == run_token:
+            TASK_LIVE_RESULTS.pop(task_id, None)
             TASK_ACTIVE_RUN_TOKENS.pop(task_id, None)
         CURRENT_TASK_RUN_TOKEN.reset(token_context)
         db.close()
@@ -8319,11 +8202,11 @@ def task_to_dict(
         "config_json": _redact_task_config_json(t.config_json),
         "status": t.status,
         "status_text": _resolve_task_status_text(getattr(t, "status", None)),
-        "write_verify_result": _parse_json_object(t.config_json).get("_write_verify_result") if _get_task_type(t) == "board" else None,
+        "write_verify_result": _get_task_write_verify_result(t),
         "progress_percent": getattr(t, "progress_percent", None),
         "started_at": _task_display_time(getattr(t, "started_at", None)),
         "finished_at": _task_display_time(getattr(t, "finished_at", None)),
-        "result": normalize_text(t.result),
+        "result": normalize_text(_visible_task_result(t)),
         "termination_reason": normalize_text(getattr(t, "termination_reason", None)),
         "termination_requested_at": _task_display_time(getattr(t, "termination_requested_at", None)),
         "terminated_by_user_id": getattr(t, "terminated_by_user_id", None),
@@ -8687,8 +8570,7 @@ def _prepare_submission_config(db: Session, task: BurningTask, current_user: Use
 
 @router.post("/preflight", response_model=Response)
 async def preflight_task(task_data: TaskCreate, db: Session = Depends(get_db),
-                         current_user: User = Depends(get_current_user),
-                         _: None = Depends(require_permission("burning:add"))):
+                         current_user: User = Depends(get_current_user)):
     task = BurningTask(**task_data.model_dump(exclude={"auto_execute", "override_token", "project_key"}))
     repo, burner, config = _prepare_submission_config(db, task, current_user, task_data.project_key)
     checks = await _submission_checks(db, task, repo, config, burner, current_user, preflight_only=True)
@@ -8703,8 +8585,7 @@ async def preflight_task(task_data: TaskCreate, db: Session = Depends(get_db),
 
 @router.post("/{task_id}/preflight", response_model=Response)
 async def preflight_existing_task(task_id: int, db: Session = Depends(get_db),
-                                  current_user: User = Depends(get_current_user),
-                                  _: None = Depends(require_permission("burning:add"))):
+                                  current_user: User = Depends(get_current_user)):
     source = _get_scoped_task_or_404(db, current_user, task_id)
     if _is_task_active_status(source.status):
         raise HTTPException(status_code=409, detail="任务正在执行中")
@@ -8719,7 +8600,6 @@ async def create_task(
     request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("burning:add")),
 ):
     """创建烧录任务。
 
@@ -8862,7 +8742,7 @@ async def terminate_task(
         cleanup_result = await _terminate_task_runtime_processes(task_id, task, db)
         if int(task.status or 0) == int(TaskStatus.TERMINATING):
             _finalize_task_as_terminated(task)
-            db.commit()
+            await asyncio.to_thread(db.commit)
             db.refresh(task)
         return {
             "code": 0,
@@ -8878,15 +8758,19 @@ async def terminate_task(
         raise HTTPException(status_code=400, detail="当前任务不是执行中状态，无法终止")
 
     reason = str(payload.reason or "").strip()
-    terminated = _request_task_termination(db, task, current_user=current_user, reason=reason)
-    if not terminated:
+    try:
+        terminated = await asyncio.to_thread(_request_task_termination, db, task, current_user=current_user, reason=reason)
+    except OperationalError as exc:
         db.rollback()
+        if not _is_sqlite_write_lock_error(exc):
+            raise
+        raise HTTPException(status_code=409, detail="数据库正在写入，终止请求尚未提交，请稍后重试。") from exc
+    if not terminated:
         latest = db.query(BurningTask).filter(BurningTask.id == task_id).first()
         if latest and int(latest.status or 0) in {int(TaskStatus.TERMINATING), int(TaskStatus.TERMINATED)}:
             return {"code": 0, "message": "任务正在终止中", "data": {"id": latest.id, "status": latest.status}}
         raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
 
-    db.commit()
     db.refresh(task)
     _write_task_operation_log(
         db,
@@ -8908,13 +8792,13 @@ async def terminate_task(
             "operator_username": getattr(current_user, "username", None),
         },
     )
-    db.commit()
+    await asyncio.to_thread(db.commit)
 
     cleanup_result = await _terminate_task_runtime_processes(task_id, task, db)
     db.refresh(task)
     if int(task.status or 0) == int(TaskStatus.TERMINATING):
         _finalize_task_as_terminated(task)
-        db.commit()
+        await asyncio.to_thread(db.commit)
         db.refresh(task)
 
     return {
@@ -8966,7 +8850,8 @@ async def get_task_status(
             "status": task.status,
             "status_text": _resolve_task_status_text(getattr(task, "status", None)),
             "progress_percent": getattr(task, "progress_percent", None),
-            "result": task.result,
+            "write_verify_result": _get_task_write_verify_result(task),
+            "result": _visible_task_result(task),
             "last_error": task.last_error,
             "attempt_count": getattr(task, "attempt_count", None),
             "started_at": _task_display_time(getattr(task, "started_at", None)),
@@ -9004,7 +8889,8 @@ async def stream_task_events(
                     "status": task.status,
                     "status_text": _resolve_task_status_text(getattr(task, "status", None)),
                     "progress_percent": getattr(task, "progress_percent", None),
-                    "result": task.result,
+                    "write_verify_result": _get_task_write_verify_result(task),
+                    "result": _visible_task_result(task),
                     "last_error": task.last_error,
                     "attempt_count": getattr(task, "attempt_count", None),
                     "started_at": _task_display_time(getattr(task, "started_at", None)).isoformat() if getattr(task, "started_at", None) else None,
@@ -9069,6 +8955,24 @@ async def update_task(
     }
 
 
+def _delete_inactive_task(db: Session, current_user: User, task_id: int) -> None:
+    # Restore the timeout on the exact pooled connection before commit or rollback
+    # can return it to the pool. Reserve the write before checking task status.
+    with closing(db.connection().connection.cursor()) as cursor:
+        original_timeout = cursor.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            cursor.execute("PRAGMA busy_timeout = 1000")
+            db.execute(text("BEGIN IMMEDIATE"))
+            task = _get_scoped_task_or_404(db, current_user, task_id)
+            if _is_task_active_status(task.status):
+                raise HTTPException(status_code=400, detail="执行中或终止中的任务不能删除，请先终止任务并等待状态收口")
+            db.delete(task)
+            db.flush()
+        finally:
+            cursor.execute(f"PRAGMA busy_timeout = {int(original_timeout)}")
+    db.commit()
+
+
 @router.delete("/{task_id}", response_model=Response)
 async def delete_task(
     task_id: int,
@@ -9081,18 +8985,8 @@ async def delete_task(
     # source task may be deleted. Keep the source independently deletable,
     # but turn transient SQLite writer contention into a business response.
     for attempt in range(3):
-        task = _get_scoped_task_or_404(db, current_user, task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="任务不存在")
-        if _is_task_active_status(task.status):
-            raise HTTPException(status_code=400, detail="执行中或终止中的任务不能删除，请先终止任务并等待状态收口")
-
         try:
-            # Avoid spending the service-wide 30-second busy timeout on an
-            # interactive delete action; retry briefly instead.
-            db.connection().exec_driver_sql("PRAGMA busy_timeout = 1000")
-            db.delete(task)
-            db.commit()
+            await asyncio.to_thread(_delete_inactive_task, db, current_user, task_id)
             break
         except OperationalError as exc:
             db.rollback()
@@ -9104,13 +8998,6 @@ async def delete_task(
                     detail="任务执行正在更新状态，暂时无法删除原任务，请稍后重试。",
                 ) from exc
             await asyncio.sleep(0.15 * (attempt + 1))
-        finally:
-            # Connections are pooled; restore the standard timeout before the
-            # request session returns its connection to the pool.
-            try:
-                db.connection().exec_driver_sql("PRAGMA busy_timeout = 30000")
-            except Exception:
-                pass
 
     return {
         "code": 0,

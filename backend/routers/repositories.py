@@ -4346,15 +4346,24 @@ def _is_super_admin(current_user: User) -> bool:
 def _member_project_keys(db: Session, current_user: User):
     return db.query(RepositoryProjectMember.project_key).filter(RepositoryProjectMember.user_id == current_user.id)
 
-def _require_project_permission(db: Session, project_key: str, current_user: User, perm_key: str) -> None:
-    if _is_super_admin(current_user):
-        return
+def _project_action_permissions(
+    db: Session, project_key: str, current_user: User, groups: Optional[dict] = None,
+) -> tuple[Optional[str], dict]:
     role = _get_current_user_project_role(db, project_key, current_user)
+    if not role and _is_super_admin(current_user):
+        role = "admin"
+    if not role:
+        return None, {}
+    if groups is None:
+        groups = _get_project_permissions_by_group(db, project_key)
+    return role, dict(groups.get("admin" if role == "admin" else "member") or {})
+
+
+def _require_project_permission(db: Session, project_key: str, current_user: User, perm_key: str) -> None:
+    role, permissions = _project_action_permissions(db, project_key, current_user)
     if not role:
         raise HTTPException(status_code=403, detail="无项目权限")
-    cfg = _get_project_permissions_by_group(db, project_key)
-    group_cfg = cfg.get(role) if role in ["admin", "member"] else cfg.get("member")
-    if not bool((group_cfg or {}).get(perm_key)):
+    if not permissions.get(perm_key):
         raise HTTPException(status_code=403, detail="无权限执行该操作")
 
 def _apply_repository_scope(query, db: Session, current_user: User):
@@ -8032,7 +8041,6 @@ def get_codearts_download_progress(
     progress_id: uuid.UUID,
     response: FastAPIResponse,
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:download")),
 ):
     response.headers["Cache-Control"] = "no-store"
     return {"code": 0, "message": "success", "data": get_download_progress(current_user.id, progress_id.hex)}
@@ -8043,7 +8051,6 @@ async def download_codearts_artifact_to_server(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:download")),
 ):
     progress_id = str(payload.get("progress_id") or "").strip()
     if not progress_id:
@@ -8496,7 +8503,6 @@ async def download_codearts_artifact_to_local(
     id: Optional[int] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:download")),
 ):
     project_id = str(project_id or "").strip()
     download_uri = str(download_uri or "").strip()
@@ -8752,7 +8758,6 @@ async def delete_project(
     project_key: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:delete")),
 ):
     _log_event("repository.project.delete.start", **_current_user_log_context(current_user), project_key=project_key)
     _ensure_project_member_seed(db, project_key, current_user)
@@ -8898,7 +8903,6 @@ async def list_project_invite_candidates(
     keyword: Optional[str] = Query(None, max_length=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:perm_change")),
 ):
     _require_project_permission(db, project_key, current_user, "invite_user")
     existing_members = db.query(RepositoryProjectMember.user_id).filter_by(project_key=project_key)
@@ -8919,7 +8923,6 @@ async def invite_project_member(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:perm_change")),
 ):
     from backend.models.user import User as UserModel
     _ensure_project_member_seed(db, project_key, current_user)
@@ -8987,7 +8990,6 @@ async def update_project_member_role(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:perm_change")),
 ):
     _ensure_project_member_seed(db, project_key, current_user)
     if not _is_super_admin(current_user) and _get_current_user_project_role(db, project_key, current_user) != "admin":
@@ -9020,7 +9022,6 @@ async def delete_project_member(
     user_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:perm_change")),
 ):
     _ensure_project_member_seed(db, project_key, current_user)
     _require_project_permission(db, project_key, current_user, "delete_user")
@@ -9055,12 +9056,7 @@ async def get_project_permissions(
     if data_scope != "all":
         _require_project_membership(db, project_key, current_user)
     cfg = _get_project_permissions_by_group(db, project_key)
-    current_role = "admin" if _is_super_admin(current_user) else _get_current_user_project_role(db, project_key, current_user)
-    effective_permissions = (
-        _default_permission_config_for_group("admin")
-        if _is_super_admin(current_user)
-        else dict(cfg.get("admin" if current_role == "admin" else "member") or {}) if current_role else {}
-    )
+    current_role, effective_permissions = _project_action_permissions(db, project_key, current_user, cfg)
     _log_event(
         "repository.project_permissions.get",
         **_current_user_log_context(current_user),
@@ -9085,7 +9081,6 @@ async def set_project_permissions(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:perm_change")),
 ):
     _ensure_project_member_seed(db, project_key, current_user)
     if not _is_super_admin(current_user) and _get_current_user_project_role(db, project_key, current_user) != "admin":
@@ -9120,12 +9115,7 @@ async def set_project_permissions(
         project_key=project_key,
         group=group or "all",
     )
-    current_role = "admin" if _is_super_admin(current_user) else _get_current_user_project_role(db, project_key, current_user)
-    effective_permissions = (
-        _default_permission_config_for_group("admin")
-        if _is_super_admin(current_user)
-        else dict(next_cfg.get(current_role) or {})
-    )
+    current_role, effective_permissions = _project_action_permissions(db, project_key, current_user, next_cfg)
     return {
         "code": 0,
         "message": "保存成功",
@@ -9279,7 +9269,6 @@ async def download_repository_file(
     repo_id_db: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:download")),
 ):
     repo = _apply_repository_scope(db.query(Repository), db, current_user).filter(Repository.id == repo_id_db).first()
     if not repo:
@@ -9509,7 +9498,6 @@ async def delete_repository_artifact(
     scope: str = Query("all"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:delete")),
 ):
     repo = _get_scoped_repository_or_404(db, current_user, repo_id_db)
     if not repo:
@@ -9587,7 +9575,6 @@ async def delete_repository(
     repo_id_db: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    _: None = Depends(require_permission("repository:delete")),
 ):
     repo = _get_scoped_repository_or_404(db, current_user, repo_id_db)
     if not repo:

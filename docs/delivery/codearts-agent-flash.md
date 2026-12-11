@@ -2,6 +2,8 @@
 
 `scripts/pcids-flash.cmd` 是 CodeArts Build Windows Agent 的统一烧录入口。它只会调用 PCIDS 已登记的系统烧录脚本；`--config-json` 中未被该脚本读取的字段不能写入流水线配置。
 
+CodeArts 流水线在连接烧录器的 Windows 工位本机运行这些命令。PCIDS 界面选中远程设备后，主机通过 PCIDS Agent 下发固件和脚本，见文末「远程执行与状态说明」。
+
 本文档以当前代码为准：每个示例只传入对应脚本会实际读取的参数。`retry_count`、`integrity` 和 `timeout_minutes` 不属于此入口的有效运行参数：入口不会执行重试、完整性校验或全局超时控制，禁止在 CodeArts 示例中使用它们。
 
 ## 通用调用方式
@@ -56,16 +58,15 @@ $logDir = "$env:WORKSPACE\pcids-logs"
 
 | 工作流 | 必填 CLI 参数 | 会实际读取的 `--config-json` 字段 |
 | --- | --- | --- |
-| ST-LINK | `--target-chip`、`--burner-sn` | `interface_type`、`erase_mode`（仅全片擦除）、`write_speed_khz`、`.bin` 的 `start_address`、`completion_action` |
-| J-LINK | `--burner-sn`，以及 `--target-chip` 或 `--board` | `interface_type`（SWD/JTAG）、`erase_mode`（仅全片擦除）、`write_speed_khz`、`start_address`、`completion_action` |
-| PW-LINK / PWLINK2 | `--target-chip`、`--burner-sn` | `interface_type`（SWD/JTAG）、`erase_mode`（全片/扇区）、`write_speed_khz`、`.bin` 的 `start_address`、`completion_action` |
-| GDLINK | `--target-chip`、`--burner-sn` | `interface_type`（SWD/JTAG）、`erase_mode`（仅全片擦除）、`write_speed_khz`、`start_address`、`completion_action` |
-| SWD 下载器 | `--target-chip`、`--burner-sn` | `interface_type`（SWD/JTAG）、`erase_mode`（全片/扇区）、`write_speed_khz`、`.bin` 的 `start_address`、`completion_action` |
-| HDSC CCID | `--target-chip` | `interface_type`（必须 UART）、`write_speed_khz`（UART 波特率）、`erase_mode`（仅全片/不擦除）、`completion_action`（复位运行/不处理） |
-| XDS510plus | `--target-chip TMS320F28335` | `target_config_file`；留空则使用内置 SEED 配置。擦除与复位是固定行为。 |
+| ST-LINK | `--target-chip`、`--burner-sn` | `interface_type`、`erase_mode`（仅全片擦除）、`write_speed_khz`、`.bin` 的 `start_address`、`completion_action`、`write_verify` |
+| J-LINK | `--target-chip`、`--burner-sn` | `interface_type`（SWD/JTAG）、`erase_mode`（仅全片擦除）、`write_speed_khz`、`start_address`、`completion_action`、`write_verify`（仅控制 pyOCD 回退路径） |
+| PW-LINK / PWLINK2 | `--target-chip`、`--burner-sn` | `interface_type`（SWD/JTAG）、`erase_mode`（全片/扇区）、`write_speed_khz`、`.bin` 的 `start_address`、`completion_action`、`write_verify` |
+| GDLINK | `--target-chip`、`--burner-sn` | `interface_type`（SWD/JTAG）、`erase_mode`（仅全片擦除）、`write_speed_khz`、`start_address`、`completion_action`、`write_verify`（原厂 GDLink CLI 或 pyOCD 路径） |
+| HDSC CCID | `--target-chip` | `interface_type`（必须 UART）、`write_speed_khz`（UART 波特率）、`erase_mode`（`全片擦除` 或 `不预擦除`）、`completion_action`（复位运行/不处理） |
+| XDS510plus | `--target-chip TMS320F28335` | `target_config_file`（留空使用内置 SEED 配置）、`write_verify`。擦除与复位是固定行为。 |
 | MPLAB ICD 3 | `--target-chip` | `erase_mode`、`eeprom_write`、`blank_check`、`execute_program`、`completion_action`、`write_verify` |
 | AL321 SRAM | `--burner-sn`、`.bit` 固件 | `execution_operation:"SRAM下载"`；其余字段因实际走 AMD 或 openFPGALoader 路径而不作为统一承诺。 |
-| AL321 Flash | `--burner-sn`、`.bin` 固件 | `execution_operation:"Flash固化"`、`qspi_flash_model`、`target_config_file`（Agent 本地 `.elf`）、`start_address` |
+| AL321 Flash | `--burner-sn`、`.bin` 固件 | `execution_operation:"Flash固化"`、`qspi_flash_model`、`target_config_file`（Agent 本地 `.elf`）、`start_address`、`write_verify`（Vitis `program_flash` 路径） |
 | Altera FPGA | `--script altera_blaster_ii_fpga_flash` | `cable_index`、`write_verify` |
 | Altera CPLD | `--script altera_blaster_ii_cpld_flash` | `cable_index`、`write_verify`；编程前自动擦除，使用线缆当前频率，不提供 TCK 配置。 |
 | Gowin USB Cable | `--target-chip` | `execution_operation`、`cable_index`、`tck_frequency`、`write_verify`、`completion_action` |
@@ -80,9 +81,9 @@ $logDir = "$env:WORKSPACE\pcids-logs"
 | --- | --- | --- |
 | `--burner` | 条件必填 | 按烧录器名称选择唯一工作流，例如 `ST-LINK`。如果改用 `--script` 精确选择工作流，可以不传。两者至少传一个。 |
 | `--script` | 条件必填 | 一个烧录器存在多个工作流时必须填写，例如 Altera FPGA/CPLD；使用 `list-burners` 查看脚本名。 |
-| `--target-chip` | 依工作流 | 目标芯片准确型号，禁止写板卡名代替。ST-LINK、PW-LINK、GDLINK、SWD 下载器和 HDSC CCID 必填。 |
+| `--target-chip` | 依工作流 | 目标芯片准确型号，禁止写板卡名代替。ST-LINK、J-LINK、PW-LINK、GDLINK 和 HDSC CCID 必填。 |
 | `--board` | 可选 | 板卡或资产名称，仅用于日志追溯；除总表明确要求外，不参与选择烧录器，也不能替代芯片型号或 SN。 |
-| `--burner-sn` | 依工作流 | 物理烧录器的唯一序列号，用于防止多探头环境选错设备。ST-LINK、PW-LINK、GDLINK、SWD 下载器和 AL321 必填。 |
+| `--burner-sn` | 依工作流 | 物理烧录器的唯一序列号，用于防止多探头环境选错设备。ST-LINK、J-LINK、PW-LINK、GDLINK 和 AL321 必填。 |
 | `--burner-port` | 可选 | USB 端口或位置选择器，只在对应工作流实际支持端口绑定时使用；已有 SN 时通常不需要。 |
 | `--firmware` | 必填 | Agent 本机可读取的具体固件文件路径，不能是目录。路径可来自 `$env:WORKSPACE`，也可使用本地绝对路径。 |
 | `--config-json` | 可选/条件必填 | 覆盖工作流默认参数，默认 `{}`。只能填写总表列出的有效字段；`.bin` 等场景仍可能要求其中包含 `start_address`。 |
@@ -207,17 +208,7 @@ exit $LASTEXITCODE
 
 ### 通用 SWD 下载器
 
-```powershell
-$adapter = [Environment]::GetEnvironmentVariable('PCIDS_FLASH_ADAPTER', 'Machine')
-if (-not $adapter -or -not (Test-Path -LiteralPath $adapter)) {
-  throw 'PCIDS_FLASH_ADAPTER is missing. Install or repair PCIDS.'
-}
-$firmware = "$env:WORKSPACE\Project.hex"
-$logDir = Join-Path (Split-Path -Parent $firmware) 'pcids-logs'
-New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-& $adapter run --burner 'SWD下载器' --target-chip 'REPLACE_ARM_CHIP' --board 'REPLACE_BOARD_NAME' --burner-sn 'REPLACE_SWD_SN' --config-json '{\"interface_type\":\"SWD\",\"erase_mode\":\"全片擦除\",\"write_speed_khz\":1000,\"completion_action\":\"复位运行\"}' --firmware $firmware --log-dir $logDir
-exit $LASTEXITCODE
-```
+当前 CodeArts 适配器的 `list-burners` 中没有通用 SWD 下载器。流水线按实际硬件使用表中已登记的烧录器工作流。
 
 ### HDSC CCID（UART ISP）
 
@@ -287,13 +278,26 @@ if (-not $adapter -or -not (Test-Path -LiteralPath $adapter)) {
   throw 'PCIDS_FLASH_ADAPTER is missing. Install or repair PCIDS.'
 }
 $firmware = "$env:WORKSPACE\BOOT.bin"
+$fsbl = 'D:\PCIDS AgentData\REPLACE_FSBL.elf'
+if (-not (Test-Path -LiteralPath $fsbl -PathType Leaf)) {
+  throw "FSBL file not found: $fsbl"
+}
+$config = [ordered]@{
+  execution_operation = 'Flash固化'
+  qspi_flash_model = 'qspi-x8-dual_parallel'
+  target_config_file = $fsbl
+  start_address = '0x0'
+  write_verify = $true
+} | ConvertTo-Json -Compress
+# 把路径中的空格等字符保留在同一个 .cmd 参数内。
+$configArg = [regex]::Replace($config, '[ %!&^()]', { param($m) '\u{0:x4}' -f [int][char]$m.Value }).Replace('"', '\"')
 $logDir = Join-Path (Split-Path -Parent $firmware) 'pcids-logs'
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-& $adapter run --burner 'AL321' --target-chip 'REPLACE_XILINX_PART' --board 'REPLACE_FPGA_BOARD' --burner-sn 'REPLACE_AL321_SN' --config-json '{\"execution_operation\":\"Flash固化\",\"qspi_flash_model\":\"qspi-x4-single\",\"target_config_file\":\"D:\\PCIDS-AgentData\\REPLACE_FSBL.elf\",\"start_address\":\"0x0\"}' --firmware $firmware --log-dir $logDir
+& $adapter run --burner 'AL321' --target-chip 'REPLACE_XILINX_PART' --board 'REPLACE_FPGA_BOARD' --burner-sn 'REPLACE_AL321_SN' --config-json $configArg --firmware $firmware --log-dir $logDir --dry-run
 exit $LASTEXITCODE
 ```
 
-Flash 固化必须使用 `.bin` 固件和 Agent 本地 `.elf`。Flash 固化的擦除方式为默认自动擦除，完成动作为不处理；`write_verify` 开启时向 AMD `program_flash` 传入 `-verify`。SRAM 下载不提供 Flash 擦除和写后校验。
+示例使用双颗并行 QSPI。确认 `qspi_flash_model` 与目标板拓扑一致，单颗 x4 使用 `qspi-x4-single`。`target_config_file` 填烧录工位上与板卡硬件设计匹配的 FSBL `.elf` 路径。默认 Vitis 路径会自动擦除，`write_verify: true` 会向 AMD `program_flash` 传入 `-verify`，结束后由操作人员切换启动方式。首次运行保留 `--dry-run`，确认参数校验通过后再删除。SRAM 下载只写入易失存储。
 
 ### Altera Blaster II FPGA
 
@@ -579,6 +583,8 @@ J-LINK 原厂 Commander 的 LoadFile 固定执行校验。界面的写入后校�
 PDF 导出在工作线程生成，每个后端进程最多同时生成两份；超出时返回 429 和 Retry-After，客户端可稍后重试。
 
 ### 远程执行与状态说明
+
+PCIDS 主机将固件上传到远程 Agent 暂存目录，再发起脚本执行。AL321 的 FSBL `.elf` 单独部署到 Agent 工作站，任务配置填写该工作站上的绝对路径。主机读取 Agent 返回的 `data.success` 和执行日志来判定结果。
 
 远程 Agent 的制品上传、执行请求和设备复检在工作线程中完成。请求等待不占用主后端事件循环；任务未设置执行超时时，主机不会额外施加 20 秒执行等待限制。
 

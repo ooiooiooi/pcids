@@ -1424,7 +1424,7 @@ const Injection: React.FC = () => {
           {injectionType === 'storage_full' && (
             <>
               <div style={{ marginBottom: 12, padding: '10px 14px', border: '1px solid #F1D394', borderRadius: 8, background: '#FFF9E8', color: '#B26A00', fontSize: 12, lineHeight: 1.7 }}>
-                目标设备前置要求：运行 Linux 系统，已开放 SSH 并允许当前平台登录；具备 `sudo` 提权及文件写入权限，建议预先确认目标磁盘剩余空间。
+                目标设备前置要求：运行银河麒麟、统信等系统（或其他Linux系统），已开放 SSH 并允许当前平台登录；具备 `sudo` 提权及文件写入权限，建议预先确认目标磁盘剩余空间。
               </div>
               <div style={{ fontWeight: 700, marginBottom: 16 }}>目标设备与认证</div>
               <Row gutter={16}>
@@ -1476,7 +1476,7 @@ const Injection: React.FC = () => {
           {injectionType === 'network_error' && (
             <>
               <div style={{ marginBottom: 12, padding: '10px 14px', border: '1px solid #F1D394', borderRadius: 8, background: '#FFF9E8', color: '#B26A00', fontSize: 12, lineHeight: 1.7 }}>
-                目标设备前置要求：运行 Linux 系统；已开放 SSH 并允许当前平台登录；具备 `sudo` 提权能力，并确保系统已安装 `iptables`。
+                目标设备前置要求：运行银河麒麟、统信等系统（或其他Linux系统）；已开放 SSH 并允许当前平台登录；具备 `sudo` 提权能力，并确保系统已安装 `iptables`。
               </div>
               <div style={{ fontWeight: 700, marginBottom: 16 }}>目标设备与认证</div>
               <Row gutter={16}>
@@ -1528,7 +1528,7 @@ const Injection: React.FC = () => {
           {injectionType === 'permission_error' && (
             <>
               <div style={{ marginBottom: 12, padding: '10px 14px', border: '1px solid #F1D394', borderRadius: 8, background: '#FFF9E8', color: '#B26A00', fontSize: 12, lineHeight: 1.7 }}>
-                目标设备前置要求：运行 Linux 系统；已开放 SSH 并允许当前平台登录；具备 sudo 或目标路径的变更权限；系统已安装 `chmod`/`chattr` 等基础命令。
+                目标设备前置要求：运行银河麒麟、统信等系统（或其他Linux系统）；已开放 SSH 并允许当前平台登录；具备 sudo 或目标路径的变更权限；系统已安装 `chmod`/`chattr` 等基础命令。
               </div>
               <div style={{ fontWeight: 700, marginBottom: 16 }}>目标设备与认证</div>
               <Row gutter={16}>

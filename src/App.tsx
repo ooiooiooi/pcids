@@ -823,6 +823,7 @@ const App: React.FC = () => {
     if (!isProfileOpen) return
     infoForm.setFieldsValue({
       username: userInfo.username || '',
+      display_name: userInfo.display_name || userInfo.username || '',
       email: userInfo.email || '',
     })
     if (profileTab === 'pwd') {
@@ -876,7 +877,7 @@ const App: React.FC = () => {
 
   const handleUpdateProfile = async (values: any) => {
     try {
-      const res: any = await authApi.updateMe(values)
+      const res: any = await authApi.updateMe({ email: values.email })
       if (res.code === 0) {
         message.success('修改成功')
         fetchUserInfo()
@@ -1017,8 +1018,8 @@ const App: React.FC = () => {
       <div style={{ width: 220, borderRight: '1px solid #f0f0f0', display: 'flex', flexDirection: 'column', alignItems: 'center', paddingTop: 40, paddingRight: 24 }}>
         <div style={{ marginBottom: 24 }}>
           <UserAvatar
-            user={{ avatar_url: userInfo.avatar_url, display_name: userInfo.username, username }}
-            fallbackName={userInfo.username || username || '管理'}
+            user={userInfo}
+            fallbackName={username || '管理'}
             size={100}
           />
         </div>
@@ -1065,8 +1066,11 @@ const App: React.FC = () => {
                 <Form.Item label="用户账户" name="username">
                   <Input id="profile-username" name="username" autoComplete="username" disabled prefix={<UserOutlined style={{ color: '#c9cdd4' }} />} size="large" />
                 </Form.Item>
-                <Form.Item label="用户名" name="email">
-                  <Input id="profile-email" name="email" autoComplete="email" placeholder="请输入用户名" prefix={<UserOutlined style={{ color: '#c9cdd4' }} />} size="large" />
+                <Form.Item label="用户名" name="display_name">
+                  <Input disabled prefix={<UserOutlined style={{ color: '#c9cdd4' }} />} size="large" />
+                </Form.Item>
+                <Form.Item label="邮箱" name="email">
+                  <Input id="profile-email" name="email" autoComplete="email" placeholder="请输入邮箱" prefix={<UserOutlined style={{ color: '#c9cdd4' }} />} size="large" />
                 </Form.Item>
               </Form>
             )
@@ -1162,8 +1166,8 @@ const App: React.FC = () => {
             >
               <div style={{ cursor: 'pointer', display: 'flex', alignItems: 'center' }}>
                 <UserAvatar
-                  user={{ avatar_url: userInfo.avatar_url, display_name: userInfo.username, username }}
-                  fallbackName={userInfo.username || username || '管理'}
+                  user={userInfo}
+                  fallbackName={username || '管理'}
                   size={28}
                 />
               </div>

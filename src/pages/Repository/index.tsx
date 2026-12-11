@@ -39,6 +39,7 @@ import { renderListPaginationTotal } from '../../utils/pagination'
 import { formatDateTime } from '../../utils/dateTime'
 import { patchTreeHiddenInputs } from '../../utils/treeAccessibility'
 import { getRepositoryProjectContext, setRepositoryProjectContext } from '../../utils/repositoryProjectContext'
+import { getArtifactCreatorName } from '../../utils/repositoryArtifact'
 import UserIdentity from '../../components/UserIdentity'
 import ActionConfirm, { ActionConfirmDialog } from '../../components/ActionConfirm'
 import { usePermission } from '../../hooks'
@@ -386,12 +387,15 @@ const Repository: React.FC = () => {
 
   const [permLoading, setPermLoading] = useState(false)
   const [permSaving, setPermSaving] = useState(false)
-  const [permConfig, setPermConfig] = useState<any>({})
+  const permissionRequestSequence = useRef(0)
   const [projectAccess, setProjectAccess] = useState<{
     key: string; role: string; permissions: Record<string, boolean>; canManage: boolean
+    groups: Partial<Record<'admin' | 'member', Record<string, boolean>>>
   } | null>(null)
   const [permGroup, setPermGroup] = useState<'admin' | 'member'>('admin')
-  const [permDraft, setPermDraft] = useState<Record<string, boolean>>({})
+  const [permEdits, setPermEdits] = useState<{
+    key: string; group: 'admin' | 'member'; values: Record<string, boolean>
+  } | null>(null)
   const [permSaveNotice, setPermSaveNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
   const [downloading, setDownloading] = useState(false)
   const [onlineInstalling, setOnlineInstalling] = useState(false)
@@ -512,28 +516,31 @@ const Repository: React.FC = () => {
   )
   const canCreateProject = hasPermission('repository:add')
   const currentAccess = projectAccess?.key === currentProjectKey ? projectAccess : null
+  const permDraft = permEdits?.key === currentProjectKey && permEdits.group === permGroup
+    ? permEdits.values
+    : currentAccess?.groups[permGroup] || {}
+  const editPermDraft = (values: Record<string, boolean>) => setPermEdits({ key: currentProjectKey, group: permGroup, values })
   const isProjectMember = Boolean(currentAccess?.role)
   const canManageCurrentProjectPermissions = currentAccess?.canManage === true
   const canSyncRepository = hasPermission('repository:sync') && isProjectMember
   const canEditProject = hasPermission('repository:edit') && isProjectMember && canManageCurrentProjectPermissions
-  const canManageProjectPermissions = hasPermission('repository:perm_change')
-  const canDeleteRepository = hasPermission('repository:delete')
-  const canDownloadRepository = hasPermission('repository:download')
-  const canCreateBurningTask = hasPermission('burning:add')
-  const projectAllows = (key: string) => !currentProjectKey || (isProjectMember && currentAccess?.permissions[key] === true)
-  const canManageProjectPermissionsEffective = canManageProjectPermissions && isProjectMember && canManageCurrentProjectPermissions
-  const canInviteProjectMembers = canManageProjectPermissions && isProjectMember && projectAllows('invite_user')
-  const canDeleteProjectMembers = canManageProjectPermissions && isProjectMember && projectAllows('delete_user')
-  const canDeleteCurrentProject = canDeleteRepository && isProjectMember && projectAllows('delete_project')
-  const canInstallProjectArtifact = canCreateBurningTask && projectAllows('mark_flash_file')
-  const canDownloadProjectArtifact = canDownloadRepository && projectAllows('download_file')
-  const canDeleteProjectArtifact = canDeleteRepository && projectAllows('delete_file')
+  // 项目动作（邀请/移除成员、删除项目、烧录/安装、下载、删除文件）只由「项目成员及权限」控制，
+  // 不再叠加账号角色权限；角色管理只控制新增项目/同步/修改项目配置等基础能力。
+  const projectAllows = (key: string) => isProjectMember && currentAccess?.permissions[key] === true
+  const canManageProjectPermissionsEffective = isProjectMember && canManageCurrentProjectPermissions
+  const canInviteProjectMembers = projectAllows('invite_user')
+  const canDeleteProjectMembers = projectAllows('delete_user')
+  const canDeleteCurrentProject = projectAllows('delete_project')
+  const canInstallProjectArtifact = projectAllows('mark_flash_file')
+  const canDownloadProjectArtifact = projectAllows('download_file')
+  const canDeleteProjectArtifact = projectAllows('delete_file')
   const blockedProjectActions = currentAccess && isProjectMember ? [
-    canDeleteRepository && !canDeleteCurrentProject && '删除项目',
-    canDeleteRepository && !canDeleteProjectArtifact && '删除制品',
-    canDownloadRepository && !canDownloadProjectArtifact && '下载制品',
-    canManageProjectPermissions && !canInviteProjectMembers && '邀请成员',
-    canManageProjectPermissions && !canDeleteProjectMembers && '移除成员',
+    !canInviteProjectMembers && '邀请成员',
+    !canDeleteProjectMembers && '移除成员',
+    !canDeleteCurrentProject && '删除项目',
+    !canInstallProjectArtifact && '烧录/安装文件',
+    !canDownloadProjectArtifact && '下载文件',
+    !canDeleteProjectArtifact && '删除文件',
   ].filter(Boolean) : []
 
   const refreshTree = async (background = false) => {
@@ -842,53 +849,55 @@ const Repository: React.FC = () => {
     setMembersLoading(true)
     try {
       const res: any = await repositoryApi.listProjectMembers(projectKey)
-      if (res?.code === 0) setMembers(Array.isArray(res.data) ? res.data : [])
+      if (res?.code === 0 && activeProjectRef.current === projectKey) setMembers(Array.isArray(res.data) ? res.data : [])
     } catch {
       /* ignore */
     } finally {
-      setMembersLoading(false)
+      if (activeProjectRef.current === projectKey) setMembersLoading(false)
     }
   }
 
   const applyProjectPermissions = (projectKey: string, data: any) => {
-    setPermConfig(data)
     setProjectAccess({
       key: projectKey,
       role: data._current_role || '',
       permissions: { ...data._effective_permissions },
       canManage: Boolean(data._can_manage_permissions),
+      groups: { admin: data.admin, member: data.member },
     })
   }
 
   const loadPermissions = async (projectKey: string, updateEditor = false) => {
+    const sequence = ++permissionRequestSequence.current
     if (updateEditor) setPermLoading(true)
     try {
       const res: any = await repositoryApi.getProjectPermissions(projectKey)
-      if (res?.code === 0 && activeProjectRef.current === projectKey) {
-        const next = res.data || {}
-        applyProjectPermissions(projectKey, next)
-        if (updateEditor) {
-          setPermDraft({ ...(next?.[permGroup] || {}) })
-          setPermSaveNotice(null)
-        }
+      if (res?.code === 0 && activeProjectRef.current === projectKey && sequence === permissionRequestSequence.current) {
+        applyProjectPermissions(projectKey, res.data || {})
       }
     } catch (error: any) {
-      if (activeProjectRef.current === projectKey && error?.response?.status === 403) {
+      if (activeProjectRef.current === projectKey && sequence === permissionRequestSequence.current && error?.response?.status === 403) {
         setProjectAccess(null)
       }
     } finally {
-      if (updateEditor) setPermLoading(false)
+      if (updateEditor && activeProjectRef.current === projectKey) setPermLoading(false)
     }
   }
 
   useEffect(() => {
     if (!isMemberPermissionOpen || !currentProjectKey) return
+    setPermEdits(null)
+    setPermSaveNotice(null)
     loadMembers(currentProjectKey)
     loadPermissions(currentProjectKey, true)
   }, [isMemberPermissionOpen, currentProjectKey])
 
   useEffect(() => {
+    setPermEdits(null)
+    setPermSaveNotice(null)
+    setMembers([])
     if (!currentProjectKey) {
+      permissionRequestSequence.current += 1
       setProjectAccess(null)
       return
     }
@@ -1082,7 +1091,7 @@ const Repository: React.FC = () => {
         : current)
     }
     try {
-      const connected = await checkCodeartsConnection()
+      const connected = await checkCodeartsConnection(`proj_${node.project_id}`)
       if (!connected) {
         finishDownload('error', codeartsConnectionDetail || 'CodeArts 当前无法连接')
         return
@@ -1203,7 +1212,7 @@ const Repository: React.FC = () => {
 
     if (locationState.localExists) installItems.push({ key: 'local', label: '本地安装' })
     if (locationState.serverExists) installItems.push({ key: 'server', label: '服务器安装' })
-    if (isCodeartsConnected && locationState.remoteDownloadable) {
+    if (locationState.remoteDownloadable && node.project_id && node.download_uri) {
       downloadItems.push({ key: 'server', label: locationState.serverExists ? '重新下载到服务器' : '下载到服务器' })
       downloadItems.push({ key: 'local', label: locationState.localExists ? '重新下载到本地' : '下载到本地' })
     }
@@ -1766,7 +1775,7 @@ const Repository: React.FC = () => {
   const togglePermAll = (checked: boolean) => {
     const next: Record<string, boolean> = {}
     for (const k of permissionsKeys) next[k] = checked
-    setPermDraft(next)
+    editPermDraft(next)
   }
 
   const permAllChecked = useMemo(() => permissionsKeys.every((k) => Boolean(permDraft[k])), [permDraft])
@@ -1824,7 +1833,7 @@ const Repository: React.FC = () => {
           <Button
             type="primary"
             loading={permSaving}
-            disabled={!currentProjectKey || permLoading}
+            disabled={!currentAccess?.groups[permGroup] || permLoading}
             style={{ minWidth: 80, height: 32, borderRadius: 4, fontWeight: 600, boxShadow: 'none' }}
             onClick={async () => {
               if (!currentProjectKey) {
@@ -1837,10 +1846,12 @@ const Repository: React.FC = () => {
                 for (const k of permissionsKeys) payload[k] = Boolean(permDraft[k])
                 const res: any = await repositoryApi.setProjectPermissions(currentProjectKey, payload)
                 if (res?.code === 0 && activeProjectRef.current === currentProjectKey) {
+                  permissionRequestSequence.current += 1
                   const groupLabel = permGroup === 'admin' ? '管理员组' : '成员组'
                   message.success(`${groupLabel}权限设置已保存`)
                   setPermSaveNotice({ type: 'success', message: `${groupLabel}权限设置已保存` })
                   applyProjectPermissions(currentProjectKey, res.data || {})
+                  setPermEdits(null)
                 }
               } catch (e: any) {
                 message.error(e?.response?.data?.detail || '权限保存失败')
@@ -1865,7 +1876,7 @@ const Repository: React.FC = () => {
         />
       ) : null}
       <p className="client-page-subtitle" style={{ marginBottom: 12 }}>
-        项目用户组权限与账号角色权限同时生效。删除项目或制品需角色授权「删除项目」，移除成员需角色授权「项目成员及权限」。
+        项目操作只由项目用户组权限控制，与角色管理无关。下载文件、烧录/安装文件、删除项目或文件、成员操作均以下方对应分组的开关为准。
       </p>
       <div style={{ display: 'flex', gap: 16 }}>
         <div style={{ width: 190, ...memberModalCardStyle, overflow: 'hidden' }}>
@@ -1873,10 +1884,11 @@ const Repository: React.FC = () => {
           <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <Button
               type={permGroup === 'admin' ? 'primary' : 'default'}
+              disabled={permSaving}
               style={{ height: 38, justifyContent: 'space-between', borderRadius: 8, fontWeight: 600, boxShadow: 'none' }}
               onClick={() => {
                 setPermGroup('admin')
-                setPermDraft({ ...(permConfig?.admin || {}) })
+                setPermEdits(null)
                 setPermSaveNotice(null)
               }}
             >
@@ -1884,10 +1896,11 @@ const Repository: React.FC = () => {
             </Button>
             <Button
               type={permGroup === 'member' ? 'primary' : 'default'}
+              disabled={permSaving}
               style={{ height: 38, justifyContent: 'space-between', borderRadius: 8, fontWeight: 600, boxShadow: 'none' }}
               onClick={() => {
                 setPermGroup('member')
-                setPermDraft({ ...(permConfig?.member || {}) })
+                setPermEdits(null)
                 setPermSaveNotice(null)
               }}
             >
@@ -1898,7 +1911,8 @@ const Repository: React.FC = () => {
         <div style={{ flex: 1, ...memberModalCardStyle, overflow: 'hidden' }}>
           <div style={memberModalPanelHeaderStyle}>项目权限设置</div>
           <div style={{ padding: '14px 16px 16px' }}>
-            <Checkbox indeterminate={permAllIndeterminate} checked={permAllChecked} onChange={(e) => togglePermAll(e.target.checked)}>
+            <Checkbox disabled={!canManageProjectPermissionsEffective || !currentAccess?.groups[permGroup] || permSaving || permLoading}
+              indeterminate={permAllIndeterminate} checked={permAllChecked} onChange={(e) => togglePermAll(e.target.checked)}>
               全选
             </Checkbox>
             <div style={{ height: 14 }} />
@@ -1916,7 +1930,8 @@ const Repository: React.FC = () => {
                       background: '#fbfcfe',
                     }}
                   >
-                    <Checkbox checked={Boolean(permDraft[k])} onChange={(e) => setPermDraft((prev) => ({ ...prev, [k]: e.target.checked }))}>
+                    <Checkbox disabled={!canManageProjectPermissionsEffective || !currentAccess?.groups[permGroup] || permSaving || permLoading}
+                      checked={Boolean(permDraft[k])} onChange={(e) => editPermDraft({ ...permDraft, [k]: e.target.checked })}>
                       {permissionsLabels[k]}
                     </Checkbox>
                   </label>
@@ -1963,7 +1978,7 @@ const Repository: React.FC = () => {
     const totalBytes = descendantFiles.reduce((sum, item) => sum + Number(item.size || 0), 0)
     const aggregatedSize = formatBytes(totalBytes)
     const fileLocation = formatNodeFileLocation(selectedNode)
-    const createdBy = firstFilled(fileDetail.created_user_name, fileDetail.createdBy, firstLeafDetail.created_user_name, firstLeafDetail.createdBy, repoDetail.created_user_name, repoDetail.createdUserName, '-')
+    const createdBy = getArtifactCreatorName(fileDetail, repoDetail, firstLeafDetail)
     const createdTime = firstFilled(
       fileDetail.created_time,
       fileDetail.created,
@@ -2110,7 +2125,7 @@ const Repository: React.FC = () => {
               <p className="client-page-subtitle">
                 当前项目{currentAccess?.role === 'admin' ? '管理员组' : '成员组'}未授权：{blockedProjectActions.join('、')}。请联系项目管理员。
               </p>
-            ) : currentAccess && !isProjectMember && (canDeleteRepository || canManageProjectPermissions || canDownloadRepository || hasPermission('repository:sync')) ? (
+            ) : currentAccess && !isProjectMember ? (
               <p className="client-page-subtitle">你不是当前项目的成员，仅可查看，不能执行项目操作。</p>
             ) : null}
           </div>
@@ -2312,6 +2327,8 @@ const Repository: React.FC = () => {
                           删除 <DownOutlined />
                         </ActionLinkButton>
                       </Dropdown>
+                    ) : canDeleteProjectArtifact ? (
+                      <ActionLinkButton danger disabled title="当前制品没有可删除的本地或服务器副本">删除</ActionLinkButton>
                     ) : null}
                   </Space>
                 )}
@@ -2590,6 +2607,7 @@ const Repository: React.FC = () => {
                 message.success('更新成功')
                 setIsRoleChangeOpen(false)
                 setMembers((prev) => prev.map((m) => (m.user_id === roleChangingUser.user_id ? { ...m, role: values.role } : m)))
+                void loadPermissions(currentProjectKey)
               }
             } catch {
               message.error('更新失败')

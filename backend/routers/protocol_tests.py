@@ -687,6 +687,7 @@ def _format_can_log_payload(frame: CanFrame, data_type: Optional[str]) -> str:
     if frame.is_remote_frame:
         return f"{frame_type}{brs_tag} RTR declared_len={frame.declared_data_length} actual_len=0"
     payload_text = _decode_protocol_payload(frame.data, data_type) if frame.data else "<empty>"
+    payload_text = payload_text.replace("\x00", r"\x00")
     return f"{frame_type}{brs_tag} DATA actual_len={frame.data_length} declared_len={frame.declared_data_length} payload={payload_text}"
 
 
@@ -995,27 +996,26 @@ def _normalize_can_expected_data(config: dict[str, Any]) -> Optional[bytes]:
     return _encode_protocol_payload(text, config.get("data_type"))
 
 
-def _normalize_can_length_for_send(
+def _prepare_can_payload_for_send(
     protocol: str,
     payload_data: Optional[str],
     requested_length: Optional[int],
     data_type: Optional[str],
     *,
     is_remote_frame: bool,
-) -> tuple[int, int]:
-    payload_length = 0 if is_remote_frame else _parse_payload_length(payload_data, data_type)
-    if requested_length in {None, ""}:
+) -> tuple[bytes, int, int]:
+    payload = b"" if is_remote_frame else _encode_protocol_payload(payload_data, data_type)
+    payload_length = len(payload)
+    if requested_length is None or requested_length == "":
         requested_length = payload_length
-    normalized_length = validate_can_length(protocol, int(requested_length))
+    if isinstance(requested_length, float) and not requested_length.is_integer():
+        raise ValueError("数据长度必须是整数")
+    normalized_length = validate_can_length(protocol, requested_length)
     if is_remote_frame:
-        return normalized_length, 0
-    if protocol == "can":
-        if payload_length > normalized_length:
-            raise ValueError("输入数据长度不能超过配置的数据长度(DLC)")
-        return normalized_length, payload_length
-    if payload_length != normalized_length:
-        raise ValueError("普通数据帧要求输入数据长度与配置的数据长度(Bytes)严格一致，系统不会自动补零")
-    return normalized_length, payload_length
+        return payload, normalized_length, 0
+    if payload_length > normalized_length:
+        raise ValueError(f"输入数据长度不能超过配置的数据长度（输入 {payload_length} 字节，配置 {normalized_length} 字节）")
+    return payload.ljust(normalized_length, b"\x00"), normalized_length, payload_length
 
 
 def _normalize_can_runtime_config(
@@ -1719,11 +1719,13 @@ def _evaluate_protocol_validation(protocol: str, session: ProtocolSession, confi
 
     if validation_result == "passed":
         if validation_code in {"can_tx_only_passed", "canfd_tx_only_passed"}:
-            detail = validation_detail or f"{label} 未配置接收验证条件，本次按发送成功判定验证通过。"
-            return True, "未配置接收验证条件，按发送成功判定通过", detail
+            detail = validation_detail.removesuffix("，按发送成功判定本次验证通过")
+            if "未配置接收验证条件" in detail:
+                detail = "发送成功"
+            return True, "发送成功", detail or "发送成功"
         if validation_code in {"serial_tx_passed", "ethernet_tx_passed", "ethernet_connected_passed"}:
-            detail = validation_detail or f"{label} 验证通过：核心发送/连接动作已成功完成。"
-            return True, "核心动作成功，按准则判定通过", detail
+            summary = "连接成功" if validation_code == "ethernet_connected_passed" else "发送成功"
+            return True, summary, validation_detail or summary
         detail = validation_detail or f"{label} 验证通过：已成功发送测试帧并在超时时间内收到回复帧。"
         return True, "已完成协议验证并收到回复帧", detail
 
@@ -1762,11 +1764,9 @@ def _evaluate_protocol_validation(protocol: str, session: ProtocolSession, confi
         return False, "尚未执行协议验证", f"{label} 尚未执行验证发送，当前记录仅包含通道建立过程，验证结论为 <b>未通过</b>。"
 
     if tx_count > 0 and rx_count <= 0:
-        if normalized == "serial":
-            return True, "发送成功，按准则判定通过", "串口数据写入成功；观察窗口未收到回复仅作为日志证据，不影响通过判定。"
         if normalized == "ethernet":
-            return True, "发送/连接成功，按准则判定通过", f"{transport_mode} 核心发送/连接动作已完成；观察窗口未收到回复仅作为日志证据，不影响通过判定。"
-        return True, "发送成功，按准则判定通过", f"{label} 已发送测试帧；观察窗口未收到回复仅作为日志证据，不影响通过判定。"
+            return True, "发送成功", f"{transport_mode} 已发送数据，未收到对端回复。"
+        return True, "发送成功", f"{label} 已发送数据，未收到回复。"
 
     if anomalies:
         return False, "检测到异常通信记录", f"{label} 检测到异常通信记录，请结合日志明细复核，验证结论为 <b>未通过</b>。"
@@ -2456,7 +2456,7 @@ async def _execute_gpio_can_transport(
     data_type = action_request.get("data_type") or transport_config.get("data_type")
     payload_text = str(action_request.get("data") or "")
     remote_frame_enabled = transport_kind == "can" and _normalize_bool_config(action_request.get("remote_frame"), default=False)
-    data_length, _ = _normalize_can_length_for_send(
+    payload_bytes, data_length, _ = _prepare_can_payload_for_send(
         transport_kind,
         None if remote_frame_enabled else payload_text,
         action_request.get("data_length", action_request.get("dlc", transport_config.get("data_length", transport_config.get("dlc")))),
@@ -2467,9 +2467,6 @@ async def _execute_gpio_can_transport(
     frame_id_text = str(action_request.get("frame_id") or "").strip()
     if not frame_id_text:
         raise ValueError("GPIO 真实业务映射缺少 frame_id")
-    payload_bytes = b"" if remote_frame_enabled else _encode_protocol_payload(payload_text, data_type)
-    if transport_kind == "can" and not remote_frame_enabled and len(payload_bytes) < data_length:
-        payload_bytes = payload_bytes + (b"\x00" * (data_length - len(payload_bytes)))
     frame = CanFrame(
         frame_id=parse_can_frame_id(frame_id_text, is_extended=is_extended),
         is_extended_id=is_extended,
@@ -2914,8 +2911,7 @@ def _encode_protocol_payload(data: Optional[str], data_type: Optional[str] = Non
     text = str(data or "")
     normalized_data_type = str(data_type or "").strip().upper()
     if normalized_data_type == "HEX":
-        compact = text.replace(",", " ").replace("\n", " ").replace("\t", " ")
-        tokens = [token for token in compact.split(" ") if token]
+        tokens = text.replace(",", " ").split()
         if not tokens:
             return b""
         values = []
@@ -4287,7 +4283,7 @@ async def _send_can_protocol_frame(
         payload_data = None
 
     try:
-        data_length, payload_length = _normalize_can_length_for_send(
+        payload_bytes, data_length, payload_length = _prepare_can_payload_for_send(
             protocol,
             payload_data,
             merged_config.get("data_length", payload.dlc),
@@ -4300,9 +4296,6 @@ async def _send_can_protocol_frame(
         expected_rx_mask = parse_can_mask(merged_config.get("expected_rx_mask"), is_extended=is_extended)
         expected_data = _normalize_can_expected_data(merged_config)
         rx_timeout_ms = _normalize_can_rx_timeout_ms(merged_config.get("rx_timeout_ms"))
-        payload_bytes = b"" if remote_frame_enabled else _encode_protocol_payload(payload_data, merged_config.get("data_type"))
-        if protocol == "can" and not remote_frame_enabled and len(payload_bytes) < data_length:
-            payload_bytes = payload_bytes + (b"\x00" * (data_length - len(payload_bytes)))
     except ValueError as exc:
         _raise_protocol_validation_error(db, session, f"验证未通过：{str(exc)}", config=merged_config, code=f"{protocol}_config_invalid")
 
@@ -4400,7 +4393,7 @@ async def _send_can_protocol_frame(
         for item in (expected_rx_id, expected_rx_mask, expected_data, expected_remote_frame, expected_bitrate_switch)
     )
     if not needs_rx_validation:
-        success_detail = f"{_protocol_label(protocol)} 帧发送成功，未配置接收验证条件，按发送成功判定本次验证通过"
+        success_detail = "发送成功"
         _persist_validation_result(
             session,
             merged_config,
@@ -4468,11 +4461,7 @@ async def _send_can_protocol_frame(
         )
         _append_system_log(db, session, success_detail)
     else:
-        success_detail = (
-            f"CAN 帧发送成功，{rx_timeout_ms}ms 观察窗口内未收到符合条件的回复帧，按发送成功判定本次验证通过"
-            if protocol == "can"
-            else f"{_protocol_label(protocol)} 帧发送成功，{rx_timeout_ms}ms 观察窗口内未收到符合条件的回复帧，按发送成功判定本次验证通过"
-        )
+        success_detail = f"发送成功，{rx_timeout_ms}ms 内未收到符合条件的回复帧"
         _persist_validation_result(
             session,
             merged_config,

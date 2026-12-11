@@ -389,7 +389,6 @@ class CodeartsWebSessionAdapterTests(unittest.TestCase):
                 id=None,
                 db=db,
                 current_user=user,
-                _=None,
             ))
 
         self.assertIsInstance(response, FileResponse)
@@ -466,7 +465,6 @@ class CodeartsWebSessionAdapterTests(unittest.TestCase):
                     },
                     db,
                     user,
-                    None,
                 ))
 
         self.assertEqual(result["code"], 0)

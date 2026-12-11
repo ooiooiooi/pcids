@@ -227,6 +227,7 @@ def get_me(current_user: User = Depends(get_current_user)):
         "data": {
             "id": current_user.id,
             "username": current_user.username,
+            "display_name": current_user.display_name,
             "email": current_user.email,
             "role_id": current_user.role_id,
             "avatar_url": current_user.avatar_url,

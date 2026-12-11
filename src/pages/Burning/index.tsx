@@ -3,7 +3,7 @@ import { localizeBurningFailure } from './failureMessage'
 import { Table, Button, Space, Modal, App as AntdApp, Tag, Select, Input, InputNumber, Row, Col, Typography, Checkbox, Badge, Tabs, Tooltip } from 'antd'
 import TaskDrawer from '../../components/TaskDrawer'
 import { PlusOutlined, SearchOutlined, DesktopOutlined, AppstoreOutlined, MinusOutlined, SyncOutlined, LinkOutlined, QuestionCircleOutlined, CopyOutlined } from '@ant-design/icons'
-import { Fragment, useState, useEffect, useMemo, useRef } from 'react'
+import { Fragment, useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { taskApi, productApi, burnerApi, scriptApi, repositoryApi, metaApi } from '../../services/api'
 import { Permission, usePermission } from '../../hooks'
@@ -11,11 +11,12 @@ import { renderListPaginationTotal } from '../../utils/pagination'
 import { formatDateTime, parseServerDateTime } from '../../utils/dateTime'
 import { resolveMediaUrl } from '../../utils/mediaUrl'
 import { API_BASE_URL } from '../../services/backendRuntime'
-import { getRepositoryProjectContext, REPOSITORY_PROJECT_CONTEXT_EVENT } from '../../utils/repositoryProjectContext'
+import { getRepositoryProjectContext, REPOSITORY_PROJECT_CONTEXT_EVENT, REPOSITORY_PROJECT_CONTEXT_KEY } from '../../utils/repositoryProjectContext'
+import { getArtifactCreatorName } from '../../utils/repositoryArtifact'
 import BoardDetailPanel from '../../components/BoardDetailPanel'
 import { ActionButtonGroup, ActionLinkButton, PagePrimaryButton, PageSecondaryButton } from '../../components/ActionButton'
 import { buildScriptSelectParameterDescriptors, filterExecutionOptionsForScript, getCompatibleBoardScripts, getSupportedScriptConfigFields, hasConfiguredAssociation, isFieldVisibleForOperation, matchAssociation, resolveScriptConfigDisplayText } from './scriptLinkage'
-import UserIdentity from '../../components/UserIdentity'
+import UserIdentity, { getUserDisplayName } from '../../components/UserIdentity'
 import ActionConfirm, { ActionConfirmDialog } from '../../components/ActionConfirm'
 import EllipsisText from '../../components/EllipsisText'
 import PageLoading from '../../components/PageLoading'
@@ -26,18 +27,31 @@ import UosIcon from '../../assets/images/os-uos.png'
 
 const { Title } = Typography
 const MAX_TASK_TIMEOUT_SECONDS = 7200
+const TASK_EVENTS_IDLE_TIMEOUT_MS = 8000
+const TASK_EVENTS_RECONNECT_DELAY_MS = 2000
+const isTaskActive = (task?: { status?: number | string }) => [1, 4].includes(Number(task?.status))
 
 const subscribeTaskEvents = (taskId: number, onData: (data: any) => void) => {
   const controller = new AbortController()
-  let terminalReceived = false
+
+  const applyUpdate = (event: any) => {
+    const data = event?.data
+    if (controller.signal.aborted || event?.code !== 0 || data?.id !== taskId || data.status == null) return false
+    onData(data)
+    return !isTaskActive(data)
+  }
 
   const connect = async () => {
     while (!controller.signal.aborted) {
+      const connection = new AbortController()
+      const cancelConnection = () => connection.abort()
+      controller.signal.addEventListener('abort', cancelConnection, { once: true })
+      let idleTimer = window.setTimeout(cancelConnection, TASK_EVENTS_IDLE_TIMEOUT_MS)
       try {
         const token = localStorage.getItem('token')
         const response = await fetch(`${API_BASE_URL}/tasks/${taskId}/events`, {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-          signal: controller.signal,
+          signal: connection.signal,
           cache: 'no-store',
         })
         if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
@@ -45,26 +59,32 @@ const subscribeTaskEvents = (taskId: number, onData: (data: any) => void) => {
         const reader = response.body.getReader()
         const decoder = new TextDecoder()
         let buffer = ''
-        while (!controller.signal.aborted) {
+        while (!connection.signal.aborted) {
           const { done, value } = await reader.read()
           if (done) break
+          window.clearTimeout(idleTimer)
+          idleTimer = window.setTimeout(cancelConnection, TASK_EVENTS_IDLE_TIMEOUT_MS)
           buffer += decoder.decode(value, { stream: true })
           const lines = buffer.split('\n')
           buffer = lines.pop() || ''
           for (const line of lines) {
             if (!line.trim()) continue
-            const event = JSON.parse(line)
-            if (event?.code === 0 && event?.data) {
-              onData(event.data)
-              terminalReceived = ![1, 4].includes(Number(event.data.status))
-            }
+            if (applyUpdate(JSON.parse(line))) return
           }
         }
-        if (terminalReceived) return
-      } catch (error: any) {
-        if (controller.signal.aborted || error?.name === 'AbortError') return
+      } catch { /* Check the task status before reconnecting. */ }
+      finally {
+        window.clearTimeout(idleTimer)
+        controller.signal.removeEventListener('abort', cancelConnection)
+        cancelConnection()
       }
-      await new Promise((resolve) => window.setTimeout(resolve, 2000))
+      if (controller.signal.aborted) return
+      try {
+        if (applyUpdate(await taskApi.getStatus(taskId, controller.signal))) return
+      } catch { /* Retry on the next connection. */ }
+      if (!controller.signal.aborted) {
+        await new Promise((resolve) => window.setTimeout(resolve, TASK_EVENTS_RECONNECT_DELAY_MS))
+      }
     }
   }
 
@@ -510,6 +530,7 @@ const Burning: React.FC = () => {
   const [total, setTotal] = useState(0)
   const [params, setParams] = useState({ page: 1, page_size: 10, status: undefined as number | undefined, board_name: undefined as string | undefined, keyword: undefined as string | undefined, sort_field: 'created_at', sort_order: 'desc' })
   const [detailTask, setDetailTask] = useState<any>(null)
+  const openedDetailRequest = useRef<{ taskId: number } | null>(null)
   const detailLogRef = useRef<HTMLDivElement>(null)
   const followDetailLog = useRef(false)
   const [consistencyTask, setConsistencyTask] = useState<any>(null)
@@ -518,6 +539,9 @@ const Burning: React.FC = () => {
   const [reportLoading, setReportLoading] = useState(false)
   const [taskKeywordInput, setTaskKeywordInput] = useState('')
   const [currentProject, setCurrentProject] = useState(getRepositoryProjectContext)
+  const taskListQuery = useMemo(() => ({ ...params, project_key: currentProject.projectKey }), [params, currentProject.projectKey])
+  const currentTaskListQuery = useRef<typeof taskListQuery | null>(null)
+  const taskListRequest = useRef<AbortController | null>(null)
 
   // Wizard state
   const [isWizardOpen, setIsWizardOpen] = useState(false)
@@ -604,17 +628,23 @@ const Burning: React.FC = () => {
   useEffect(() => {
     closeVersionMismatchDialog(false)
   }, [currentProject.projectKey])
-  const isTaskActive = (task?: any) => [1, 4].includes(Number(task?.status))
   const runningTaskIds = useMemo(
     () => dataSource
       .filter((item) => isTaskActive(item) && Number(item?.id))
       .map((item) => Number(item.id)),
     [dataSource],
   )
-  useEffect(() => { 
+  useLayoutEffect(() => {
+    currentTaskListQuery.current = taskListQuery
+    return () => {
+      currentTaskListQuery.current = null
+      taskListRequest.current?.abort()
+    }
+  }, [taskListQuery])
+  useEffect(() => {
     fetchTasks()
     fetchFilterBoards()
-  }, [params, currentProject.projectKey])
+  }, [taskListQuery])
 
   useEffect(() => {
     if (!isWizardOpen || currentStep !== 0 || !currentProject.projectKey) return
@@ -681,18 +711,20 @@ const Burning: React.FC = () => {
   }, [])
 
   useEffect(() => {
-    const handleProjectChange = () => {
+    const handleProjectChange = (event: Event) => {
+      if (event instanceof StorageEvent && event.key !== null && event.key !== REPOSITORY_PROJECT_CONTEXT_KEY) return
       const nextProject = getRepositoryProjectContext()
-      if (nextProject.projectKey !== currentProject.projectKey) {
-        wizardOpenSequence.current += 1
-        setIsWizardOpen(false)
-        setSelectedArtifact(null)
-        setRepositories([])
-      }
       setCurrentProject(nextProject)
+      if (nextProject.projectKey === currentProject.projectKey) return
+      taskListRequest.current?.abort()
+      setDataSource([])
+      setTotal(0)
+      wizardOpenSequence.current += 1
+      setIsWizardOpen(false)
+      setSelectedArtifact(null)
+      setRepositories([])
       setParams((prev) => ({ ...prev, page: 1 }))
-      setIsDetailOpen(false)
-      setDetailTask(null)
+      handleCloseDetail()
       setIsConsistencyOpen(false)
       setConsistencyTask(null)
     }
@@ -706,11 +738,25 @@ const Burning: React.FC = () => {
 
   useEffect(() => {
     if (!isDetailOpen || !detailTask?.id || !isTaskActive(detailTask)) return
-    return subscribeTaskEvents(detailTask.id, (next) => {
+    const taskId = detailTask.id
+    const detailRequest = openedDetailRequest.current
+    const isBoardTask = (detailTask.task_type || 'board') === 'board'
+    return subscribeTaskEvents(taskId, (next) => {
       setDetailTask((prev: any) => prev?.id === next.id ? { ...prev, ...next } : prev)
-      setDataSource((prev) => prev.map((item) => item.id === next.id ? { ...item, ...next } : item))
+
+      if (!isBoardTask || next.id !== taskId || isTaskActive(next) || next.write_verify_result !== undefined) return
+      // Older backends expose the verification result only in the task detail.
+      void taskApi.getById(taskId, true).then((res: any) => {
+        const result = res?.data?.write_verify_result
+        if (openedDetailRequest.current !== detailRequest || typeof result !== 'boolean') return
+        setDetailTask((prev: any) => {
+          if (prev?.id !== taskId || prev.status !== next.status || prev.finished_at !== next.finished_at ||
+            typeof prev.write_verify_result === 'boolean') return prev
+          return { ...prev, write_verify_result: result }
+        })
+      }).catch(() => {})
     })
-  }, [isDetailOpen, detailTask?.id, detailTask?.status])
+  }, [isDetailOpen, detailTask?.id, detailTask?.status, detailTask?.task_type])
 
   useEffect(() => {
     followDetailLog.current = isDetailOpen && isTaskActive(detailTask)
@@ -747,22 +793,27 @@ const Burning: React.FC = () => {
   }
 
   const fetchTasks = async (silent = false) => {
-    if (!currentProject.projectKey) {
+    const query = currentTaskListQuery.current
+    if (!query) return
+    taskListRequest.current?.abort()
+    if (!query.project_key) {
       setDataSource([])
       setTotal(0)
       setLoading(false)
       return
     }
+    const request = new AbortController()
+    taskListRequest.current = request
     if (!silent) setLoading(true)
     try {
-      const res: any = await taskApi.getList({
-        ...params,
-        project_key: currentProject.projectKey,
-      }, silent)
-      if (res.code === 0) { setDataSource(res.data || []); setTotal(res.total || 0) }
+      const res: any = await taskApi.getList(query, silent, request.signal)
+      if (!request.signal.aborted && res.code === 0) {
+        setDataSource(res.data || [])
+        setTotal(res.total || 0)
+      }
     } catch { /* interceptor handles it */ }
     finally {
-      if (!silent) setLoading(false)
+      if (!request.signal.aborted) setLoading(false)
     }
   }
 
@@ -2565,9 +2616,6 @@ const Burning: React.FC = () => {
     try {
       const res: any = await taskApi.terminate(id, { reason })
       message.success(res?.message || '任务终止请求已提交')
-      if (detailTask?.id === id) {
-        fetchTaskDetail(id, true)
-      }
       fetchTasks()
     } catch { /* interceptor handles it */ }
     finally {
@@ -2627,6 +2675,7 @@ const Burning: React.FC = () => {
 
   const handleExecute = async (id: number) => {
     if (executingTaskIds.current.has(id)) return
+    const detailRequest = openedDetailRequest.current
     executingTaskIds.current.add(id)
     const messageKey = `execute-task-${id}`
     message.open({ key: messageKey, type: 'loading', content: '正在启动烧录安装任务，请稍候...', duration: 0 })
@@ -2653,9 +2702,8 @@ const Burning: React.FC = () => {
         content: res?.message || '已复制当前任务并启动执行，可打开详情实时查看执行状态和日志',
         duration: 4,
       })
-      if (detailTask?.id === id && nextTaskId) {
-        setIsDetailOpen(true)
-        fetchTaskDetail(nextTaskId, true)
+      if (detailRequest?.taskId === id && openedDetailRequest.current === detailRequest && nextTaskId) {
+        void handleOpenDetail(nextTaskId)
       }
       await fetchTasks(true)
     } catch (e: any) {
@@ -2670,18 +2718,24 @@ const Burning: React.FC = () => {
     }
   }
 
-  const fetchTaskDetail = async (id: number, silent = false) => {
-    if (!silent) setDetailLoading(true)
+  const handleOpenDetail = async (id: number) => {
+    const detailRequest = { taskId: id }
+    openedDetailRequest.current = detailRequest
+    setIsDetailOpen(true)
+    setDetailTask(null)
+    setDetailLoading(true)
     try {
-      const res: any = await taskApi.getById(id, silent)
-      if (res.code === 0) {
-        setDetailTask(res.data)
-        if (silent && !isTaskActive(res.data)) fetchTasks(true)
-      }
+      const res: any = await taskApi.getById(id)
+      if (openedDetailRequest.current === detailRequest && res.code === 0) setDetailTask(res.data)
     } catch { /* interceptor handles it */ }
     finally {
-      if (!silent) setDetailLoading(false)
+      if (openedDetailRequest.current === detailRequest) setDetailLoading(false)
     }
+  }
+
+  const handleCloseDetail = () => {
+    openedDetailRequest.current = null
+    setIsDetailOpen(false)
   }
 
   const fetchConsistencyTask = async (id: number, silent = false) => {
@@ -2693,12 +2747,6 @@ const Burning: React.FC = () => {
     finally {
       if (!silent) setReportLoading(false)
     }
-  }
-
-  const handleOpenDetail = async (id: number) => {
-    setIsDetailOpen(true)
-    setDetailTask(null)
-    await fetchTaskDetail(id)
   }
 
   const handleOpenConsistency = async (id: number) => {
@@ -2890,8 +2938,7 @@ const Burning: React.FC = () => {
         md5: firstFilledText(item.md5, item.file_detail?.md5, item.file_detail?.checksums?.md5) || '',
         sha256: firstFilledText(item.sha256, item.file_detail?.sha256, item.file_detail?.checksums?.sha256) || '',
         selectable: hasRepositoryVersion(item),
-        responsible: item.responsible_user?.display_name || item.responsible_user?.username || item.tenant || item.repo_id || '-',
-        responsibleUser: item.responsible_user,
+        creator: getArtifactCreatorName(item.file_detail, item.repo_detail),
         publishTime: formatDateTime(item.updated_at),
         path: getArtifactCurrentPath(item),
         location: locationInfo.value,
@@ -2940,17 +2987,14 @@ const Burning: React.FC = () => {
         ),
     },
     {
-      title: '项目责任人',
-      dataIndex: 'responsible',
+      title: '创建人',
+      dataIndex: 'creator',
       width: 180,
-      render: (text: string, record: any) => {
-        const name = text || '-'
-        return (
-          <div style={{ width: '100%', minWidth: 0, overflow: 'hidden' }}>
-            <UserIdentity user={record.responsibleUser} fallbackName={name} avatarSize={23} />
-          </div>
-        )
-      },
+      render: (value: string) => (
+        <div style={{ minWidth: 0, overflow: 'hidden' }}>
+          <UserIdentity fallbackName={value} avatarSize={23} />
+        </div>
+      ),
     },
     {
       title: '发布时间',
@@ -3050,6 +3094,7 @@ const Burning: React.FC = () => {
       <ActionConfirmDialog
         open={!!versionMismatchDialog}
         title="强制覆盖确认"
+        width={600}
         okText={versionMismatchDialog?.integrityFailed ? '确认并记录失败' : '覆盖并继续'}
         cancelText="取消"
         onConfirm={() => closeVersionMismatchDialog(true)}
@@ -3998,7 +4043,7 @@ const Burning: React.FC = () => {
       <TaskDrawer
         className="burning-detail-drawer"
         title="烧录安装任务详情"
-        onClose={() => setIsDetailOpen(false)}
+        onClose={handleCloseDetail}
         open={isDetailOpen}
       >
         {detailLoading && <div style={{ padding: 20, textAlign: 'center' }}>加载中...</div>}
@@ -4064,7 +4109,7 @@ const Burning: React.FC = () => {
                       ) : null}
 
                       <div style={{ color: '#86909C' }}>执行人</div>
-                      <div style={detailFieldValueStyle}>{detailTask.executor || '-'}</div>
+                      <div style={detailFieldValueStyle}>{getUserDisplayName(detailTask.executor_user, detailTask.executor)}</div>
 
                       <div style={{ color: '#86909C' }}>创建时间</div>
                       <div style={detailFieldValueStyle}>{formatDateTime(detailTask.created_at)}</div>

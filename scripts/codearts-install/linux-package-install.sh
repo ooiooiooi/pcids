@@ -16,7 +16,7 @@ run_privileged() {
   if [ "$(id -u)" -eq 0 ]; then
     "$@"
   elif command -v sudo >/dev/null 2>&1; then
-    sudo -- "$@"
+    sudo -n -- "$@"
   else
     echo '[ERROR] Package installation requires root or sudo.'
     return 2
@@ -50,6 +50,7 @@ install_image() (
   trap 'rm -rf -- "$work"' EXIT
   trap 'exit 2' HUP INT TERM
   cd "$work"
+  echo '[INSTALL] Extracting application.deb and its checksum on the target'
   # debugfs is read-only unless -w is supplied. Never mount or write the image.
   for file in application.deb application.sha256; do
     debugfs -R "dump /$file $file" "$artifact" || fail "Cannot extract /$file from a raw ext4 image."
@@ -71,13 +72,16 @@ install_image() (
   [ -n "$package" ] && [ -n "$version" ] || fail 'The Debian package has no name or version.'
   case "$package_arch" in ''|*[!a-z0-9-]*) fail 'Invalid Debian package architecture.' ;; esac
   native_arch=$(dpkg --print-architecture) || fail 'Cannot read target Debian architecture.'
+  installed_package="$package"
   if [ "$package_arch" != all ] && [ "$package_arch" != "$native_arch" ]; then
     foreign_arch=$(dpkg --print-foreign-architectures) || fail 'Cannot read enabled foreign Debian architectures.'
     printf '%s\n' "$foreign_arch" | awk -v arch="$package_arch" '$0 == arch { found = 1 } END { exit !found }' ||
       fail "Package architecture $package_arch is not enabled on target ($native_arch)."
+    installed_package="$package:$package_arch"
   fi
-  run_privileged dpkg -i ./application.deb || fail 'dpkg failed to install application.deb.'
-  installed=$(dpkg-query -W -f='${Status}\t${Version}' -- "$package") || fail 'Installed package not found.'
+  echo "[INSTALL] Installing $package $version on the target with dpkg -i"
+  run_privileged dpkg -i ./application.deb || fail 'dpkg failed to install application.deb. Check the preceding output and use root or non-interactive sudo for SSH installation.'
+  installed=$(dpkg-query -W -f='${Status}\t${Version}' -- "$installed_package") || fail 'Installed package not found.'
   [ "$installed" = "$(printf 'install ok installed\t%s' "$version")" ] || fail 'Installed package version or status does not match.'
   echo "[INSTALL] verified $package $version"
 )

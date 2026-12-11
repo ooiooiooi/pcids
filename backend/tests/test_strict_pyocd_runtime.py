@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import json
 from pathlib import Path
 
-from backend.utils.burner_automation import _pyocd_preflight_helper_source, build_system_script_content
+from backend.utils.burner_automation import (
+    PWLINK_SCRIPT_NAME, _pyocd_preflight_helper_source, _readback_setup,
+    build_system_script_content, bundled_burner_root, bundled_burner_script_path, bundled_pwlink_script_path,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -51,11 +56,6 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
             check=False,
         )
 
-    def _write_batch_script(self, temp_dir: Path, script_name: str, burner_name: str) -> Path:
-        script_path = temp_dir / "run_script.bat"
-        script_path.write_text(build_system_script_content(script_name, burner_name), encoding="utf-8")
-        return script_path
-
     def _write_preflight_helper(self, temp_dir: Path) -> Path:
         helper_path = temp_dir / "pyocd_preflight_helper.py"
         helper_path.write_text(_pyocd_preflight_helper_source(), encoding="utf-8")
@@ -65,7 +65,7 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
         return self._run_process(
             ["cmd.exe", "/d", "/s", "/c", "call", str(script_path)],
             cwd=cwd,
-            env=env,
+            env={"PCIDS_BURNER_SCRIPTS_DIR": str(bundled_burner_root()), **env},
         )
 
     def test_bundled_pyocd_reports_expected_version(self):
@@ -73,6 +73,72 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.strip(), "0.44.1")
+
+    def test_bundled_pwlink_checks_before_flash_and_resets_only_after_readback(self):
+        with tempfile.TemporaryDirectory(prefix="pcids pwlink test ") as folder:
+            root = Path(folder)
+            installed = root / "burner-scripts"
+            installed.mkdir()
+            batch = installed / bundled_pwlink_script_path().name
+            shutil.copyfile(bundled_pwlink_script_path(), batch)
+            (installed / "pyocd_preflight.py").write_text(
+                'print(\'{"resolved_target":"fixture","target_supported":true,"exact_match_count":1,'
+                '"pyocd_version":"fixture","target":{}}\')\n', encoding="ascii",
+            )
+            (installed / "flash_readback.py").write_text(
+                'import os, sys\n'
+                'with open(os.environ["STEP_LOG"], "a") as log:\n'
+                '    log.write("check\\n" if "--check" in sys.argv else "verify\\n")\n'
+                'sys.exit(3 if "--check" not in sys.argv and os.environ["FAIL_VERIFY"] == "1" else 0)\n',
+                encoding="ascii",
+            )
+            fake_pyocd = root / "pyocd"
+            fake_pyocd.mkdir()
+            (fake_pyocd / "__init__.py").touch()
+            (fake_pyocd / "__main__.py").write_text(
+                'import os, sys\n'
+                'with open(os.environ["STEP_LOG"], "a") as log:\n'
+                '    log.write(sys.argv[1] + "\\n")\n'
+                'if sys.argv[1] == "flash" and "--no-reset" not in sys.argv:\n'
+                '    sys.exit(9)\n', encoding="ascii",
+            )
+            firmware = root / "firmware.hex"
+            firmware.write_text(":00000001FF\n", encoding="ascii")
+            for verify_failed in (False, True):
+                with self.subTest(verify_failed=verify_failed):
+                    steps = root / f"steps-{int(verify_failed)}.log"
+                    result = self._run_batch(batch, {
+                        "PYOCD_EXE": str(self.pyocd_exe), "PYOCD_PYTHON": sys.executable,
+                        "PYTHONPATH": str(root), "STEP_LOG": str(steps), "TEMP": str(root),
+                        "FAIL_VERIFY": str(int(verify_failed)), "TASK_ID": "pwlink-fixture",
+                        "FIRMWARE_PATH": str(firmware), "TARGET_CHIP": "fixture", "BURNER_SN": "fixture",
+                        "INTERFACE_TYPE": "SWD", "WRITE_VERIFY": "1", "COMPLETION_ACTION": "reset-run",
+                    }, root)
+                    self.assertEqual(result.returncode, 3 if verify_failed else 0, result.stdout + result.stderr)
+                    expected = ["check", "flash", "verify"] + ([] if verify_failed else ["commander"])
+                    self.assertEqual(steps.read_text().splitlines(), expected)
+                    self.assertFalse(list(root.glob("pcids_*.py")))
+                    self.assertTrue((installed / "flash_readback.py").is_file())
+
+    def test_bundled_readback_helper_fits_cmd_and_executes_its_precheck(self):
+        script = build_system_script_content("pwlink_v2_arm_mcu_flash", "PWLINK2")
+        self.assertLess(max(map(len, script.splitlines())), 8191)
+        with tempfile.TemporaryDirectory() as folder:
+            temp = Path(folder)
+            firmware = temp / "image.bin"
+            firmware.write_bytes(b"firmware")
+            batch = temp / "verify.bat"
+            batch.write_text(
+                '@echo off\nsetlocal EnableDelayedExpansion\n' + _readback_setup("pyocd", stm32f1_retry=True)
+                + '\n"%PYOCD_PYTHON%" "%PCIDS_VERIFY_HELPER%" --check\nexit /b %ERRORLEVEL%\n',
+                encoding="ascii",
+            )
+            result = self._run_batch(batch, {
+                "PYOCD_PYTHON": str(self.python_exe), "TASK_ID": "verify-fixture",
+                "FIRMWARE_PATH": str(firmware), "START_ADDRESS": "0x08000000", "TEMP": str(temp),
+            }, temp)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(list(temp.glob("*.py")))
 
     def test_preflight_helper_strips_only_probe_nul_padding_before_exact_match(self):
         helper_source = _pyocd_preflight_helper_source()
@@ -116,15 +182,14 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
     def test_strict_batches_stop_at_missing_probe_without_cli_parameter_error(self):
         supported_target_chip = "STM32H743ZIT6"
         scripts = [
-            ("jlink_v4_arm_mcu_flash", "J-LINK"),
-            ("pwlink_v2_arm_mcu_flash", "PWLINK2"),
-            ("swd_downloader_arm_mcu_flash", "SWD Downloader"),
+            "jlink_v4_arm_mcu_flash", "gdlink_arm_mcu_flash", PWLINK_SCRIPT_NAME,
+            "swd_downloader_arm_mcu_flash",
         ]
 
-        for script_name, burner_name in scripts:
+        for script_name in scripts:
             with self.subTest(script_name=script_name), tempfile.TemporaryDirectory() as temp_name:
                 temp_dir = Path(temp_name)
-                script_path = self._write_batch_script(temp_dir, script_name, burner_name)
+                script_path = bundled_burner_script_path(script_name)
                 firmware_path = temp_dir / "firmware.hex"
                 firmware_path.write_text(":00000001FF\n", encoding="utf-8")
 
@@ -143,6 +208,7 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
                         "ERASE_MODE": "扇区擦除",
                         "WRITE_SPEED_KHZ": "1000",
                         "COMPLETION_ACTION": "不处理",
+                        "TEMP": str(temp_dir),
                     },
                     temp_dir,
                 )
@@ -150,7 +216,9 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 2, output)
                 self.assertIn("pyOCD runtime version: 0.44.1", output)
-                self.assertIn("未发现指定 probe", output)
+                self.assertIn("BURNER_SN=NO_SUCH_PROBE_001", output)
+                self.assertFalse(list(temp_dir.glob("*.py")))
+                self.assertFalse(list(temp_dir.glob("*.bat")))
                 self.assertIn("preflight --target-chip", output)
                 self.assertNotIn("unrecognized arguments: --json", output)
 
@@ -184,7 +252,7 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
             self.assertEqual(missing_pack.returncode, 0, missing_pack.stdout + missing_pack.stderr)
             self.assertFalse(json.loads(missing_pack.stdout)["target_supported"])
 
-            script_path = self._write_batch_script(temp_dir, "pwlink_v2_arm_mcu_flash", "PWLINK2")
+            script_path = bundled_pwlink_script_path()
             firmware_path = temp_dir / "firmware.hex"
             firmware_path.write_text(":00000001FF\n", encoding="utf-8")
             batch = self._run_batch(script_path, {
@@ -199,13 +267,13 @@ class StrictPyocdRuntimeTests(unittest.TestCase):
             }, temp_dir)
             output = batch.stdout + batch.stderr
             self.assertEqual(batch.returncode, 2, output)
-            self.assertIn("未发现指定 probe", output)
-            self.assertNotIn("不支持的 pyOCD target", output)
+            self.assertIn("Probe not found", output)
+            self.assertNotIn("Unsupported pyOCD target", output)
 
     def test_stlink_utility_zero_exit_without_connection_is_still_a_failure(self):
         with tempfile.TemporaryDirectory() as temp_name:
             temp_dir = Path(temp_name)
-            script_path = self._write_batch_script(temp_dir, "stlink_stm32_mcu_flash", "ST-LINK")
+            script_path = bundled_burner_script_path("stlink_stm32_mcu_flash")
             firmware_path = temp_dir / "firmware.hex"
             firmware_path.write_text(":00000001FF\n", encoding="utf-8")
             fake_cli = temp_dir / "fake_stlink_utility.cmd"

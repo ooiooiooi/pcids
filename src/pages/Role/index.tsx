@@ -12,10 +12,11 @@ import { patchTreeHiddenInputs } from '../../utils/treeAccessibility'
 import ActionConfirm from '../../components/ActionConfirm'
 import EllipsisText from '../../components/EllipsisText'
 
+// 这些项目级权限只由「项目成员及权限」控制，不在角色管理中配置。
 const hiddenRepositoryPermissionCodes = new Set([
   'repository:delete',
   'repository:download',
-  'repository:edit',
+  'repository:perm_change',
 ])
 
 const getFirstFormErrorMessage = (errorInfo: any, fallback = '请检查表单填写内容') => {

@@ -16,7 +16,7 @@ test('editing project settings and member roles shows loading during requests', 
     } else if (path === '/api/repositories/codearts/status') {
       data = { connected: true }
     } else if (path.endsWith('/permissions')) {
-      data = { _can_manage_permissions: true, _effective_permissions: {} }
+      data = { _current_role: 'admin', _can_manage_permissions: true, _effective_permissions: {} }
     } else if (path.endsWith('/members')) {
       data = [{ user_id: 2, username: 'reviewer', role: 'member' }]
     } else if (path.endsWith('/members/2') && route.request().method() === 'PUT') {

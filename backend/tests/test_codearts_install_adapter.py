@@ -1,10 +1,13 @@
+import ftplib
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from scripts.pcids_install import INSTALLER_CATALOG, _config_env, _default_script, _remote_exports
 
@@ -64,6 +67,30 @@ class CodeArtsInstallAdapterTests(unittest.TestCase):
         self.assertEqual(env["PCIDS_CONFIG_RELEASE_CHANNEL"], "stable")
         exports = _remote_exports({"INSTALL_DIR": "/opt/app with spaces", **env})
         self.assertIn("export INSTALL_DIR='/opt/app with spaces'", exports)
+
+    def test_sylixos_adapter_preserves_startup_file_and_reports_partial_install(self):
+        script = ROOT / "scripts" / "codearts-install" / "sylixos-ftp-install.py"
+        main = runpy.run_path(str(script))["main"]
+        ftp = MagicMock()
+        ftp.__enter__.return_value = ftp
+        ftp.retrbinary.side_effect = ftplib.error_perm("550 Read access denied")
+        with patch.dict(os.environ, {
+            "PCIDS_ARTIFACT_PATH": str(script),
+            "PCIDS_TARGET_HOST": "192.0.2.1",
+            "PCIDS_TARGET_PORT": "21",
+            "PCIDS_TARGET_USERNAME": "installer",
+            "PCIDS_CONFIG_BOOT_AUTOSTART": "true",
+            "INSTALL_DIR": "/apps",
+        }), patch("ftplib.FTP", return_value=ftp) as ftp_factory, patch("builtins.print") as output:
+            self.assertEqual(main(), 10)
+
+        ftp_factory.assert_called_once()
+        ftp.retrbinary.assert_called_once()
+        ftp.storbinary.assert_called_once()
+        self.assertEqual(ftp.storbinary.call_args.args[0], f"STOR {script.name}")
+        messages = "\n".join(call.args[0] for call in output.call_args_list)
+        self.assertIn("upload=/apps/", messages)
+        self.assertIn("/etc/startup.sh: 550 Read access denied", messages)
 
     def test_kylin_dry_run_validates_script_and_writes_machine_logs(self):
         with tempfile.TemporaryDirectory() as temp_dir:

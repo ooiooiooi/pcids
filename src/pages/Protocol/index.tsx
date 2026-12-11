@@ -19,6 +19,7 @@ import {
   Switch,
   Table,
   Tabs,
+  type FormRule,
 } from 'antd'
 import {
   DeleteOutlined,
@@ -45,6 +46,7 @@ import {
   canFrameIdValidator,
   canLengthValidator,
   filterProtocolTrafficLogs,
+  formatProtocolSendMessage,
   getEthernetConfigurationError,
   getProtocolFormSyncKey,
   ethernetPayloadValidator,
@@ -2277,15 +2279,6 @@ const extractPayloadDisplayText = (value: any) => {
         currentModuleKind === gpioModuleKey
           ? undefined
           : values.data || undefined
-      if (currentModuleKind === 'can' || currentModuleKind === 'canfd') {
-        validateCanPayloadConsistency({
-          protocol: currentModuleKind,
-          payload: payloadData,
-          declaredLength: values.data_length,
-          dataType,
-          isRemoteFrame: currentModuleKind === 'can' && !!values.remote_frame,
-        })
-      }
       const runtimeConfig =
         currentModuleKind === 'can'
           ? {
@@ -2384,11 +2377,13 @@ const extractPayloadDisplayText = (value: any) => {
         data: payloadData,
         config: runtimeConfig,
       })
-      message.success(res?.message || '数据发送成功')
+      message.success(formatProtocolSendMessage(res?.message))
       await fetchSessionLogs(currentSession.id)
     } catch (e: any) {
       if (e?.errorFields) {
-        message.warning(getFirstFormErrorMessage(e))
+        if (!e.errorFields.every((field: { name: string[] }) => field.name[0] === 'data')) {
+          message.warning(getFirstFormErrorMessage(e))
+        }
         return
       }
       if (consumeBackendServiceError(e)) {
@@ -2559,6 +2554,18 @@ const extractPayloadDisplayText = (value: any) => {
       </div>
     </div>
   )
+
+  const canPayloadFieldRule = (protocol: 'can' | 'canfd'): FormRule => ({ getFieldValue }) => ({
+    async validator(_, payload) {
+      validateCanPayloadConsistency({
+        protocol,
+        payload,
+        declaredLength: getFieldValue('data_length'),
+        dataType,
+        isRemoteFrame: protocol === 'can' && Boolean(getFieldValue('remote_frame')),
+      })
+    },
+  })
 
   const renderPayloadLabel = (
     <div className="pcids-payload-label">
@@ -3200,7 +3207,9 @@ const extractPayloadDisplayText = (value: any) => {
               label={renderPayloadLabel}
               name="data"
               style={compactFormItemStyle}
-              extra="输入长度必须等于配置的数据长度"
+              dependencies={['data_length', 'remote_frame']}
+              rules={[canPayloadFieldRule('can')]}
+              extra={canRemoteFrameEnabled ? undefined : '不足配置长度时，发送会在末尾补 00'}
             >
               <Input.TextArea
                 name="data"
@@ -3294,7 +3303,9 @@ const extractPayloadDisplayText = (value: any) => {
               label={renderPayloadLabel}
               name="data"
               style={compactFormItemStyle}
-              extra="输入长度必须等于配置的数据长度"
+              dependencies={['data_length']}
+              rules={[canPayloadFieldRule('canfd')]}
+              extra="不足配置长度时，发送会在末尾补 00"
             >
               <Input.TextArea name="data" autoComplete="off" rows={3} placeholder={dataType === 'HEX' ? '0x' : '输入ASCII数据'} />
             </Form.Item>

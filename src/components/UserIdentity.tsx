@@ -30,7 +30,7 @@ export function getUserAvatarUrl(user?: Record<string, any> | null) {
 export function getNameInitials(name: string) {
   const text = String(name || '').trim()
   if (!text) return '--'
-  return text.slice(-2).toUpperCase()
+  return Array.from(text).slice(-2).join('')
 }
 
 type UserAvatarProps = {
@@ -73,8 +73,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
     if (size <= 30) return 13
     return Math.max(14, Math.floor(size / 2.4))
   }, [size])
-  const avatarName = firstFilled(user?.username, fallbackName, user?.display_name, displayName)
-  const initials = useMemo(() => getNameInitials(avatarName), [avatarName])
+  const initials = getNameInitials(displayName)
 
   return (
     <span

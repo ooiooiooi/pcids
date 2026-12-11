@@ -35,6 +35,7 @@ test('each SSH injection reveals its saved password only when requested', async 
     const card = page.locator('.ant-card').filter({ has: page.getByText(scenario.title, { exact: true }) })
     await card.getByRole('button', { name: /执\s*行$/ }).click()
     const dialog = page.getByRole('dialog', { name: scenario.title })
+    await expect(dialog.getByText('运行银河麒麟、统信等系统（或其他Linux系统）', { exact: false })).toBeVisible()
     const input = dialog.getByPlaceholder('已保存密码，可查看或输入新密码')
     await expect(input).toHaveValue('')
     await expect(input).toHaveAttribute('type', 'password')

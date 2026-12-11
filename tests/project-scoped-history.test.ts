@@ -15,9 +15,10 @@ const recordSource = fs.readFileSync(
 test('burning task history stays empty until a project is selected', () => {
   assert.match(
     burningSource,
-    /if \(!currentProject\.projectKey\) \{\s*setDataSource\(\[\]\)\s*setTotal\(0\)/,
+    /if \(!query\.project_key\) \{\s*setDataSource\(\[\]\)\s*setTotal\(0\)[\s\S]*?return/,
   )
-  assert.match(burningSource, /project_key: currentProject\.projectKey,/)
+  assert.match(burningSource, /project_key: currentProject\.projectKey\b/)
+  assert.match(burningSource, /taskApi\.getList\(query, silent, request\.signal\)/)
   assert.doesNotMatch(
     burningSource,
     /project_key: currentProject\.projectKey \|\| undefined/,

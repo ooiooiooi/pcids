@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-import base64
-import json
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from textwrap import dedent
 
 
@@ -13,87 +15,6 @@ STLINK_SPEED_OPTIONS = [125, 240, 480, 900, 1800, 4000]
 JLINK_SPEED_OPTIONS = [50, 100, 125, 200, 400, 500, 1000, 2000, 4000]
 GDLINK_SPEED_OPTIONS = [50, 100, 125, 250, 500, 1000, 2000, 4000]
 HDSC_BAUD_OPTIONS = [115200, 128000, 230400, 256000, 1000000]
-PYOCD_TARGET_ALIASES = {
-    "LPC55S69": "lpc55s69",
-    "LPC5526": "lpc5526",
-    "LPC55S16": "lpc55s16",
-    "NRF52832": "nrf52832",
-    "NRF52833": "nrf52833",
-    "NRF52840": "nrf52840",
-    "RP2040": "rp2040",
-}
-PYOCD_TARGET_REGEX_RULES = [
-    (r"^STM32F051[A-Z0-9]+$", "stm32f051"),
-    (r"^STM32F103RC[A-Z0-9]*$", "stm32f103rc"),
-    (r"^STM32F412[A-Z]E[A-Z0-9]*$", "stm32f412xe"),
-    (r"^STM32F412[A-Z]G[A-Z0-9]*$", "stm32f412xg"),
-    (r"^STM32F429[A-Z]G[A-Z0-9]*$", "stm32f429xg"),
-    (r"^STM32F429[A-Z]I[A-Z0-9]*$", "stm32f429xi"),
-    (r"^STM32F439[A-Z]G[A-Z0-9]*$", "stm32f439xg"),
-    (r"^STM32F439[A-Z]I[A-Z0-9]*$", "stm32f439xi"),
-    (r"^STM32F767[A-Z0-9]+$", "stm32f767zi"),
-    (r"^STM32L031[A-Z]6[A-Z0-9]*$", "stm32l031x6"),
-    (r"^STM32L432[A-Z]C[A-Z0-9]*$", "stm32l432kc"),
-    (r"^STM32L475[A-Z]C[A-Z0-9]*$", "stm32l475xc"),
-    (r"^STM32L475[A-Z]E[A-Z0-9]*$", "stm32l475xe"),
-    (r"^STM32L475[A-Z]G[A-Z0-9]*$", "stm32l475xg"),
-    (r"^STM32H723[A-Z0-9]+$", "stm32h723xx"),
-    (r"^STM32H743[A-Z0-9]+$", "stm32h743xx"),
-    (r"^STM32H750[A-Z0-9]+$", "stm32h750xx"),
-    (r"^STM32H7B0[A-Z0-9]+$", "stm32h7b0xx"),
-    (r"^LPC55S69[A-Z0-9]*$", "lpc55s69"),
-    (r"^LPC5526[A-Z0-9]*$", "lpc5526"),
-    (r"^LPC55S16[A-Z0-9]*$", "lpc55s16"),
-    (r"^LPC55S36[A-Z0-9]*$", "lpc55s36"),
-    (r"^LPC54(114|XXX|[A-Z0-9]+)$", "lpc54114"),
-    (r"^LPC5460[0-9][A-Z0-9]*$", "lpc54608"),
-    (r"^LPC82[0-9][A-Z0-9]*$", "lpc824"),
-    (r"^LPC84[0-9][A-Z0-9]*$", "lpc845"),
-    (r"^LPC80[0-9][A-Z0-9]*$", "lpc800"),
-    (r"^NRF52832[A-Z0-9]*$", "nrf52832"),
-    (r"^NRF52833[A-Z0-9]*$", "nrf52833"),
-    (r"^NRF52840[A-Z0-9]*$", "nrf52840"),
-    (r"^NRF52[A-Z0-9]*$", "nrf52"),
-    (r"^NRF91[A-Z0-9]*$", "nrf91"),
-    (r"^RP2040([A-Z0-9_]+)?$", "rp2040"),
-    (r"^MIMXRT101[0-5][A-Z0-9_]*$", "mimxrt1010"),
-    (r"^MIMXRT102[0-9][A-Z0-9_]*$", "mimxrt1020"),
-    (r"^MIMXRT105[0-9][A-Z0-9_]*$", "mimxrt1050"),
-    (r"^MIMXRT106[0-9][A-Z0-9_]*$", "mimxrt1060"),
-    (r"^MIMXRT117[0-9][A-Z0-9_]*CM7$", "mimxrt1170_cm7"),
-    (r"^MIMXRT117[0-9][A-Z0-9_]*CM4$", "mimxrt1170_cm4"),
-    (r"^MIMXRT117[0-9][A-Z0-9_]*$", "mimxrt1170_cm7"),
-    (r"^HC32F003[A-Z0-9]*$", "hc32f003"),
-    (r"^HC32F005[A-Z0-9]*$", "hc32f005"),
-    (r"^HC32F030[A-Z0-9]*$", "hc32f030"),
-    (r"^HC32F072[A-Z0-9]*$", "hc32f072"),
-    (r"^HC32F115[A-Z0-9]*$", "hc32f115"),
-    (r"^HC32F120[A-Z0-9]*$", "hc32f120"),
-    (r"^HC32F155[A-Z0-9]*$", "hc32f155"),
-    (r"^HC32F160[A-Z0-9]*$", "hc32f160"),
-    (r"^HC32F190[A-Z0-9]*$", "hc32f190"),
-    (r"^HC32F196[A-Z0-9]*$", "hc32f196"),
-    (r"^HC32F334[A-Z0-9]*$", "hc32f334"),
-    (r"^HC32F448[A-Z0-9]*$", "hc32f448"),
-    (r"^HC32F451[A-Z0-9]*$", "hc32f451"),
-    (r"^HC32F452[A-Z0-9]*$", "hc32f452"),
-    (r"^HC32F460[A-Z0-9]*$", "hc32f460"),
-    (r"^HC32F467[A-Z0-9]*$", "hc32f467"),
-    (r"^HC32F472[A-Z0-9]*$", "hc32f472"),
-    (r"^HC32F4A0[A-Z0-9]*$", "hc32f4a0"),
-    (r"^HC32F4A2[A-Z0-9]*$", "hc32f4a2"),
-    (r"^HC32L072[A-Z0-9]*$", "hc32l072"),
-    (r"^HC32L073[A-Z0-9]*$", "hc32l073"),
-    (r"^HC32L110[A-Z0-9]*$", "hc32l110"),
-    (r"^HC32L130[A-Z0-9]*$", "hc32l130"),
-    (r"^HC32L136[A-Z0-9]*$", "hc32l136"),
-    (r"^HC32L190[A-Z0-9]*$", "hc32l190"),
-    (r"^HC32L196[A-Z0-9]*$", "hc32l196"),
-    (r"^HC32M120[A-Z0-9]*$", "hc32m120"),
-    (r"^HC32M423[A-Z0-9]*$", "hc32m423xa"),
-]
-
-
 def arm_config(
     ide_name: str,
     interface_options: list[str] | None = None,
@@ -481,192 +402,71 @@ def _compose_batch_script(*parts: str) -> str:
     return cleaned
 
 
+PWLINK_SCRIPT_NAME = "pwlink_v2_arm_mcu_flash"
+WINDOWS_BURNER_NAMES = {
+    item["name"]: item["burner"] for item in SYSTEM_SCRIPT_CATALOG if item["type"] == "bat"
+}
+WINDOWS_BURNER_NAMES["swd_downloader_arm_mcu_flash"] = "SWD Downloader"
+
+
+def bundled_burner_root() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "burner-scripts"
+    return Path(__file__).resolve().parent
+
+
+def bundled_burner_script_path(script_name: str) -> Path:
+    if script_name not in WINDOWS_BURNER_NAMES:
+        raise ValueError(f"Unknown Windows burner workflow: {script_name}")
+    root = bundled_burner_root()
+    directory = root if script_name == PWLINK_SCRIPT_NAME else root / "burner_scripts"
+    return directory / f"{script_name}.bat"
+
+
+def bundled_pwlink_script_path() -> Path:
+    return bundled_burner_script_path(PWLINK_SCRIPT_NAME)
+
+
+@contextmanager
+def bundled_burner_environment(script_name: str, env: dict):
+    current = {**env, "PCIDS_BURNER_SCRIPTS_DIR": str(bundled_burner_root())}
+    if script_name == PWLINK_SCRIPT_NAME:
+        current = normalize_pwlink_environment(current)
+    if script_name in {"jlink_v4_arm_mcu_flash", "gdlink_arm_mcu_flash"}:
+        # Vendor command files contain this task's target and firmware values.
+        with TemporaryDirectory(prefix="pcids-burner-job-", ignore_cleanup_errors=True) as directory:
+            yield {**current, "PCIDS_BURNER_JOB_DIR": directory}
+    else:
+        yield current
+
+
+def normalize_pwlink_environment(env: dict) -> dict:
+    erase = env.get("ERASE_MODE", "")
+    completion = env.get("COMPLETION_ACTION", "")
+    return {
+        **env,
+        "ERASE_MODE": {"全片擦除": "chip", "扇区擦除": "sector"}.get(erase, erase),
+        "COMPLETION_ACTION": {"复位运行": "reset-run", "仅复位": "reset-halt", "不处理": "none"}.get(completion, completion),
+    }
+
+
 def _pyocd_preflight_helper_source() -> str:
-    alias_json = json.dumps(PYOCD_TARGET_ALIASES, sort_keys=True)
-    regex_rules_json = json.dumps(PYOCD_TARGET_REGEX_RULES)
+    return Path(__file__).with_name("pyocd_preflight.py").read_text(encoding="utf-8")
+
+
+def _bundled_helper_setup(variable: str, relative_path: str) -> str:
     return dedent(
         f"""\
-        import argparse
-        import difflib
-        import json
-        import os
-        import re
-
-        from pyocd import __version__ as pyocd_version
-        from pyocd.core.exceptions import Error
-        from pyocd.core.helpers import ConnectHelper
-        from pyocd.target import TARGET, normalise_target_type_name
-        from pyocd.target.pack.pack_target import PackTargets
-
-        TARGET_ALIASES = {alias_json}
-        TARGET_REGEX_RULES = {regex_rules_json}
-        OFFLINE_TARGETS = (
-            (r"stm32f103c8(?:[a-z][0-9])?", "stm32f103c8", "PCIDS_PYOCD_STM32F1_PACK"),
-            (r"stm32f407vg(?:t[0-9x])?", "stm32f407vgtx", "PCIDS_PYOCD_STM32F4_PACK"),
+        set "{variable}=%PCIDS_BURNER_SCRIPTS_DIR%\\{relative_path}"
+        if not exist "!{variable}!" (
+          echo [ERROR] Bundled burner helper not found: !{variable}!
+          exit /b 127
         )
-
-
-        def _resolve_target(target_chip):
-            raw = str(target_chip or "").strip()
-            normalized_input = normalise_target_type_name(raw) if raw else ""
-            offline_target, pack_env = next(
-                ((target, env) for pattern, target, env in OFFLINE_TARGETS if re.fullmatch(pattern, normalized_input)),
-                ("", ""),
-            )
-            connectivity_target = re.fullmatch(r"(stm32f10[57][rv][8bc])(?:t[0-9])?", normalized_input)
-            if connectivity_target:
-                offline_target = connectivity_target.group(1)
-                pack_env = "PCIDS_PYOCD_STM32F1_PACK"
-            pack = os.environ.get(pack_env, "") if pack_env else ""
-            use_pack = bool(pack and os.path.isfile(pack))
-            if use_pack:
-                PackTargets.populate_targets_from_pack(pack)
-            candidates = []
-            matched_by = ""
-            target_keys = sorted(TARGET.keys())
-
-            def _append_candidate(candidate):
-                normalized_candidate = normalise_target_type_name(candidate) if candidate else ""
-                if normalized_candidate and normalized_candidate not in candidates:
-                    candidates.append(normalized_candidate)
-                return normalized_candidate
-
-            exact_candidate = _append_candidate(normalized_input)
-            if exact_candidate and exact_candidate in TARGET:
-                matched_by = "exact"
-                resolved = exact_candidate
-            else:
-                resolved = ""
-            alias_target = offline_target or TARGET_ALIASES.get(raw.upper())
-            if not resolved and alias_target:
-                normalized_alias = _append_candidate(alias_target)
-                if normalized_alias and normalized_alias in TARGET:
-                    matched_by = "alias"
-                    resolved = normalized_alias
-            if not resolved:
-                for pattern, regex_target in TARGET_REGEX_RULES:
-                    if raw and re.fullmatch(pattern, raw.upper()):
-                        normalized_regex_target = _append_candidate(regex_target)
-                        if normalized_regex_target and normalized_regex_target in TARGET:
-                            matched_by = "regex"
-                            resolved = normalized_regex_target
-                        break
-            similarity_seed = candidates[-1] if candidates else (normalized_input or normalise_target_type_name(raw) or raw.lower())
-            close_matches = difflib.get_close_matches(similarity_seed, target_keys, n=5) if similarity_seed else []
-            return {{
-                "input": raw,
-                "normalized_input": normalized_input,
-                "candidates": candidates,
-                "resolved_target": resolved,
-                "target_supported": bool(resolved),
-                "pack_env": pack_env if use_pack else "",
-                "device_pack_missing": bool(pack_env and not use_pack and not resolved),
-                "matched_by": matched_by,
-                "resolution_reason": matched_by,
-                "close_matches": close_matches,
-            }}
-
-
-        def _collect_probes(expected_unique_id, trim_probe_nul=False):
-            def normalize_unique_id(value):
-                # Some CMSIS-DAP firmwares (notably GDLinker_V3) expose a
-                # fixed-width USB serial descriptor padded with NUL bytes.
-                # Remove padding only; matching remains exact afterwards.
-                normalized = str(value or "").strip()
-                return normalized.rstrip("\\x00").strip() if trim_probe_nul else normalized
-
-            expected_unique_id = normalize_unique_id(expected_unique_id)
-            probes = []
-            for probe in ConnectHelper.get_all_connected_probes(blocking=False):
-                probes.append(
-                    {{
-                        "unique_id": normalize_unique_id(getattr(probe, "unique_id", "")),
-                        "description": str(getattr(probe, "description", "") or ""),
-                        "vendor_name": str(getattr(probe, "vendor_name", "") or ""),
-                        "product_name": str(getattr(probe, "product_name", "") or ""),
-                    }}
-                )
-            matches = [probe for probe in probes if probe["unique_id"] == expected_unique_id]
-            return probes, matches
-
-
-        def _stm32_device_mismatch(target, probe_id, interface):
-            if target.startswith(("stm32f105", "stm32f107")):
-                expected_id = 0x418
-            elif target == "stm32f407vgtx":
-                expected_id = 0x413
-            else:
-                return None
-
-            try:
-                session = ConnectHelper.session_with_chosen_probe(
-                    unique_id=probe_id, blocking=False, return_first=True,
-                    options={{
-                        "target_override": "cortex_m",
-                        "connect_mode": "attach",
-                        "no_config": True,
-                        "resume_on_disconnect": False,
-                        "frequency": 100000,
-                        "dap_protocol": interface,
-                    }},
-                )
-                if session is not None:
-                    with session:
-                        device_id = session.target.read32(0xE0042000) & 0xFFF
-                    if device_id not in (0, 0xFFF, expected_id):
-                        return device_id, expected_id
-            except (Error, OSError):
-                # The regular connection and under-reset retry still handle
-                # targets whose device ID cannot be read in attach mode.
-                pass
-            return None
-
-
-        def main():
-            parser = argparse.ArgumentParser()
-            parser.add_argument("command", choices=["preflight"])
-            parser.add_argument("--target-chip", required=True)
-            parser.add_argument("--probe-unique-id", required=True)
-            parser.add_argument("--trim-probe-nul", action="store_true")
-            parser.add_argument("--check-stm32-id", choices=["swd", "jtag"])
-            args = parser.parse_args()
-
-            target_info = _resolve_target(args.target_chip)
-            probes, matches = _collect_probes(
-                str(args.probe_unique_id or ""),
-                trim_probe_nul=bool(args.trim_probe_nul),
-            )
-            if args.check_stm32_id and target_info["target_supported"] and len(matches) == 1:
-                mismatch = _stm32_device_mismatch(
-                    target_info["resolved_target"], args.probe_unique_id, args.check_stm32_id,
-                )
-                if mismatch:
-                    actual, expected = mismatch
-                    print(f"[ERROR] STM32 device ID mismatch for {{args.target_chip}}: "
-                          f"detected 0x{{actual:03X}}, expected 0x{{expected:03X}}")
-                    return 2
-            payload = {{
-                "pyocd_version": pyocd_version,
-                "target": target_info,
-                "resolved_target": target_info["resolved_target"],
-                "target_supported": target_info["target_supported"],
-                "probe_unique_id": str(args.probe_unique_id or ""),
-                "exact_match_count": len(matches),
-                "matched_probes": matches,
-                "probes": probes,
-            }}
-            print(json.dumps(payload, ensure_ascii=False))
-            return 0
-
-
-        if __name__ == "__main__":
-            raise SystemExit(main())
         """
     )
 
 
 def _pyocd_preflight_script_setup() -> str:
-    helper_base64 = base64.b64encode(_pyocd_preflight_helper_source().encode("utf-8")).decode("ascii")
     return dedent(
         f"""\
         if "%PYOCD_PYTHON%"=="" (
@@ -683,16 +483,8 @@ def _pyocd_preflight_script_setup() -> str:
           echo [ERROR] PYOCD_PYTHON 指向的文件不存在: %PYOCD_PYTHON%
           exit /b 127
         )
-        set "PYOCD_HELPER=%TEMP%\\pcids_pyocd_preflight_%TASK_ID%.py"
-        if "%TASK_ID%"=="" set "PYOCD_HELPER=%TEMP%\\pcids_pyocd_preflight.py"
-        powershell -NoProfile -Command "$bytes=[System.Convert]::FromBase64String('{helper_base64}'); [System.IO.File]::WriteAllBytes($env:PYOCD_HELPER, $bytes)"
-        set "PYOCD_HELPER_WRITE_EXIT=!ERRORLEVEL!"
-        if not "!PYOCD_HELPER_WRITE_EXIT!"=="0" (
-          echo [ERROR] 无法生成 pyOCD 安全预检辅助脚本。
-          exit /b !PYOCD_HELPER_WRITE_EXIT!
-        )
         """
-    )
+    ) + _bundled_helper_setup("PYOCD_HELPER", "pyocd_preflight.py")
 
 
 def _template_runner(template_env: str, cli_env: str, missing_hint: str) -> str:
@@ -723,103 +515,11 @@ def _template_runner(template_env: str, cli_env: str, missing_hint: str) -> str:
 
 
 def _stream_command_helper_source() -> str:
-    return dedent(
-        """\
-        param()
-
-        $ErrorActionPreference = "Stop"
-        $commandLine = [string]$env:PCIDS_STREAM_CMD
-        if ([string]::IsNullOrWhiteSpace($commandLine)) {
-            [Console]::Error.WriteLine("[ERROR] 未提供 PCIDS_STREAM_CMD，无法执行流式命令。")
-            exit 2
-        }
-
-        $timeoutSeconds = 0
-        $timeoutRaw = [string]$env:PCIDS_STREAM_TIMEOUT_SECONDS
-        if ([string]::IsNullOrWhiteSpace($timeoutRaw)) {
-            $timeoutRaw = "0"
-        }
-        [void][int]::TryParse($timeoutRaw, [ref]$timeoutSeconds)
-        $cmdExe = [string]$env:ComSpec
-        if ([string]::IsNullOrWhiteSpace($cmdExe)) {
-            $cmdExe = "cmd.exe"
-        }
-
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $cmdExe
-        $psi.Arguments = "/d /s /c $commandLine"
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-
-        try {
-            $null = $proc.Start()
-            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-            $stderrTask = $proc.StandardError.ReadToEndAsync()
-
-            $timedOut = $false
-            if ($timeoutSeconds -gt 0) {
-                $timedOut = -not $proc.WaitForExit($timeoutSeconds * 1000)
-            } else {
-                $proc.WaitForExit()
-            }
-
-            if ($timedOut) {
-                try {
-                    & taskkill /PID $proc.Id /T /F | Out-Null
-                } catch {
-                }
-                [Console]::Error.WriteLine("[ERROR] 脚本执行超时")
-                Start-Sleep -Milliseconds 500
-                exit 124
-            }
-
-            $proc.WaitForExit()
-            $stdout = $stdoutTask.GetAwaiter().GetResult()
-            $stderr = $stderrTask.GetAwaiter().GetResult()
-            if (-not [string]::IsNullOrWhiteSpace($stdout)) {
-                [Console]::Out.Write($stdout)
-            }
-            if (-not [string]::IsNullOrWhiteSpace($stderr)) {
-                [Console]::Error.Write($stderr)
-            }
-            exit $proc.ExitCode
-        } finally {
-            if ($proc) {
-                $proc.Dispose()
-            }
-        }
-        """
-    )
+    return Path(__file__).with_name("burner_scripts").joinpath("stream_command.ps1").read_text(encoding="utf-8-sig")
 
 
 def _stream_command_helper_setup() -> str:
-    # Windows PowerShell 5.1 reads script files using the active ANSI code page
-    # when no BOM is present.  The helper includes Chinese diagnostics, so emit a
-    # UTF-8 BOM to keep it valid on every supported Windows locale.
-    helper_base64 = base64.b64encode(_stream_command_helper_source().encode("utf-8-sig")).decode("ascii")
-    write_command = (
-        "$bytes=[System.Convert]::FromBase64String('"
-        + helper_base64
-        + "');[System.IO.File]::WriteAllBytes($env:PCIDS_STREAM_HELPER,$bytes)"
-    )
-    encoded_write_command = base64.b64encode(write_command.encode("utf-16le")).decode("ascii")
-    return dedent(
-        f"""\
-        set "PCIDS_STREAM_HELPER=%TEMP%\\pcids_stream_cmd_%TASK_ID%.ps1"
-        if "%TASK_ID%"=="" set "PCIDS_STREAM_HELPER=%TEMP%\\pcids_stream_cmd.ps1"
-        powershell -NoProfile -EncodedCommand {encoded_write_command}
-        set "PCIDS_STREAM_HELPER_WRITE_EXIT=!ERRORLEVEL!"
-        if not "!PCIDS_STREAM_HELPER_WRITE_EXIT!"=="0" (
-          echo [ERROR] 无法生成命令实时流包装脚本。
-          exit /b !PCIDS_STREAM_HELPER_WRITE_EXIT!
-        )
-        """
-    )
+    return _bundled_helper_setup("PCIDS_STREAM_HELPER", r"burner_scripts\stream_command.ps1")
 
 
 def _stream_command_runner(command_var: str = "PCIDS_CMD", exit_var: str = "PCIDS_STREAM_EXIT") -> str:
@@ -828,356 +528,23 @@ def _stream_command_runner(command_var: str = "PCIDS_CMD", exit_var: str = "PCID
         echo [EXEC] !{command_var}!
         set "PCIDS_STREAM_CMD=!{command_var}!"
         set "PCIDS_STREAM_TIMEOUT_SECONDS=%TIMEOUT_SECONDS%"
-        powershell -NoProfile -ExecutionPolicy Bypass -File "%PCIDS_STREAM_HELPER%"
+        powershell -NoProfile -ExecutionPolicy Bypass -File "!PCIDS_STREAM_HELPER!"
         set "{exit_var}=!ERRORLEVEL!"
-        del /f /q "%PCIDS_STREAM_HELPER%" >nul 2>nul
+
         """
     )
 
 
 def _xds510plus_usb_preflight_source() -> str:
-    return dedent(
-        r"""
-        $ErrorActionPreference = "Continue"
-        $expectedPhysicalLocation = [string]$env:BURNER_PORT
-        $expectedInstanceAnchor = [string]$env:BURNER_LOCATION
-        if ([string]::IsNullOrWhiteSpace($expectedPhysicalLocation) -and $expectedInstanceAnchor -like "Port_#*") {
-            $expectedPhysicalLocation = $expectedInstanceAnchor
-        }
-        if ([string]::IsNullOrWhiteSpace($expectedInstanceAnchor) -and -not [string]::IsNullOrWhiteSpace($expectedPhysicalLocation) -and $expectedPhysicalLocation -notlike "Port_#*") {
-            $expectedInstanceAnchor = $expectedPhysicalLocation
-        }
-        $knownHardwareIds = @("USB\VID_0547&PID_1020")
-        $driverPatterns = @("SEED International", "EZUSBPLUS", "SEED USB2.0 PLUS Emulator")
-
-        function Write-Line([string]$Text) {
-            [Console]::Out.WriteLine($Text)
-        }
-
-        function Join-Values($Value) {
-            if ($null -eq $Value) { return "" }
-            if ($Value -is [array]) { return (($Value | ForEach-Object { [string]$_ }) -join ", ") }
-            return [string]$Value
-        }
-
-        function Get-ProblemName($Code) {
-            if ($null -eq $Code -or $Code -eq "") { return "" }
-            $map = @{
-                0 = "CM_PROB_NONE";
-                10 = "CM_PROB_FAILED_START";
-                14 = "CM_PROB_NEED_RESTART";
-                18 = "CM_PROB_REINSTALL";
-                22 = "CM_PROB_DISABLED";
-                28 = "CM_PROB_FAILED_INSTALL";
-                31 = "CM_PROB_FAILED_ADD";
-                39 = "CM_PROB_DRIVER_FAILED_LOAD";
-                43 = "CM_PROB_FAILED_POST_START";
-            }
-            $intCode = -1
-            if ([int]::TryParse([string]$Code, [ref]$intCode) -and $map.ContainsKey($intCode)) {
-                return $map[$intCode]
-            }
-            return "CM_PROB_$Code"
-        }
-
-        function Get-DevicePropertyValue([string]$InstanceId, [string]$KeyName) {
-            try {
-                $prop = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName $KeyName -ErrorAction Stop
-                return $prop.Data
-            } catch {
-                return $null
-            }
-        }
-
-        function Test-ContainsAny([string]$Text, [string[]]$Patterns) {
-            foreach ($pattern in $Patterns) {
-                if ($Text -like "*$pattern*") {
-                    return $true
-                }
-            }
-            return $false
-        }
-
-        Write-Line "[INFO] XDS510plus Windows USB/driver precheck"
-        if ([string]::IsNullOrWhiteSpace($expectedPhysicalLocation)) {
-            Write-Line "[WARN] 当前 burner 未配置物理位置，改按 XDS510plus 已知 USB Hardware ID 扫描。"
-        } else {
-            Write-Line "[INFO] 当前 burner 绑定的物理位置: $expectedPhysicalLocation"
-        }
-        if (-not [string]::IsNullOrWhiteSpace($expectedInstanceAnchor)) {
-            Write-Line "[INFO] 当前 burner 绑定的实例锚点: $expectedInstanceAnchor"
-        }
-
-        $queries = @(
-            "PNPDeviceID LIKE 'USB\\VID_0547%'"
-        )
-        $entities = @()
-        foreach ($query in $queries) {
-            try {
-                $entities += @(Get-CimInstance Win32_PnPEntity -Filter $query -ErrorAction Stop)
-            } catch {
-                Write-Line "[WARN] Win32_PnPEntity 查询失败: $($_.Exception.Message)"
-            }
-        }
-
-        $records = @()
-        foreach ($entity in $entities) {
-            $instanceId = [string]$entity.PNPDeviceID
-            if ([string]::IsNullOrWhiteSpace($instanceId)) { continue }
-            $hardwareIds = Get-DevicePropertyValue $instanceId "DEVPKEY_Device_HardwareIds"
-            if ($null -eq $hardwareIds -and $entity.HardwareID) {
-                $hardwareIds = @($entity.HardwareID)
-            }
-            $locationInfo = [string](Get-DevicePropertyValue $instanceId "DEVPKEY_Device_LocationInfo")
-            $driverInf = [string](Get-DevicePropertyValue $instanceId "DEVPKEY_Device_DriverInfPath")
-            $driverProvider = [string](Get-DevicePropertyValue $instanceId "DEVPKEY_Device_DriverProvider")
-            $service = [string](Get-DevicePropertyValue $instanceId "DEVPKEY_Device_Service")
-            if ([string]::IsNullOrWhiteSpace($service)) {
-                $service = [string]$entity.Service
-            }
-            $problemCode = Get-DevicePropertyValue $instanceId "DEVPKEY_Device_ProblemCode"
-            if ($null -eq $problemCode -or $problemCode -eq "") {
-                $problemCode = $entity.ConfigManagerErrorCode
-            }
-            $hardwareText = Join-Values $hardwareIds
-            $driverText = @(
-                [string]$entity.Name,
-                [string]$entity.Manufacturer,
-                [string]$entity.Service,
-                $service,
-                $driverInf,
-                $driverProvider,
-                $hardwareText
-            ) -join " | "
-            $matchesLocation = -not [string]::IsNullOrWhiteSpace($expectedPhysicalLocation) -and $locationInfo -ieq $expectedPhysicalLocation
-            $matchesInstance = -not [string]::IsNullOrWhiteSpace($expectedInstanceAnchor) -and (
-                $instanceId -ieq $expectedInstanceAnchor -or
-                $locationInfo -ieq $expectedInstanceAnchor
-            )
-            $matchesKnownHardware = Test-ContainsAny $hardwareText $knownHardwareIds
-            $boundToSeed = Test-ContainsAny $driverText $driverPatterns
-            $records += [pscustomobject]@{
-                InstanceId = $instanceId
-                Location = $locationInfo
-                HardwareIds = $hardwareText
-                Status = [string]$entity.Status
-                ProblemCode = $problemCode
-                ProblemName = Get-ProblemName $problemCode
-                Service = $service
-                DriverInf = $driverInf
-                DriverProvider = $driverProvider
-                BoundToSeed = $boundToSeed
-                MatchesLocation = $matchesLocation
-                MatchesInstance = $matchesInstance
-                MatchesKnownHardware = $matchesKnownHardware
-            }
-        }
-
-        $locationRecords = @($records | Where-Object { $_.MatchesLocation })
-        $instanceRecords = @($records | Where-Object { $_.MatchesInstance })
-        if (-not [string]::IsNullOrWhiteSpace($expectedPhysicalLocation)) {
-            if ($locationRecords.Count -gt 0) {
-                Write-Line "[INFO] 在该物理位置检测到 USB 设备: 是"
-            } else {
-                Write-Line "[INFO] 在该物理位置检测到 USB 设备: 否"
-            }
-        }
-        if (-not [string]::IsNullOrWhiteSpace($expectedInstanceAnchor)) {
-            if ($instanceRecords.Count -gt 0) {
-                Write-Line "[INFO] 在实例锚点命中 XDS510plus 设备: 是"
-            } else {
-                Write-Line "[INFO] 在实例锚点命中 XDS510plus 设备: 否"
-            }
-        }
-
-        $selected = @()
-        if ($locationRecords.Count -gt 0) {
-            $selected = @($locationRecords)
-        } elseif ($instanceRecords.Count -gt 0) {
-            $selected = @($instanceRecords)
-        } else {
-            $selected = @($records | Where-Object { $_.MatchesKnownHardware })
-        }
-
-        if ($selected.Count -eq 0) {
-            Write-Line "[ERROR] 未检测到 XDS510plus USB 设备。"
-            if (-not [string]::IsNullOrWhiteSpace($expectedPhysicalLocation)) {
-                Write-Line "[ERROR] 物理位置: $expectedPhysicalLocation"
-            }
-            if (-not [string]::IsNullOrWhiteSpace($expectedInstanceAnchor)) {
-                Write-Line "[ERROR] 实例锚点: $expectedInstanceAnchor"
-            }
-            Write-Line "[ERROR] 处理建议: 请确认 XDS510plus 已插入当前 Windows 主机，并检查 USB 线缆/Hub/端口。"
-            exit 3
-        }
-
-        $hasBoundDevice = $false
-        $hasDriverFailure = $false
-        foreach ($item in $selected) {
-            Write-Line "[INFO] XDS510plus 设备实例ID: $($item.InstanceId)"
-            Write-Line "[INFO] 物理位置: $($item.Location)"
-            Write-Line "[INFO] Hardware IDs: $($item.HardwareIds)"
-            Write-Line "[INFO] 当前状态: $($item.ProblemName) ($($item.Status))"
-            Write-Line "[INFO] Driver INF: $($item.DriverInf)"
-            Write-Line "[INFO] Driver Provider: $($item.DriverProvider)"
-            Write-Line "[INFO] Service: $($item.Service)"
-            Write-Line "[INFO] 已绑定 SEED/EZUSBPLUS 驱动: $($item.BoundToSeed)"
-            if ($item.BoundToSeed -and (
-                [string]$item.ProblemName -eq "CM_PROB_NONE" -or
-                [string]$item.ProblemCode -eq "0" -or
-                [string]::IsNullOrWhiteSpace([string]$item.ProblemCode) -or
-                [string]$item.Status -eq "OK"
-            )) {
-                $hasBoundDevice = $true
-            }
-            if (-not $item.BoundToSeed -or ([string]$item.ProblemName -ne "CM_PROB_NONE" -and -not [string]::IsNullOrWhiteSpace([string]$item.ProblemName))) {
-                $hasDriverFailure = $true
-            }
-        }
-
-        if ($hasBoundDevice) {
-            Write-Line "[INFO] SEED XDS510Plus 已绑定 EZUSBPLUS 驱动，继续执行烧录命令。"
-            exit 0
-        }
-
-        if ($hasDriverFailure) {
-            $first = $selected[0]
-            Write-Line "[ERROR] 检测到 XDS510plus 物理在线，但 Windows 未正确绑定驱动。"
-            Write-Line "[ERROR] 物理位置: $($first.Location)"
-            Write-Line "[ERROR] 实例ID: $($first.InstanceId)"
-            Write-Line "[ERROR] Hardware IDs: $($first.HardwareIds)"
-            Write-Line "[ERROR] 当前状态: $($first.ProblemName) ($($first.Status))"
-            Write-Line "[ERROR] 失败原因: Windows 未正确绑定 SEED EZUSBPLUS 驱动。"
-            Write-Line "[ERROR] 处理建议: 请安装 SEED XDS510Plus 官方驱动后重新插拔烧录器。"
-            exit 2
-        }
-
-        Write-Line "[ERROR] XDS510plus USB 预检查无法确认驱动绑定状态，已停止以避免继续产生模糊连接失败。"
-        exit 2
-        """
-    )
+    return Path(__file__).with_name("burner_scripts").joinpath("xds510plus_usb_preflight.ps1").read_text(encoding="utf-8-sig")
 
 
 def _xds510plus_usb_preflight_setup() -> str:
-    helper_base64 = base64.b64encode(_xds510plus_usb_preflight_source().encode("utf-8")).decode("ascii")
-    return dedent(
-        f"""\
-        set "XDS510_PREFLIGHT_HELPER=%TEMP%\\pcids_xds510plus_usb_preflight_%TASK_ID%.ps1"
-        if "%TASK_ID%"=="" set "XDS510_PREFLIGHT_HELPER=%TEMP%\\pcids_xds510plus_usb_preflight.ps1"
-        powershell -NoProfile -Command "$bytes=[System.Convert]::FromBase64String('{helper_base64}'); $bom=[byte[]](0xEF,0xBB,0xBF); [System.IO.File]::WriteAllBytes($env:XDS510_PREFLIGHT_HELPER, $bom + $bytes)"
-        set "XDS510_PREFLIGHT_WRITE_EXIT=!ERRORLEVEL!"
-        if not "!XDS510_PREFLIGHT_WRITE_EXIT!"=="0" (
-          echo [ERROR] 无法生成 XDS510plus USB 预检查脚本。
-          exit /b !XDS510_PREFLIGHT_WRITE_EXIT!
-        )
+    return _bundled_helper_setup("XDS510_PREFLIGHT_HELPER", r"burner_scripts\xds510plus_usb_preflight.ps1") + dedent(
+        r"""
         powershell -NoProfile -ExecutionPolicy Bypass -File "%XDS510_PREFLIGHT_HELPER%"
         set "XDS510_PREFLIGHT_EXIT=!ERRORLEVEL!"
-        del /f /q "%XDS510_PREFLIGHT_HELPER%" >nul 2>nul
-        if not "!XDS510_PREFLIGHT_EXIT!"=="0" (
-          exit /b !XDS510_PREFLIGHT_EXIT!
-        )
-        """
-    )
-
-
-def _xds510plus_dss_source() -> str:
-    return dedent(
-        r"""
-        importPackage(Packages.com.ti.debug.engine.scripting);
-        importPackage(Packages.com.ti.ccstudio.scripting.environment);
-        importPackage(Packages.java.lang);
-
-        function envValue(name, fallback) {
-            var value = System.getenv(name);
-            if (value == null || String(value).length == 0) {
-                return fallback;
-            }
-            return String(value);
-        }
-
-        var configFile = envValue("TARGET_CONFIG_FILE", "");
-        var firmwareFile = envValue("FIRMWARE_PATH", "");
-        var eraseMode = envValue("XDS510_ERASE_MODE", "full");
-        var completionAction = envValue("XDS510_COMPLETION_ACTION", "reset-run");
-        var writeVerify = envValue("WRITE_VERIFY", "1") == "1";
-        var scripting = null;
-        var server = null;
-        var session = null;
-        var workflowError = null;
-
-        try {
-            scripting = ScriptingEnvironment.instance();
-            server = scripting.getServer("DebugServer.1");
-            print("SEED_XDS510_DSS_CONFIG_BEGIN");
-            server.setConfig(configFile.replace(/\\/g, "/"));
-            session = server.openSession("*", "*");
-
-            print("SEED_XDS510_CONNECT_BEGIN");
-            session.target.connect();
-            print("SEED_XDS510_CONNECT_OK");
-
-            session.options.setBoolean("AddCIOBreakpointAfterLoad", false);
-            session.options.setBoolean("AutoRunToLabelOnRestart", false);
-            if (writeVerify) {
-                session.options.setString("VerifyAfterProgramLoad", "Full verification");
-            }
-
-            if (eraseMode == "full") {
-                print("SEED_XDS510_FULL_ERASE_BEGIN");
-                // Use the same operation API as CCS5's bundled UniFlash
-                // runner. On this legacy F28335/SEED connection, halting the
-                // target then using the shortcut erase API can wait forever.
-                session.flash.performOperation("Erase");
-                print("SEED_XDS510_FULL_ERASE_OK");
-            }
-
-            print("SEED_XDS510_PROGRAM_BEGIN");
-            // Mirror CCS5 UniFlash's program path. multiloadStart/End lets
-            // Flash Manager initialise and close its loader correctly.
-            session.flash.multiloadStart();
-            try {
-                session.memory.loadProgram(firmwareFile.replace(/\\/g, "/"));
-            } finally {
-                session.flash.multiloadEnd();
-            }
-            print(writeVerify ? "SEED_XDS510_PROGRAM_VERIFY_OK" : "SEED_XDS510_PROGRAM_OK");
-
-            if (completionAction == "reset-run") {
-                print("SEED_XDS510_RESET_RUN_BEGIN");
-                session.target.restart();
-                print("SEED_XDS510_RESET_RUN_OK");
-            }
-            print("SEED_XDS510_WORKFLOW_OK");
-        } catch (err) {
-            print("SEED_XDS510_WORKFLOW_FAILED: " + err);
-            workflowError = err;
-        } finally {
-            if (session != null) {
-                try { session.terminate(); } catch (ignore) {}
-            }
-            if (server != null) {
-                try { server.stop(); } catch (ignore) {}
-            }
-        }
-        if (workflowError != null) {
-            System.exit(2);
-        }
-        """
-    )
-
-
-def _xds510plus_dss_setup() -> str:
-    helper_base64 = base64.b64encode(_xds510plus_dss_source().encode("utf-8")).decode("ascii")
-    return dedent(
-        f"""\
-        set "XDS510_DSS_HELPER=%TEMP%\\pcids_seed_xds510plus_%TASK_ID%.js"
-        if "%TASK_ID%"=="" set "XDS510_DSS_HELPER=%TEMP%\\pcids_seed_xds510plus.js"
-        powershell -NoProfile -Command "$bytes=[System.Convert]::FromBase64String('{helper_base64}'); [System.IO.File]::WriteAllBytes($env:XDS510_DSS_HELPER, $bytes)"
-        set "XDS510_DSS_WRITE_EXIT=!ERRORLEVEL!"
-        if not "!XDS510_DSS_WRITE_EXIT!"=="0" (
-          echo [ERROR] 无法生成 SEED XDS510Plus DSS 脚本。
-          exit /b !XDS510_DSS_WRITE_EXIT!
-        )
+        if not "!XDS510_PREFLIGHT_EXIT!"=="0" exit /b !XDS510_PREFLIGHT_EXIT!
         """
     )
 
@@ -1233,190 +600,19 @@ def _xds510plus_runner() -> str:
 
 
 def _al321_xsdb_scan_script_source() -> str:
-    return dedent(
-        """\
-        proc pcids_value {item key} {
-          if {[dict exists $item $key]} {
-            return [dict get $item $key]
-          }
-          return ""
-        }
-
-        proc pcids_escape {value} {
-          return [string map [list "\\\\" "\\\\\\\\" "|" "/" "\\r" " " "\\n" " "] $value]
-        }
-
-        set targetsHelp [help targets]
-        puts "__PCIDS_HELP_TARGETS_BEGIN__"
-        puts $targetsHelp
-        puts "__PCIDS_HELP_TARGETS_END__"
-        if {[string first "-target-properties" $targetsHelp] < 0} {
-          puts stderr "Installed xsdb does not support targets -target-properties."
-          exit 2
-        }
-
-        set connectHelp [help connect]
-        puts "__PCIDS_HELP_CONNECT_BEGIN__"
-        puts $connectHelp
-        puts "__PCIDS_HELP_CONNECT_END__"
-
-        connect -url TCP:127.0.0.1:3121
-        set targetList [targets -target-properties]
-        foreach item $targetList {
-          puts "__PCIDS_TARGET__serial=[pcids_escape [pcids_value $item jtag_cable_serial]]|cable_name=[pcids_escape [pcids_value $item jtag_cable_name]]|target_name=[pcids_escape [pcids_value $item name]]|device_name=[pcids_escape [pcids_value $item jtag_device_name]]|target_ctx=[pcids_escape [pcids_value $item target_ctx]]|target_id=[pcids_escape [pcids_value $item target_id]]"
-        }
-        disconnect
-        exit 0
-        """
-    )
+    return Path(__file__).with_name("burner_scripts").joinpath("al321_xsdb_scan.tcl").read_text(encoding="utf-8")
 
 
 def _al321_xsdb_scan_script_setup() -> str:
-    helper_base64 = base64.b64encode(_al321_xsdb_scan_script_source().encode("utf-8")).decode("ascii")
-    write_command = (
-        "$bytes=[System.Convert]::FromBase64String('"
-        + helper_base64
-        + "');[System.IO.File]::WriteAllBytes($env:AL321_XSDB_SCRIPT,$bytes)"
-    )
-    encoded_write_command = base64.b64encode(write_command.encode("utf-16le")).decode("ascii")
-    return dedent(
-        f"""\
-        set "AL321_XSDB_SCRIPT=%TEMP%\\pcids_al321_xsdb_%TASK_ID%.tcl"
-        if "%TASK_ID%"=="" set "AL321_XSDB_SCRIPT=%TEMP%\\pcids_al321_xsdb.tcl"
-        powershell -NoProfile -EncodedCommand {encoded_write_command}
-        set "AL321_XSDB_SCRIPT_WRITE_EXIT=!ERRORLEVEL!"
-        if not "!AL321_XSDB_SCRIPT_WRITE_EXIT!"=="0" (
-          echo [ERROR] 无法生成 AL321 xsdb 只读枚举脚本。
-          exit /b !AL321_XSDB_SCRIPT_WRITE_EXIT!
-        )
-        """
-    )
+    return _bundled_helper_setup("AL321_XSDB_SCRIPT", r"burner_scripts\al321_xsdb_scan.tcl")
 
 
 def _al321_xsdb_sram_script_source() -> str:
-    return dedent(
-        """\
-        proc pcids_value {item key} {
-          if {[dict exists $item $key]} {
-            return [dict get $item $key]
-          }
-          return ""
-        }
-
-        set expectedSerial $::env(BURNER_SN)
-        set firmwarePath $::env(FIRMWARE_PATH)
-        set configuredTarget ""
-        if {[info exists ::env(TARGET_CHIP)]} {
-          set configuredTarget $::env(TARGET_CHIP)
-        }
-        if {$expectedSerial eq ""} {
-          puts stderr "BURNER_SN is required for AL321 AMD SRAM download."
-          exit 2
-        }
-        if {![file isfile $firmwarePath]} {
-          puts stderr "AL321 bitstream does not exist: $firmwarePath"
-          exit 2
-        }
-
-        connect -url TCP:127.0.0.1:3121
-        set detectedFpgaTargets {}
-        set detectedFpgaName "unknown"
-        set detectedFpgaIdcode "unknown"
-        set detectedFpgaContext ""
-        foreach item [jtag targets -target-properties] {
-          if {[pcids_value $item jtag_cable_serial] eq $expectedSerial &&
-              [pcids_value $item is_fpga] eq "1"} {
-            lappend detectedFpgaTargets $item
-          }
-        }
-        if {[llength $detectedFpgaTargets] != 1} {
-          puts stderr "Expected exactly one physical FPGA on AL321 serial $expectedSerial; found [llength $detectedFpgaTargets]."
-          disconnect
-          exit 2
-        }
-        set detectedFpga [lindex $detectedFpgaTargets 0]
-        set detectedFpgaName [pcids_value $detectedFpga name]
-        set detectedFpgaIdcode [pcids_value $detectedFpga idcode]
-        set detectedFpgaContext [pcids_value $detectedFpga jtag_device_ctx]
-
-        set matchedTargets {}
-        foreach item [targets -target-properties] {
-          set serial [pcids_value $item jtag_cable_serial]
-          set targetName [string tolower [pcids_value $item name]]
-          set targetId [pcids_value $item target_id]
-          set targetIsFpga [pcids_value $item is_fpga]
-          set targetDeviceContext [pcids_value $item jtag_device_ctx]
-          # AMD tool versions expose programmable targets differently.  A
-          # discrete FPGA can carry is_fpga=1 directly, while Zynq devices
-          # expose the programmable fabric as PL.  Select by the exact bound
-          # cable and the live FPGA context, never by a model-name allowlist.
-          set contextMatches [expr {$detectedFpgaContext eq "" ||
-              $targetDeviceContext eq "" ||
-              $targetDeviceContext eq $detectedFpgaContext}]
-          if {$serial eq $expectedSerial && $targetId ne "" &&
-              $contextMatches &&
-              ($targetIsFpga eq "1" || $targetName eq "pl")} {
-            lappend matchedTargets $item
-          }
-        }
-
-        if {[llength $matchedTargets] != 1} {
-          puts stderr "Expected exactly one programmable FPGA target on AL321 serial $expectedSerial; found [llength $matchedTargets]."
-          disconnect
-          exit 2
-        }
-
-        set selected [lindex $matchedTargets 0]
-        set selectedId [pcids_value $selected target_id]
-        set deviceContext [pcids_value $selected jtag_device_ctx]
-        set bitstreamPart "unknown"
-        set bitstreamFile [open $firmwarePath rb]
-        fconfigure $bitstreamFile -translation binary
-        set bitstreamHeader [read $bitstreamFile 512]
-        close $bitstreamFile
-        regexp -nocase {(xc[a-z0-9]+-[a-z0-9-]+)} $bitstreamHeader _ bitstreamPart
-        puts "__PCIDS_AL321_SRAM_TARGET__serial=$expectedSerial|target_id=$selectedId|target_name=[pcids_value $selected name]|device_ctx=$deviceContext|detected_fpga=$detectedFpgaName|idcode=$detectedFpgaIdcode|configured_target=$configuredTarget|bitstream_part=$bitstreamPart"
-        targets $selectedId
-        puts "Programming AL321 SRAM through AMD xsdb using the exact bound cable serial."
-        if {[catch {fpga -file $firmwarePath} programmingError]} {
-          puts stderr "__PCIDS_AL321_ERROR__:AL321 bitstream is incompatible with the physical FPGA: file target $bitstreamPart; JTAG detected $detectedFpgaName (IDCODE=$detectedFpgaIdcode). Programming stopped before writing. Use a .bit file built for $detectedFpgaName."
-          puts stderr "AL321 SRAM programming was safely refused: $programmingError"
-          puts stderr "Bound cable serial: $expectedSerial"
-          puts stderr "Detected FPGA JTAG context: $deviceContext"
-          puts stderr "Bitstream target part: $bitstreamPart"
-          if {$configuredTarget ne ""} {
-            puts stderr "Configured target chip: $configuredTarget"
-          }
-          puts stderr "Use a bitstream built for the physically connected FPGA. Compatibility checks will not be bypassed."
-          disconnect
-          exit 3
-        }
-        disconnect
-        exit 0
-        """
-    )
+    return Path(__file__).with_name("burner_scripts").joinpath("al321_xsdb_sram.tcl").read_text(encoding="utf-8")
 
 
 def _al321_xsdb_sram_script_setup() -> str:
-    helper_base64 = base64.b64encode(_al321_xsdb_sram_script_source().encode("utf-8")).decode("ascii")
-    write_command = (
-        "$bytes=[System.Convert]::FromBase64String('"
-        + helper_base64
-        + "');[System.IO.File]::WriteAllBytes($env:AL321_SRAM_XSDB_SCRIPT,$bytes)"
-    )
-    encoded_write_command = base64.b64encode(write_command.encode("utf-16le")).decode("ascii")
-    return dedent(
-        f"""\
-        set "AL321_SRAM_XSDB_SCRIPT=%TEMP%\\pcids_al321_sram_%TASK_ID%.tcl"
-        if "%TASK_ID%"=="" set "AL321_SRAM_XSDB_SCRIPT=%TEMP%\\pcids_al321_sram.tcl"
-        powershell -NoProfile -EncodedCommand {encoded_write_command}
-        set "AL321_SRAM_XSDB_SCRIPT_WRITE_EXIT=!ERRORLEVEL!"
-        if not "!AL321_SRAM_XSDB_SCRIPT_WRITE_EXIT!"=="0" (
-          echo [ERROR] 无法生成 AL321 AMD xsdb SRAM 下载脚本。
-          exit /b !AL321_SRAM_XSDB_SCRIPT_WRITE_EXIT!
-        )
-        """
-    )
+    return _bundled_helper_setup("AL321_SRAM_XSDB_SCRIPT", r"burner_scripts\al321_xsdb_sram.tcl")
 
 
 def _strict_flash_parameter_guards() -> str:
@@ -1444,10 +640,6 @@ def _strict_flash_parameter_guards() -> str:
 def _strict_pyocd_runner(probe_label: str) -> str:
     trim_probe_nul_arg = " --trim-probe-nul" if probe_label in {"ST-LINK", "J-LINK", "GDLINK"} else ""
     device_id_arg = " --check-stm32-id !PYOCD_INTERFACE!" if probe_label == "PWLINK2" else ""
-    hold_for_readback = (
-        'if "%WRITE_VERIFY%"=="1" set "PYOCD_FLASH_RESET_OPTION=--no-reset -O resume_on_disconnect=false"'
-        if probe_label == "PWLINK2" else ""
-    )
     retry_frequency = "125k" if probe_label == "ST-LINK" else "50k"
     return dedent(
         f"""\
@@ -1470,7 +662,7 @@ def _strict_pyocd_runner(probe_label: str) -> str:
           echo [ERROR] pyOCD 安全预检失败，禁止进入擦除或写入。
           type "!PYOCD_PREFLIGHT_LOG!"
           del /f /q "!PYOCD_PREFLIGHT_LOG!" >nul 2>nul
-          del /f /q "%PYOCD_HELPER%" >nul 2>nul
+
           exit /b !PYOCD_PREFLIGHT_EXIT!
         )
         set "PYOCD_TARGET="
@@ -1482,7 +674,7 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         for /f "usebackq tokens=1,* delims==" %%A in (`powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $data=Get-Content -Raw -LiteralPath $env:PYOCD_PREFLIGHT_LOG | ConvertFrom-Json -ErrorAction Stop; Write-Output ('PYOCD_TARGET=' + [string]$data.resolved_target); Write-Output ('PYOCD_TARGET_SUPPORTED=' + $(if ($data.target_supported) {{ '1' }} else {{ '0' }})); Write-Output ('PYOCD_PROBE_MATCH_COUNT=' + [string]$data.exact_match_count); Write-Output ('PYOCD_RUNTIME_VERSION=' + [string]$data.pyocd_version); if ($data.target.pack_env) {{ Write-Output ('PYOCD_ACTIVE_PACK=' + [Environment]::GetEnvironmentVariable($data.target.pack_env)) }}; if ($data.target.device_pack_missing) {{ Write-Output 'PYOCD_DEVICE_PACK_MISSING=1' }}"`) do set "%%A=%%B"
         set "PYOCD_PREFLIGHT_PARSE_EXIT=!ERRORLEVEL!"
         del /f /q "!PYOCD_PREFLIGHT_LOG!" >nul 2>nul
-        del /f /q "%PYOCD_HELPER%" >nul 2>nul
+
         if not "!PYOCD_PREFLIGHT_PARSE_EXIT!"=="0" (
           echo [ERROR] pyOCD 安全预检输出解析失败，禁止进入擦除或写入。
           exit /b !PYOCD_PREFLIGHT_PARSE_EXIT!
@@ -1519,7 +711,10 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         if "%COMPLETION_ACTION%"=="不处理" set "PYOCD_FLASH_RESET_OPTION=--no-reset"
         if /I "%COMPLETION_ACTION%"=="none" set "PYOCD_FLASH_RESET_OPTION=--no-reset"
         if /I "%COMPLETION_ACTION%"=="off" set "PYOCD_FLASH_RESET_OPTION=--no-reset"
-        {hold_for_readback}
+        rem The readback helper opens its own session; leave the core halted until it finishes.
+        if "%WRITE_VERIFY%"=="1" set "PYOCD_FLASH_RESET_OPTION=--no-reset -O resume_on_disconnect=false"
+        if "%WRITE_VERIFY%"=="1" if "%COMPLETION_ACTION%"=="" set "COMPLETION_ACTION=reset-run"
+        if /I "%COMPLETION_ACTION%"=="reset" set "COMPLETION_ACTION=reset-halt"
         set "PYOCD_ADDRESS_ARG="
         if /I "!PCIDS_FIRMWARE_EXT!"==".bin" set "PYOCD_ADDRESS_ARG=-a %START_ADDRESS%"
         rem Do not invoke the pip-generated pyocd.exe launcher.  It can exit with
@@ -1527,7 +722,7 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         rem its base Python was installed after deployment.  The bundled Python
         rem module is the same pyOCD version and is stable in both cases.
         if "%WRITE_VERIFY%"=="1" (
-            {_readback_setup("pyocd").strip()}
+            {_readback_setup("pyocd", stm32f1_retry=True).strip()}
             "%PYOCD_PYTHON%" "!PCIDS_VERIFY_HELPER!" --check
             if errorlevel 1 exit /b 3
         )
@@ -1542,7 +737,7 @@ def _strict_pyocd_runner(probe_label: str) -> str:
         if "%WRITE_VERIFY%"=="1" (
             "%PYOCD_PYTHON%" "!PCIDS_VERIFY_HELPER!"
             set "PCIDS_VERIFY_EXIT=!ERRORLEVEL!"
-            del "!PCIDS_VERIFY_HELPER!" >nul 2>nul
+
             if not "!PCIDS_VERIFY_EXIT!"=="0" exit /b !PCIDS_VERIFY_EXIT!
         )
         set "PYOCD_COMPLETE_EXIT=0"
@@ -1757,16 +952,12 @@ def _legacy_pyocd_runner(probe_label: str, require_probe: bool = True) -> str:
     )
 
 
-
-def _readback_setup(backend: str) -> str:
-    from pathlib import Path
-    payload = base64.b64encode(Path(__file__).with_name("flash_readback.py").read_bytes()).decode("ascii")
-    return dedent(fr'''
+def _readback_setup(backend: str, *, stm32f1_retry: bool = False) -> str:
+    return dedent(f'''
         set "PCIDS_VERIFY_BACKEND={backend}"
-        set "PCIDS_VERIFY_HELPER=%TEMP%\pcids_verify_%TASK_ID%.py"
-        powershell -NoProfile -Command "[IO.File]::WriteAllBytes($env:PCIDS_VERIFY_HELPER,[Convert]::FromBase64String('{payload}'))"
-        if errorlevel 1 exit /b 3
-    ''')
+        set "PCIDS_VERIFY_STM32F1_RETRY={int(stm32f1_retry)}"
+    ''') + _bundled_helper_setup("PCIDS_VERIFY_HELPER", "flash_readback.py")
+
 
 def _pyocd_runner(probe_label: str, require_probe: bool = True, strict: bool = False) -> str:
     if strict:
@@ -2178,7 +1369,7 @@ def _al321_openfpgaloader_runner() -> str:
           echo [INFO] 正在停止本次为 AL321 SRAM 启动的 hw_server ^(PID=!AL321_SRAM_HW_SERVER_PID!^)
           powershell -NoProfile -Command "Stop-Process -Id !AL321_SRAM_HW_SERVER_PID! -Force -ErrorAction SilentlyContinue"
         )
-        del /f /q "!AL321_SRAM_XSDB_SCRIPT!" >nul 2>nul
+
         if not "!AL321_SRAM_XSDB_EXIT!"=="0" (
           echo [ERROR] AL321 AMD SRAM 下载失败；已严格限制为绑定序列号对应的唯一 ZynqMP PL target。
         ) else (
@@ -2478,7 +1669,8 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
               exit /b 2
             )
             if "%WRITE_SPEED_KHZ%"=="" set "WRITE_SPEED_KHZ=1000"
-            set "JLINK_CMD=%TEMP%\pcids_jlink_%TASK_ID%.jlink"
+            if not defined PCIDS_BURNER_JOB_DIR exit /b 127
+            set "JLINK_CMD=%PCIDS_BURNER_JOB_DIR%\commands.jlink"
             >"%JLINK_CMD%" echo ExitOnError 1
             >>"%JLINK_CMD%" echo SelectEmuBySN %BURNER_SN%
             set "JLINK_INTERFACE=SWD"
@@ -2537,9 +1729,11 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
             )
             if not "%GDLINK_CLI%"=="" if exist "%GDLINK_CLI%" if /I "%TARGET_CHIP:~0,4%"=="GD32" (
               if "%WRITE_SPEED_KHZ%"=="" set "WRITE_SPEED_KHZ=1000"
-              set "GDLINK_CMD=%TEMP%\pcids_gdlink_%TASK_ID%.gdlink"
+              if not defined PCIDS_BURNER_JOB_DIR exit /b 127
+              set "GDLINK_CMD=%PCIDS_BURNER_JOB_DIR%\commands.gdlink"
               if "%WRITE_VERIFY%"=="1" (
                 __PCIDS_GDLINK_READBACK__
+                if "!PYOCD_PYTHON!"=="" if exist "%PCIDS_BUNDLED_TOOLS_DIR%\SWD_Downloader\pyocd-runtime\Scripts\python.exe" set "PYOCD_PYTHON=%PCIDS_BUNDLED_TOOLS_DIR%\SWD_Downloader\pyocd-runtime\Scripts\python.exe"
                 if "!PYOCD_PYTHON!"=="" if exist "%PCIDS_BUNDLED_TOOLS_DIR%\SWD_Downloader\pyocd-runtime\python.exe" set "PYOCD_PYTHON=%PCIDS_BUNDLED_TOOLS_DIR%\SWD_Downloader\pyocd-runtime\python.exe"
                 if "!PYOCD_PYTHON!"=="" set "PYOCD_PYTHON=python"
                 "!PYOCD_PYTHON!" "!PCIDS_VERIFY_HELPER!" --check
@@ -2575,10 +1769,12 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
               if "%WRITE_VERIFY%"=="1" (
                 "!PYOCD_PYTHON!" "!PCIDS_VERIFY_HELPER!"
                 set "PCIDS_VERIFY_EXIT=!ERRORLEVEL!"
-                del "!PCIDS_VERIFY_HELPER!" >nul 2>nul
+
                 if not "!PCIDS_VERIFY_EXIT!"=="0" exit /b !PCIDS_VERIFY_EXIT!
               )
               >"!GDLINK_CMD!" echo c %BURNER_SN%
+              >>"!GDLINK_CMD!" echo si 1
+              if /I "%INTERFACE_TYPE%"=="JTAG" >>"!GDLINK_CMD!" echo si 0
               >>"!GDLINK_CMD!" echo sd %TARGET_CHIP%
               >>"!GDLINK_CMD!" echo Connect
               set "GDLINK_DO_RESET=1"
@@ -3039,3 +2235,199 @@ def build_system_script_content(script_name: str, burner_name: str) -> str:
         exit /b 127
         """
     )
+
+
+def prepare_windows_burner_batch(script_name: str, content_to_write: str) -> str:
+    # Preserve the native command parser compatibility for these shipped workflows.
+    if script_name not in {
+        "al321_fpga_mcu_flash",
+        "gowin_usb_cable_fpga_flash",
+        "pwlink_v2_arm_mcu_flash",
+        "hdsc_ccid_arm_mcu_flash",
+        "altera_blaster_ii_fpga_flash",
+        "altera_blaster_ii_cpld_flash",
+        "xds510plus_dsp_flash",
+        "mplab_icd3_pic_flash",
+    }:
+        return content_to_write
+    batch_burner_label = {
+        "al321_fpga_mcu_flash": "AL321",
+        "gowin_usb_cable_fpga_flash": "Gowin",
+        "pwlink_v2_arm_mcu_flash": "PWLINK2",
+        "hdsc_ccid_arm_mcu_flash": "HDSC CCID",
+        "altera_blaster_ii_fpga_flash": "Altera Blaster II",
+        "altera_blaster_ii_cpld_flash": "Altera Blaster II",
+        "xds510plus_dsp_flash": "SEED XDS510Plus",
+        "mplab_icd3_pic_flash": "MPLAB ICD3",
+    }.get(script_name, "PCIDS")
+    batch_log_replacements = {
+        "echo [ERROR] 检测到 !AL321_DEVICE_COUNT! 个 AL321 设备但未配置 BURNER_SN，禁止猜测。": (
+            "echo [ERROR] Found !AL321_DEVICE_COUNT! AL321-compatible devices without BURNER_SN; refusing to guess."
+        ),
+        "echo [ERROR] 在 !AL321_DEVICE_COUNT! 个 AL321 设备中，序列号 %BURNER_SN% 的精确匹配数量为 !AL321_MATCHED_COUNT!，已拒绝执行。": (
+            "echo [ERROR] BURNER_SN=%BURNER_SN% matched !AL321_MATCHED_COUNT! of !AL321_DEVICE_COUNT! AL321-compatible devices; refusing to proceed."
+        ),
+        "echo [INFO] 未配置 BURNER_SN，当前仅发现 1 个匹配设备: !AL321_ONLY_INSTANCE!": (
+            "echo [INFO] One AL321-compatible device found without BURNER_SN: !AL321_ONLY_INSTANCE!"
+        ),
+        "echo [INFO] 已从 !AL321_DEVICE_COUNT! 个设备中精确选择 BURNER_SN=%BURNER_SN%。": (
+            "echo [INFO] Selected BURNER_SN=%BURNER_SN% from !AL321_DEVICE_COUNT! AL321-compatible devices."
+        ),
+        "echo [ERROR] 已发现 AL321 ^(0403:6014^)，但 openFPGALoader 未在 JTAG 链上发现任何目标器件。": (
+            "echo [ERROR] AL321 was found, but openFPGALoader found no target on the JTAG chain."
+        ),
+        "echo [ERROR] 请检查目标板上电、JTAG 连接、拨码模式以及 FPGA 是否真实挂载在该链路上。": (
+            "echo [ERROR] Check target power, JTAG wiring, boot-mode switches, and the FPGA JTAG chain."
+        ),
+        "echo [ERROR] 请使用 tools\\burners\\AL321\\drivers 中的工具为该设备安装 WinUSB；如已知 cable 类型，可设置 AL321_OPENFPGALOADER_CABLE。": (
+            "echo [ERROR] Install the AL321 WinUSB driver, or set AL321_OPENFPGALOADER_CABLE when the cable type is known."
+        ),
+        "echo [ERROR] 无法检测目标 FPGA，请检查驱动、连接状态或 probe firmware。": (
+            "echo [ERROR] Cannot detect the target FPGA; check the USB driver, connection, and probe firmware."
+        ),
+        "echo [ERROR] 预检测显示未发现目标 FPGA 或 JTAG 链为空，请检查目标板上电、JTAG 连接、拨码模式以及 FPGA 是否处于可下载状态。": (
+            "echo [ERROR] No target FPGA was found; check target power, JTAG wiring, boot-mode switches, and download mode."
+        ),
+    }
+    if script_name == "pwlink_v2_arm_mcu_flash":
+        batch_log_replacements.update(
+            {
+                "echo [ERROR] 未提供固件路径，请检查任务配置中的 FIRMWARE_PATH。": (
+                    "echo [ERROR] Missing FIRMWARE_PATH. Check the task configuration."
+                ),
+                "echo [ERROR] 固件文件不存在: %FIRMWARE_PATH%": (
+                    "echo [ERROR] Firmware file not found: %FIRMWARE_PATH%"
+                ),
+                "echo [ERROR] 未配置 TARGET_CHIP，禁止猜测目标芯片。": (
+                    "echo [ERROR] TARGET_CHIP is required."
+                ),
+                "echo [ERROR] 未配置 BURNER_SN，禁止自动选择烧录器。": (
+                    "echo [ERROR] BURNER_SN is required."
+                ),
+                "echo [ERROR] .bin 固件必须提供 START_ADDRESS。": (
+                    "echo [ERROR] START_ADDRESS is required for .bin firmware."
+                ),
+                "echo [ERROR] pyOCD 安全预检失败，禁止进入擦除或写入。": (
+                    "echo [ERROR] pyOCD preflight failed; refusing erase/program."
+                ),
+                "echo [ERROR] pyOCD 安全预检输出解析失败，禁止进入擦除或写入。": (
+                    "echo [ERROR] pyOCD preflight output could not be parsed."
+                ),
+                "echo [ERROR] 不支持的 pyOCD target: %TARGET_CHIP%": (
+                    "echo [ERROR] Unsupported pyOCD target: %TARGET_CHIP%"
+                ),
+                "echo [ERROR] 未发现指定 probe: BURNER_SN=%BURNER_SN%": (
+                    "echo [ERROR] Probe not found: BURNER_SN=%BURNER_SN%"
+                ),
+                "echo [ERROR] BURNER_SN=%BURNER_SN% 在 pyOCD probe JSON 中的 unique_id 精确匹配数量为 !PYOCD_PROBE_MATCH_COUNT!，已拒绝执行。": (
+                    "echo [ERROR] BURNER_SN=%BURNER_SN% matched !PYOCD_PROBE_MATCH_COUNT! probes; refusing to continue."
+                ),
+                "echo [INFO] 已完成 pyOCD 只读预检：target Python API 校验和 probe unique_id 精确匹配均通过。": (
+                    "echo [INFO] pyOCD read-only preflight passed."
+                ),
+            }
+        )
+    if script_name == "hdsc_ccid_arm_mcu_flash":
+        batch_log_replacements.update(
+            {
+                "echo [ERROR] 未提供固件路径，请检查任务配置中的 FIRMWARE_PATH。": (
+                    "echo [ERROR] Missing FIRMWARE_PATH. Check the task configuration."
+                ),
+                "echo [ERROR] 固件文件不存在: %FIRMWARE_PATH%": (
+                    "echo [ERROR] Firmware file not found: %FIRMWARE_PATH%"
+                ),
+                "echo [WARN] 旧任务将 HC32L130 标记为 SWD；已按 V6.04 L006 算法自动改用 UART/ISP。": (
+                    "echo [WARN] Legacy HC32L130 task requested SWD; switched to UART/ISP for V6.04 L006."
+                ),
+                "echo [ERROR] HDSC CCID V6.04 L006 为 HC32L130 使用 UART/ISP：RXD=PA9、TXD=PA10、BOOT=BOOT。": (
+                    "echo [ERROR] HC32L130 with HDSC CCID V6.04 L006 must use UART/ISP."
+                ),
+                "echo [ERROR] 当前任务接口为 %INTERFACE_TYPE%，请将任务接口改为 UART 后重试。": (
+                    "echo [ERROR] Set INTERFACE_TYPE to UART and retry."
+                ),
+                "echo [ERROR] HDSC CCID 烧录需要 TARGET_CHIP。": (
+                    "echo [ERROR] TARGET_CHIP is required for HDSC CCID."
+                ),
+                "echo [ERROR] 未找到内置 HDSC CCID agent: %HDSC_CCID_AGENT%": (
+                    "echo [ERROR] HDSC CCID agent not found: %HDSC_CCID_AGENT%"
+                ),
+                "echo [ERROR] 请检查 PCIDS_BUNDLED_TOOLS_DIR，或设置 HDSC_CCID_AGENT。": (
+                    "echo [ERROR] Check PCIDS_BUNDLED_TOOLS_DIR or set HDSC_CCID_AGENT."
+                ),
+            }
+        )
+    if script_name == "xds510plus_dsp_flash":
+        batch_log_replacements.update(
+            {
+                "echo [ERROR] 未提供固件路径，请检查任务配置中的 FIRMWARE_PATH。": (
+                    "echo [ERROR] Missing FIRMWARE_PATH. Check the task configuration."
+                ),
+                "echo [ERROR] 固件文件不存在: %FIRMWARE_PATH%": (
+                    "echo [ERROR] Firmware file not found: %FIRMWARE_PATH%"
+                ),
+                "echo [ERROR] XDS510plus 烧录需要目标配置文件 .ccxml，请填写 TARGET_CONFIG_FILE。": (
+                    "echo [ERROR] TARGET_CONFIG_FILE with ccxml is required for XDS510plus."
+                ),
+                "echo [ERROR] XDS510plus 目标配置文件不存在: %TARGET_CONFIG_FILE%": (
+                    "echo [ERROR] XDS510plus target config file not found: %TARGET_CONFIG_FILE%"
+                ),
+                "echo [ERROR] 目标配置不是 SEED XDS510Plus 配置: %TARGET_CONFIG_FILE%": (
+                    "echo [ERROR] TARGET_CONFIG_FILE is not a SEED XDS510Plus config: %TARGET_CONFIG_FILE%"
+                ),
+                "echo [ERROR] 目标配置未使用 SEED C28x 驱动: %TARGET_CONFIG_FILE%": (
+                    "echo [ERROR] TARGET_CONFIG_FILE does not use the SEED C28x driver: %TARGET_CONFIG_FILE%"
+                ),
+                "echo [ERROR] 未找到 CCS DSS 启动器 DSS_BAT。": (
+                    "echo [ERROR] DSS_BAT was not found."
+                ),
+                "echo [ERROR] 请安装包含 SEED XDS510Plus 插件的 Code Composer Studio 5.5。": (
+                    "echo [ERROR] Install Code Composer Studio 5.5 with the SEED XDS510Plus plugin."
+                ),
+                "echo [ERROR] CCS DSS 启动器不存在: %DSS_BAT%": (
+                    "echo [ERROR] DSS launcher not found: %DSS_BAT%"
+                ),
+                "echo [ERROR] CCS 5.5 Legacy UniFlash not found: %XDS510_UNIFLASH%": (
+                    "echo [ERROR] CCS 5.5 Legacy UniFlash not found: %XDS510_UNIFLASH%"
+                ),
+            }
+        )
+    if script_name == "mplab_icd3_pic_flash":
+        batch_log_replacements.update(
+            {
+                "echo [ERROR] 未提供固件路径，请检查任务配置中的 FIRMWARE_PATH。": (
+                    "echo [ERROR] Missing FIRMWARE_PATH. Check the task configuration."
+                ),
+                "echo [ERROR] 固件文件不存在: %FIRMWARE_PATH%": (
+                    "echo [ERROR] Firmware file not found: %FIRMWARE_PATH%"
+                ),
+                "echo [ERROR] 未找到 MPLAB IPE ipecmd.exe，请安装 MPLAB X IPE 后配置 IPECMD_EXE。": (
+                    "echo [ERROR] MPLAB IPE ipecmd.exe was not found. Install MPLAB X IPE or set IPECMD_EXE."
+                ),
+                "echo [INFO] Using MPLAB bundled Java: %MPLAB_JAVA_BIN%": (
+                    "echo [INFO] Using MPLAB bundled Java: %MPLAB_JAVA_BIN%"
+                ),
+                "echo [ERROR] MPLAB ICD3 烧录需要 TARGET_CHIP。": (
+                    "echo [ERROR] TARGET_CHIP is required for MPLAB ICD3."
+                ),
+                "echo [INFO] 已按配置跳过编程步骤。": (
+                    "echo [INFO] Programming step was skipped by configuration."
+                ),
+            }
+        )
+    for source_text, replacement_text in batch_log_replacements.items():
+        content_to_write = content_to_write.replace(source_text, replacement_text)
+    ascii_lines: list[str] = []
+    for line in content_to_write.splitlines(keepends=True):
+        if any(ord(char) > 127 for char in line) and line.lstrip().startswith("echo [ERROR]"):
+            indent = line[: len(line) - len(line.lstrip())]
+            line = f"{indent}echo [ERROR] {batch_burner_label} operation failed; inspect task parameters and preceding output.\n"
+        elif any(ord(char) > 127 for char in line) and line.lstrip().startswith("echo [WARN]"):
+            indent = line[: len(line) - len(line.lstrip())]
+            line = f"{indent}echo [WARN] {batch_burner_label} operation warning; inspect task parameters and preceding output.\n"
+        elif any(ord(char) > 127 for char in line) and line.lstrip().startswith("echo [INFO]"):
+            indent = line[: len(line) - len(line.lstrip())]
+            line = f"{indent}echo [INFO] {batch_burner_label} operation status.\n"
+        ascii_lines.append(line)
+    content_to_write = "".join(ascii_lines)
+    content_to_write = content_to_write.encode("ascii", errors="replace").decode("ascii")
+    return content_to_write

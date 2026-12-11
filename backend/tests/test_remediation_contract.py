@@ -1,7 +1,9 @@
 from types import SimpleNamespace
+from pathlib import Path
 import pytest
 from fastapi import HTTPException
-from backend.utils.flash_readback import compare_ranges, firmware_ranges
+from backend.utils import flash_readback
+from backend.utils.flash_readback import compare_ranges, firmware_ranges, verify_pyocd_readback
 from backend.utils.burner_automation import SYSTEM_SCRIPT_CATALOG, build_system_script_content
 from backend.utils.task_execution import validate_script_execution_config
 from backend.utils.report_pdf import render_report_pdf
@@ -28,6 +30,93 @@ def test_readback_propagates_transport_failure():
         raise OSError('disconnected')
     with pytest.raises(OSError):
         compare_ranges([(0x1000, b'abc')], fail)
+
+
+@pytest.mark.parametrize(('interface', 'selection'), [('SWD', 'si 1'), ('jtag', 'si 0')])
+def test_gdlink_native_halts_before_readback_and_verifies_bytes(tmp_path, monkeypatch, capsys, interface, selection):
+    firmware = tmp_path / 'firmware.bin'
+    firmware.write_bytes(b'CODE')
+    for key, value in {
+        'PCIDS_VERIFY_BACKEND': 'gdlink',
+        'PCIDS_VERIFY_STM32F1_RETRY': '1',
+        'FIRMWARE_PATH': str(firmware),
+        'START_ADDRESS': '0x08000000',
+        'BURNER_SN': 'bound-probe',
+        'TARGET_CHIP': 'GD32F103',
+        'INTERFACE_TYPE': interface,
+        'GDLINK_CLI': 'test-gdlink.exe',
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(flash_readback.sys, 'argv', ['flash_readback.py'])
+    data = b'CODE'
+
+    def run(command, **options):
+        lines = Path(command[-1]).read_text().splitlines()
+        assert lines[:5] == ['c bound-probe', selection, 'sd GD32F103', 'Connect', 'h']
+        assert lines[5].endswith('", 0x8000000, 4')
+        assert lines[6:] == ['q']
+        assert options['check']
+        Path(lines[5].split('"')[1]).write_bytes(data)
+
+    monkeypatch.setattr(flash_readback.subprocess, 'run', run)
+    assert flash_readback.main() == 0
+    assert '[WRITE_VERIFY] PASS' in capsys.readouterr().out
+
+    data = b'\xff' * 4
+    assert flash_readback.main() == 3
+    output = capsys.readouterr().out
+    assert '[WRITE_VERIFY] FAIL: Readback data mismatch' in output
+    assert '[WRITE_VERIFY] PASS' not in output
+
+
+class _ReadbackTarget:
+    def __init__(self, *, initial=b'\xff' * 4, flash_size=0xFFFF, post_reset=b'CODE'):
+        self.initial = initial
+        self.flash_size = flash_size
+        self.post_reset = post_reset
+        self.resets = 0
+        self.read_addresses = []
+
+    def read_memory_block8(self, address, size):
+        self.read_addresses.append(address)
+        if address == 0x08000000:
+            return self.post_reset if self.resets else self.initial
+        return b'NEXT'
+
+    def read32(self, address):
+        return {0xE0042000: 0x10016418, 0x1FFFB000: 0xFFFFFFFF}[address]
+
+    def read16(self, address):
+        assert address == 0x1FFFF7E0
+        return self.flash_size
+
+    def reset_and_halt(self):
+        self.resets += 1
+
+
+def test_pwlink_recovery_resets_once_and_rechecks_all_firmware_ranges(capsys):
+    target = _ReadbackTarget()
+    ranges = [(0x08000000, b'CODE'), (0x08001000, b'NEXT')]
+
+    verify_pyocd_readback(ranges, target, target.reset_and_halt)
+
+    assert target.resets == 1
+    assert target.read_addresses == [0x08000000, 0x08000000, 0x08001000]
+    assert '[WRITE_VERIFY] RETRY:' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(('opts', 'allow_reset', 'resets'), [
+    ({}, False, 0),
+    ({'flash_size': 256}, True, 0),
+    ({'initial': b'C\xff\xff\xff'}, True, 0),
+    ({'post_reset': b'\xff' * 4}, True, 1),
+])
+def test_pwlink_recovery_keeps_failures_when_bytes_cannot_be_verified(opts, allow_reset, resets):
+    target = _ReadbackTarget(**opts)
+    with pytest.raises(ValueError, match='Readback data mismatch'):
+        verify_pyocd_readback([(0x08000000, b'CODE')], target, target.reset_and_halt if allow_reset else None)
+
+    assert target.resets == resets
 
 
 def test_binary_requires_address(tmp_path):
@@ -76,6 +165,13 @@ def test_pyocd_readback_precedes_completion():
     source = build_system_script_content('pwlink_v2_arm_mcu_flash', 'PWLINK2')
     assert source.index('PCIDS_VERIFY_HELPER') < source.index('set "PYOCD_COMPLETE_EXIT=0"')
     assert 'if not "!PCIDS_VERIFY_EXIT!"=="0" exit /b' in source
+    assert 'set "PCIDS_VERIFY_STM32F1_RETRY=1"' in source
+    gdlink = build_system_script_content('gdlink_arm_mcu_flash', 'GDLINK')
+    native, fallback = gdlink.split('falling back to pyOCD CMSIS-DAP.')
+    assert 'set "PCIDS_VERIFY_STM32F1_RETRY=0"' in native
+    assert 'set "PCIDS_VERIFY_STM32F1_RETRY=1"' in fallback
+    assert 'set "PCIDS_VERIFY_STM32F1_RETRY=1"' in build_system_script_content('jlink_v4_arm_mcu_flash', 'J-LINK')
+    assert 'set "PCIDS_VERIFY_STM32F1_RETRY=1"' in build_system_script_content('swd_downloader_arm_mcu_flash', 'SWD Downloader')
 
 
 def test_pdf_endpoint_downloads_without_print_window(tmp_path, monkeypatch):

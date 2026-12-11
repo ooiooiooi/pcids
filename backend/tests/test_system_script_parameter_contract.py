@@ -5,7 +5,6 @@ from backend.utils.burner_automation import (
     SYSTEM_SCRIPT_BINDINGS,
     SYSTEM_SCRIPT_CATALOG,
     _stream_command_helper_source,
-    _xds510plus_dss_source,
     _xds510plus_usb_preflight_source,
     build_system_script_content,
 )
@@ -77,7 +76,7 @@ class SystemScriptParameterContractTests(unittest.TestCase):
                 self.assertIn("PCIDS_STREAM_HELPER", content)
                 self.assertIn("PCIDS_STREAM_CMD", content)
                 self.assertIn("PCIDS_STREAM_TIMEOUT_SECONDS", content)
-                self.assertIn('powershell -NoProfile -ExecutionPolicy Bypass -File "%PCIDS_STREAM_HELPER%"', content)
+                self.assertIn('powershell -NoProfile -ExecutionPolicy Bypass -File "!PCIDS_STREAM_HELPER!"', content)
                 self.assertNotIn('cmd /d /s /c "!PCIDS_CMD!"', content)
 
     def test_hdsc_ccid_uses_the_bundled_v604_agent_over_uart(self):
@@ -136,20 +135,22 @@ class SystemScriptParameterContractTests(unittest.TestCase):
         self.assertIn('--operation_index 1 --cable "!GOWIN_CABLE_NAME!"', content)
         self.assertNotIn('switch-gowin-usb-mode.ps1', content)
 
-    def test_stream_helper_is_written_as_utf8_with_bom_for_windows_powershell(self):
+    def test_stream_helper_is_bundled_as_utf8_with_bom_for_windows_powershell(self):
         content = build_system_script_content("gowin_usb_cable_fpga_flash", "Gowin USB Cable")
-        self.assertIn("powershell -NoProfile -EncodedCommand", content)
+        self.assertIn(r"burner_scripts\stream_command.ps1", content)
+        self.assertNotIn("-EncodedCommand", content)
+        helper = ROOT / "backend" / "utils" / "burner_scripts" / "stream_command.ps1"
+        self.assertTrue(helper.read_bytes().startswith(b"\xef\xbb\xbf"))
         self.assertIn("ReadToEndAsync", _stream_command_helper_source())
 
     def test_gowin_batch_is_included_in_the_cmd_ascii_safety_contract(self):
-        tasks_source = (ROOT / "backend" / "routers" / "tasks.py").read_text(encoding="utf-8")
-        self.assertIn('"gowin_usb_cable_fpga_flash"', tasks_source)
-        self.assertIn('"hdsc_ccid_arm_mcu_flash"', tasks_source)
-        self.assertIn('"altera_blaster_ii_cpld_flash"', tasks_source)
-        self.assertIn('"altera_blaster_ii_fpga_flash"', tasks_source)
-        self.assertIn('"xds510plus_dsp_flash"', tasks_source)
-        self.assertIn('"mplab_icd3_pic_flash"', tasks_source)
-        self.assertIn('content_to_write = content_to_write.encode("ascii", errors="replace").decode("ascii")', tasks_source)
+        for name in (
+            "gowin_usb_cable_fpga_flash", "hdsc_ccid_arm_mcu_flash", "altera_blaster_ii_cpld_flash",
+            "altera_blaster_ii_fpga_flash", "xds510plus_dsp_flash", "mplab_icd3_pic_flash",
+        ):
+            with self.subTest(name=name):
+                batch = ROOT / "backend" / "utils" / "burner_scripts" / f"{name}.bat"
+                self.assertTrue(batch.read_bytes().isascii())
 
     def test_batch_execution_uses_the_windows_active_code_page_without_global_chcp(self):
         tasks_source = (ROOT / "backend" / "routers" / "tasks.py").read_text(encoding="utf-8")
@@ -189,17 +190,6 @@ class SystemScriptParameterContractTests(unittest.TestCase):
         self.assertIn('findstr /I /C:"seedxds510plusc28x.xml"', content)
         self.assertNotIn("UNIFLASH_CLI", content)
         self.assertNotIn("Spectrum Digital", content)
-        dss_source = _xds510plus_dss_source()
-        self.assertIn('setString("VerifyAfterProgramLoad", "Full verification")', dss_source)
-        self.assertNotIn("session.target.halt()", dss_source)
-        self.assertIn('session.flash.performOperation("Erase")', dss_source)
-        self.assertIn("session.flash.multiloadStart()", dss_source)
-        self.assertIn("session.flash.multiloadEnd()", dss_source)
-        self.assertIn("SEED_XDS510_FULL_ERASE_BEGIN", dss_source)
-        self.assertIn("session.target.restart()", dss_source)
-        self.assertIn("workflowError = err", dss_source)
-        self.assertIn("System.exit(2)", dss_source)
-        self.assertLess(dss_source.index("try {"), dss_source.index("ScriptingEnvironment.instance()"))
         self.assertIn('XDS510plus runner: CCS 5.5 Legacy UniFlash', content)
         self.assertIn('-operation Erase -program "%FIRMWARE_PATH%" -targetOp restart', content)
         self.assertNotIn('if "%ERASE_MODE%"==', content)

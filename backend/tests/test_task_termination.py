@@ -101,6 +101,20 @@ class TaskTerminationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertIn("burning:terminate", response.json()["detail"])
 
+    def test_terminate_task_reports_writer_contention_without_releasing_device(self):
+        task = self._create_task(TaskStatus.RUNNING)
+        lock_error = OperationalError("UPDATE tasks", {}, Exception("database is locked"))
+        with patch("backend.routers.tasks._request_task_termination", side_effect=lock_error), patch(
+            "backend.routers.tasks._terminate_task_runtime_processes",
+        ) as cleanup:
+            response = self.client.post(f"/tasks/{task.id}/terminate", json={"reason": "用户取消"})
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("终止请求尚未提交", response.json()["detail"])
+        cleanup.assert_not_called()
+        self.db.refresh(task)
+        self.assertEqual(task.status, int(TaskStatus.RUNNING))
+
     def test_terminate_task_finalizes_and_writes_audit_log(self):
         task = self._create_task(TaskStatus.RUNNING)
 

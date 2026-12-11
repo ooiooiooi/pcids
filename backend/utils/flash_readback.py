@@ -25,6 +25,16 @@ def firmware_ranges(path, address=None):
     raise ValueError('Unsupported firmware format for readback')
 
 
+class ReadbackMismatch(ValueError):
+    def __init__(self, address, expected, actual, chunk_length, all_ff):
+        self.address = address
+        self.all_ff = all_ff
+        detail = f'; all {chunk_length} readback bytes are 0xFF' if all_ff else ''
+        super().__init__(
+            f'Readback data mismatch at 0x{address:08X}: expected 0x{expected:02X}, read 0x{actual:02X}{detail}'
+        )
+
+
 def compare_ranges(ranges, read):
     if not ranges or not any(data for _, data in ranges):
         raise ValueError('Firmware contains no data')
@@ -37,12 +47,30 @@ def compare_ranges(ranges, read):
             if actual != chunk:
                 first_difference = next(index for index, (written, wanted) in enumerate(zip(actual, chunk))
                                         if written != wanted)
-                location = address + offset + first_difference
-                all_ff = f'; all {len(actual)} readback bytes are 0xFF' if all(value == 0xFF for value in actual) else ''
-                raise ValueError(
-                    f'Readback data mismatch at 0x{location:08X}: '
-                    f'expected 0x{chunk[first_difference]:02X}, read 0x{actual[first_difference]:02X}{all_ff}'
+                raise ReadbackMismatch(
+                    address + offset + first_difference, chunk[first_difference],
+                    actual[first_difference], len(actual), all(value == 0xFF for value in actual),
                 )
+
+
+def verify_pyocd_readback(ranges, target, reset_and_halt=None):
+    try:
+        compare_ranges(ranges, target.read_memory_block8)
+    except ReadbackMismatch as mismatch:
+        if not (reset_and_halt and mismatch.all_ff and 0x08000000 <= mismatch.address < 0x08040000):
+            raise
+        chip_id = target.read32(0xE0042000) & 0xFFF
+        if chip_id != 0x418:
+            raise
+        flash_size = target.read16(0x1FFFF7E0)
+        boot_rom = target.read32(0x1FFFB000)
+        if flash_size != 0xFFFF or boot_rom != 0xFFFFFFFF:
+            raise
+        # The memory window can temporarily read as all ones even when
+        # programming succeeded. Reset once and compare the entire image again.
+        print('[WRITE_VERIFY] RETRY: Flash and factory memory read all 0xFF; resetting once and reading again without rewriting', flush=True)
+        reset_and_halt()
+        compare_ranges(ranges, target.read_memory_block8)
 
 
 def main():
@@ -59,8 +87,8 @@ def main():
                     output = Path(root) / 'readback.bin'
                     commands = Path(root) / 'readback.gdlink'
                     output.unlink(missing_ok=True)
-                    commands.write_text('c %s\nsi %s\nsd %s\nConnect\nsavebin "%s", 0x%x, %d\nq\n' % (
-                        os.environ['BURNER_SN'], '0' if os.environ.get('INTERFACE_TYPE') == 'JTAG' else '1',
+                    commands.write_text('c %s\nsi %s\nsd %s\nConnect\nh\nsavebin "%s", 0x%x, %d\nq\n' % (
+                        os.environ['BURNER_SN'], '0' if os.environ.get('INTERFACE_TYPE', '').upper() == 'JTAG' else '1',
                         os.environ['TARGET_CHIP'], output, address, size))
                     subprocess.run([os.environ['GDLINK_CLI'], '-speed', os.environ.get('WRITE_SPEED_KHZ') or '1000',
                                     '-commandfile', '-e', str(commands)], check=True, timeout=120)
@@ -81,8 +109,23 @@ def main():
             if session is None:
                 raise ValueError('Bound probe not found')
             with session:
-                session.target.halt()
-                compare_ranges(ranges, lambda address, size: session.target.read_memory_block8(address, size))
+                target = session.target
+                target.halt()
+                reset_and_halt = None
+                completion = os.environ.get('COMPLETION_ACTION', '').strip().lower()
+                if (
+                    os.environ.get('PCIDS_VERIFY_STM32F1_RETRY') == '1'
+                    and os.environ['PYOCD_TARGET'].startswith(('stm32f105', 'stm32f107'))
+                    and completion in {'复位运行', '仅复位', 'reset-run', 'reset-halt', 'run', 'reset'}
+                ):
+                    from pyocd.core.target import Target
+
+                    def reset_and_halt():
+                        target.reset_and_halt(reset_type=Target.ResetType.SYSRESETREQ)
+                        if target.get_state() != Target.State.HALTED:
+                            raise ValueError('Target did not halt after software reset')
+
+                verify_pyocd_readback(ranges, target, reset_and_halt)
         print('[WRITE_VERIFY] PASS', flush=True)
         return 0
     except Exception as exc:

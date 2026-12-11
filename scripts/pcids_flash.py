@@ -14,7 +14,6 @@ import locale
 import os
 import subprocess
 import sys
-import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,7 +24,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.utils.burner_automation import SYSTEM_SCRIPT_CATALOG, build_system_script_content
+from backend.utils.burner_automation import (
+    SYSTEM_SCRIPT_CATALOG, bundled_burner_environment, bundled_burner_script_path,
+)
 from backend.utils.app_paths import get_app_data_root
 from backend.utils.runtime_dependencies import configure_bundled_tools
 from backend.utils.task_execution import build_runtime_env, validate_script_execution_config
@@ -375,20 +376,14 @@ def _run(args: argparse.Namespace) -> int:
         logger.emit("failed", status="error", code="WINDOWS_REQUIRED", message="PCIDS CodeArts local burner adapter requires Windows")
         return EXIT_INVALID_REQUEST
 
-    script_content = build_system_script_content(item["name"], str(item.get("burner") or ""))
-    if not script_content.strip():
+    script_path = bundled_burner_script_path(item["name"])
+    if not script_path.is_file():
         logger.emit("failed", status="error", code="SCRIPT_UNAVAILABLE", message=f"no local system script for {item['name']}")
         return EXIT_INVALID_REQUEST
 
-    with tempfile.TemporaryDirectory(prefix="pcids-codearts-") as temp_dir:
-        script_path = Path(temp_dir) / f"{item['name']}.bat"
-        # cmd.exe parses batch source using the active Windows ANSI code page
-        # before it can execute a later ``chcp`` command.  GB18030 is compatible
-        # with the common Chinese Windows code page and, unlike UTF-8 BOM, does
-        # not turn ``@echo off`` into an unknown command.
-        script_path.write_text(script_content, encoding="gb18030", newline="\r\n")
+    with bundled_burner_environment(item["name"], env) as script_env:
         process_env = os.environ.copy()
-        process_env.update({key: str(value) for key, value in env.items()})
+        process_env.update({key: str(value) for key, value in script_env.items()})
         working_directory = _adapter_working_directory(item, env)
         logger.emit(
             "script-start",

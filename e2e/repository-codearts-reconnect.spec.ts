@@ -132,14 +132,14 @@ test('a visible project shows connection status for a read-only user outside its
   expect(configRequests).toBe(0)
 })
 
-test('project and artifact deletion and member removal require both grants', async ({ page }) => {
+test('project actions are controlled only by project group permissions', async ({ page }) => {
   let roleGrant = false
-  let groupGrant = true
+  let groupGrant = false
   let group = 'member'
   let check = 0
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname
-    let data: unknown = appData(path, ['repository:view', ...(roleGrant ? ['repository:delete', 'repository:perm_change'] : [])])
+    let data: unknown = appData(path, ['repository:view', ...(roleGrant ? ['repository:delete', 'repository:download', 'repository:perm_change'] : [])])
     if (path === '/api/repositories/tree') {
       data = [{ key: 'proj_test', title: '回归项目', project_id: 'test', node_type: 'project', children: [{
         id: 42, key: 'file-42', title: '回归制品.hex', repo_id: 42, project_id: 'test',
@@ -149,7 +149,8 @@ test('project and artifact deletion and member removal require both grants', asy
     if (path === '/api/repositories/projects/proj_test/permissions') {
       check++
       data = { _current_role: group, _effective_permissions: {
-        delete_project: groupGrant, delete_file: groupGrant, delete_user: groupGrant,
+        invite_user: groupGrant, delete_user: groupGrant, delete_project: groupGrant,
+        mark_flash_file: groupGrant, download_file: groupGrant, delete_file: groupGrant,
       } }
     }
     if (path === '/api/repositories/projects/proj_test/members') {
@@ -170,19 +171,17 @@ test('project and artifact deletion and member removal require both grants', asy
   await artifact.click()
   await expect(artifactDelete).toHaveCount(0)
   await expect(more).toHaveCount(0)
-  await expect(page.getByText(/当前项目.*未授权/)).toHaveCount(0)
+  await expect(page.getByText(/当前项目成员组未授权：/)).toBeVisible()
 
+  // 账号角色已授权，但项目组未授权时仍不展示项目操作
   roleGrant = true
-  groupGrant = false
   await refresh()
   await expect(artifactDelete).toHaveCount(0)
   await expect(more).toHaveCount(0)
-  await expect(page.getByText(/当前项目成员组未授权：删除项目、删除制品、邀请成员、移除成员/)).toBeVisible()
 
   groupGrant = true
   await refresh()
   await expect(artifactDelete).toBeVisible()
-  await expect(page.getByText(/当前项目成员组未授权：.*删除项目/)).toHaveCount(0)
   await more.click()
   await expect(page.getByText('删除当前项目', { exact: true })).toBeVisible()
   await page.getByText('项目成员及权限', { exact: true }).click()
@@ -190,18 +189,91 @@ test('project and artifact deletion and member removal require both grants', asy
   await expect(dialog.getByRole('row', { name: /target/ }).getByRole('button', { name: '删除' })).toBeVisible()
   await expect(dialog.getByRole('row', { name: /admin/ }).getByRole('button', { name: '删除' })).toHaveCount(0)
 
+  // 去掉账号角色授权也不影响项目操作：只由项目组权限控制
   roleGrant = false
   await refresh()
-  await expect(dialog.getByRole('button', { name: '删除' })).toHaveCount(0)
+  await expect(dialog.getByRole('row', { name: /target/ }).getByRole('button', { name: '删除' })).toBeVisible()
   await page.keyboard.press('Escape')
-  await expect(artifactDelete).toHaveCount(0)
-  await expect(more).toHaveCount(0)
+  await expect(artifactDelete).toBeVisible()
 
-  roleGrant = true
   group = ''
   await refresh()
   await expect(artifact).toBeVisible()
   await expect(artifactDelete).toHaveCount(0)
   await expect(more).toHaveCount(0)
   await expect(page.getByText(/你不是当前项目的成员/)).toBeVisible()
+})
+
+test('header uses the display name and a member sees only its granted artifact actions', async ({ page }) => {
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    let data: unknown = appData(path, ['all'])
+    if (path === '/api/auth/me') data = { id: 1, username: 'admin', display_name: '项目值班人员' }
+    if (path === '/api/repositories/tree') {
+      data = [{ key: 'proj_test', title: '回归项目', project_id: 'test', node_type: 'project', children: [{
+        key: 'file-42', title: '回归制品.hex', repo_id: 42, project_id: 'test', node_type: 'file', isLeaf: true,
+        local_exists: true, local_path: 'C:/test/firmware.hex', remote_downloadable: true,
+        download_uri: 'https://example.invalid/firmware.hex',
+      }] }]
+    }
+    if (path === '/api/repositories/projects/proj_test/permissions') {
+      data = { _current_role: 'member', _can_manage_permissions: true,
+        _effective_permissions: { download_file: true, delete_file: false, delete_project: false } }
+    }
+    if (path === '/api/repositories/codearts/status') data = { connected: false }
+    await route.fulfill({ json: { code: 0, data } })
+  })
+
+  await page.goto('/#/repository')
+  await expect(page.getByTitle('项目值班人员', { exact: true })).toHaveText('人员')
+  await page.getByRole('tree').getByText('回归制品.hex', { exact: true }).click()
+  await expect(page.getByText('CodeArts未连接', { exact: true })).toBeVisible()
+  await expect(page.getByRole('main').getByRole('button', { name: /^下\s*载 down$/ })).toBeVisible()
+  await expect(page.getByRole('main').getByRole('button', { name: /^删\s*除 down$/ })).toHaveCount(0)
+})
+
+test('switching groups while the permission request is pending saves the selected group', async ({ page }) => {
+  let holdEditorRequest = false
+  let releaseEditorRequest = () => {}
+  let pendingEditorRequest = false
+  let saved: Record<string, unknown> | undefined
+  const administrator = { download_file: true, delete_file: true, delete_project: true }
+  const member = { download_file: false, delete_file: false, delete_project: false }
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    let data: unknown = appData(path, ['all'])
+    if (path === '/api/repositories/tree') {
+      data = [{ key: 'proj_test', title: '回归项目', project_id: 'test', node_type: 'project', children: [] }]
+    }
+    if (path === '/api/repositories/projects/proj_test/permissions') {
+      if (route.request().method() === 'PUT') saved = route.request().postDataJSON()
+      else if (holdEditorRequest && !pendingEditorRequest) {
+        pendingEditorRequest = true
+        await new Promise<void>((resolve) => { releaseEditorRequest = resolve })
+      }
+      data = { _current_role: 'admin', _can_manage_permissions: true, _effective_permissions: administrator,
+        admin: administrator, member: saved ? { ...member, delete_file: true } : member }
+    }
+    await route.fulfill({ json: { code: 0, data } })
+  })
+
+  await page.goto('/#/repository')
+  const more = page.getByRole('button', { name: '更多项目操作' })
+  await more.click()
+  const membersAction = page.getByText('项目成员及权限', { exact: true })
+  await expect(membersAction).toBeVisible()
+  holdEditorRequest = true
+  await membersAction.click()
+  const dialog = page.getByRole('dialog', { name: '项目成员及权限' })
+  await dialog.getByRole('tab', { name: '权限设置' }).click()
+  await expect.poll(() => pendingEditorRequest).toBe(true)
+  await dialog.getByRole('button', { name: /成员（/ }).click()
+  releaseEditorRequest()
+  const deleteFile = dialog.getByRole('checkbox', { name: '删除文件', exact: true })
+  await expect(deleteFile).toBeEnabled()
+  await expect(deleteFile).not.toBeChecked()
+  await expect(dialog.getByRole('checkbox', { name: '下载文件', exact: true })).not.toBeChecked()
+  await deleteFile.check()
+  await dialog.getByRole('button', { name: /^保\s*存$/ }).click()
+  await expect.poll(() => saved).toMatchObject({ group: 'member', delete_file: true, download_file: false, delete_project: false })
 })

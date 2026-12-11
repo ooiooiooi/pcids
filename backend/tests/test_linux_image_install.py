@@ -5,12 +5,13 @@ import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from backend.routers import tasks
 from backend.utils.ssh_client import upload_ssh_install_files
+from scripts import pcids_install
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/codearts-install/linux-package-install.sh"
@@ -106,6 +107,54 @@ def test_desktop_ssh_executes_uploaded_shared_script_and_propagates_failure(monk
     assert f"rm -f -- {remote_script} {remote_image}" in commands[-1]
 
 
+@pytest.mark.parametrize("verified", [False, True])
+def test_desktop_and_cli_require_installed_package_verification(monkeypatch, tmp_path, verified):
+    artifact = tmp_path / "release.img"
+    artifact.write_bytes(b"image")
+    output = "[INSTALL] Extracting application.deb"
+    if verified:
+        output += "\n[INSTALL] verified sample-app 1.2.3\n[INSTALL] completed"
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def upload(self, local_path, remote_path):
+            assert Path(local_path).is_file()
+
+        def run(self, command, timeout):
+            return SimpleNamespace(success=True, stdout=output if "trap " in command else "", stderr="", reason="")
+
+    monkeypatch.setattr(tasks, "SSHClientSession", Session)
+    task = SimpleNamespace(id=42, target_ip="192.0.2.2", target_port=22)
+    ok, log, reason = asyncio.run(tasks._execute_os_task(
+        task, {"os_type": "kylin"}, str(artifact), None, {}, 30, image_metadata=(artifact.name, SHA),
+    ))
+    assert ok is verified
+    assert output in log
+    if not verified:
+        assert "未取得目标机的 .img 应用安装校验结果" in reason
+
+    monkeypatch.setattr(pcids_install, "SSHClientSession", Session)
+    args = SimpleNamespace(
+        target_host="192.0.2.2", target_port=22, username="root", auth_type="key", private_key="",
+        install_dir="/opt/pcids-app", run_id="test-run", timeout_seconds=30,
+    )
+    logger = Mock()
+    exit_code = pcids_install._run_remote_script(
+        args, artifact, SCRIPT, {"PCIDS_ARTIFACT_NAME": artifact.name, "PCIDS_ARTIFACT_SHA256": SHA}, "", logger,
+    )
+    assert exit_code == (0 if verified else pcids_install.EXIT_EXECUTION_FAILED)
+    if not verified:
+        assert any("未取得目标机" in call.kwargs.get("message", "") for call in logger.emit.call_args_list)
+
+
 @pytest.mark.parametrize("failed_upload", [1, 2])
 def test_image_upload_cleans_partial_files_after_reconnecting(failed_upload):
     files = [("image", "/tmp/run-a.img"), ("script", "/tmp/run-a.sh")]
@@ -153,6 +202,7 @@ def test_image_upload_cleans_partial_files_after_reconnecting(failed_upload):
     ("inner", "application.deb SHA-256 does not match"),
     ("arch", "Package architecture amd64 is not enabled on target (arm64)"),
     ("dpkg", "dpkg failed"),
+    ("sudo", "non-interactive sudo"),
     ("query", "version or status does not match"),
 ])
 def test_shared_script_image_contract(tmp_path, scenario, diagnostic):
@@ -167,7 +217,8 @@ def test_shared_script_image_contract(tmp_path, scenario, diagnostic):
     tools = tmp_path / "tools"
     tools.mkdir()
     commands = {
-        "id": "echo 0",
+        "id": 'if [ "$SCENARIO" = sudo ]; then echo 1000; else echo 0; fi',
+        "sudo": 'test "$1" = -n && test "$2" = -- || exit 7; echo "sudo: a password is required" >&2; exit 1',
         "blkid": 'case "$3" in TYPE) echo ext4;; PTTYPE) [ "$SCENARIO" != partitioned ] || echo gpt;; esac',
         "debugfs": (
             'test "$1" = -R || exit 7; printf "%s\\n" "$2" >> "$FIXTURE/debugfs.log"; '
@@ -186,7 +237,7 @@ def test_shared_script_image_contract(tmp_path, scenario, diagnostic):
             '-i) echo "$*" > "$FIXTURE/dpkg.log"; test "$SCENARIO" != dpkg;; *) exit 7;; esac'
         ),
         "dpkg-query": (
-            'test "$4" = sample-app || exit 7; '
+            'if [ "$SCENARIO" = foreign ]; then test "$4" = sample-app:amd64; else test "$4" = sample-app; fi || exit 7; '
             'if [ "$SCENARIO" = query ]; then printf "install ok installed\\t0.1"; '
             'else printf "install ok installed\\t1.2.3"; fi'
         ),

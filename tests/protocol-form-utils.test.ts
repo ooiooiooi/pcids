@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import {
   filterProtocolTrafficLogs,
   ethernetPayloadValidator,
+  formatProtocolSendMessage,
   getEthernetConfigurationError,
   getIpValidationError,
   getTargetIpValidationError,
@@ -78,6 +79,16 @@ test('以太网发送内容校验空数据和非法 HEX', async () => {
   await assert.rejects(() => ethernetPayloadValidator('ASCII')(null, ''), /请输入要发送的数据/)
   await assert.rejects(() => ethernetPayloadValidator('HEX')(null, '0xGG'), /HEX 数据格式不正确/)
   await assert.doesNotReject(() => ethernetPayloadValidator('HEX')(null, '01 02 FF'))
+})
+
+test('发送提示只显示结果，保留缺少匹配回复的原因', () => {
+  assert.equal(formatProtocolSendMessage('CAN FD 帧发送成功，未配置接收验证条件，按发送成功判定本次验证通过'), '发送成功')
+  assert.equal(
+    formatProtocolSendMessage('发送成功，80ms 内未收到符合条件的回复帧，按发送成功判定本次验证通过。'),
+    '发送成功，80ms 内未收到符合条件的回复帧',
+  )
+  assert.equal(formatProtocolSendMessage('CAN协议验证通过'), 'CAN协议验证通过')
+  assert.equal(formatProtocolSendMessage(undefined), '发送成功')
 })
 
 test('只有在同模块已连接会话下才允许会话配置回填表单', () => {

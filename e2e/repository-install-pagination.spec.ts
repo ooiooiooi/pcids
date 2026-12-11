@@ -11,6 +11,9 @@ for (const { action, connected } of [
     const artifacts = Array.from({ length: 12 }, (_, index) => ({
       id: 100 - index, project_key: project.key, name: `回归固件 ${index + 1}.hex`, version: '1.0',
       download_uri: '/firmware', remote_downloadable: true, local_exists: true, local_path: 'C:/firmware.hex',
+      file_detail: { created_user_name: `固件创建人 ${index + 1}` },
+      repo_detail: { created_user_name: '仓库创建人' },
+      responsible_user: { display_name: '项目责任人' },
     }))
     const selected = artifacts[7]
     const focusedRequests: string[] = []
@@ -32,7 +35,7 @@ for (const { action, connected } of [
           data = { connected: true }
         }
       } else if (url.pathname.endsWith('/permissions')) {
-        data = { _effective_permissions: { download_file: true, mark_flash_file: true } }
+        data = { _current_role: 'member', _effective_permissions: { download_file: true, mark_flash_file: true } }
       } else if (url.pathname === '/api/repositories') {
         expect(url.searchParams.get('project_key')).toBe(project.key)
         const size = Number(url.searchParams.get('page_size'))
@@ -49,6 +52,8 @@ for (const { action, connected } of [
 
     await page.goto('/e2e/fixtures/burning-regression.html?install-jump')
     await page.locator('.repository-file-tree').getByText(selected.name, { exact: true }).click()
+    const creator = selected.file_detail.created_user_name
+    await expect(page.getByText(creator, { exact: true })).toBeVisible()
     const installButton = page.getByRole('button', { name: action })
     if (action === '在线安装') {
       await expect(installButton).toHaveAttribute('aria-busy', 'false')
@@ -71,6 +76,8 @@ for (const { action, connected } of [
       return
     }
     const selectedRow = page.getByRole('row').filter({ hasText: selected.name })
+    await expect(page.getByRole('columnheader', { name: '创建人' })).toBeVisible()
+    await expect(selectedRow.getByText(creator, { exact: true })).toBeVisible()
     await expect(selectedRow.getByRole('radio')).toBeChecked()
     await expect(page.locator('.ant-pagination-item-active')).toHaveText('2')
 

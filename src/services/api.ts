@@ -300,8 +300,8 @@ export const scriptApi = {
 
 // 烧录任务服务
 export const taskApi = {
-  getList: (params?: { page?: number; page_size?: number; status?: number; sort_field?: string; sort_order?: string; board_name?: string; keyword?: string; project_key?: string }, silent = false) =>
-    request.get('/tasks', { params, ...(silent ? { skipAutoErrorMessage: true, suppressBackendServiceError: true } : {}) } as any),
+  getList: (params?: { page?: number; page_size?: number; status?: number; sort_field?: string; sort_order?: string; board_name?: string; keyword?: string; project_key?: string }, silent = false, signal?: AbortSignal) =>
+    request.get('/tasks', { params, signal, ...(silent ? { skipAutoErrorMessage: true, suppressBackendServiceError: true } : {}) } as any),
   preflight: (data: Record<string, any>) => request.post('/tasks/preflight', data, {
     timeout: 15 * 60 * 1000, skipAutoErrorMessage: true, suppressBackendServiceError: true,
   } as any),
@@ -331,8 +331,8 @@ export const taskApi = {
   delete: (id: number) => request.delete(`/tasks/${id}`),
   getById: (id: number, silent = false) =>
     request.get(`/tasks/${id}`, silent ? { skipAutoErrorMessage: true, suppressBackendServiceError: true } as any : undefined),
-  getStatus: (id: number) =>
-    request.get(`/tasks/${id}/status`, { skipAutoErrorMessage: true, suppressBackendServiceError: true } as any),
+  getStatus: (id: number, signal?: AbortSignal) =>
+    request.get(`/tasks/${id}/status`, { signal, timeout: 8000, skipAutoErrorMessage: true, suppressBackendServiceError: true } as any),
   preflightExisting: (id: number) => request.post(`/tasks/${id}/preflight`, {}, {
     timeout: 15 * 60 * 1000, skipAutoErrorMessage: true, suppressBackendServiceError: true,
   } as any),

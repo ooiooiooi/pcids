@@ -26,7 +26,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.utils.app_paths import get_app_data_root
 from backend.utils.runtime_dependencies import configure_bundled_tools
-from backend.utils.ssh_client import SSHClientSession, remote_shell_command, upload_ssh_install_files
+from backend.utils.ssh_client import (
+    SSHClientSession, remote_shell_command, require_linux_image_install_result, upload_ssh_install_files,
+)
 
 
 EXIT_INVALID_REQUEST = 2
@@ -291,10 +293,14 @@ def _run_remote_script(
             ]
         )
         result = session.run(remote_shell_command(command), timeout=args.timeout_seconds)
+        if is_image:
+            result = require_linux_image_install_result(result)
         for text in (result.stdout, result.stderr):
             for line in str(text or "").splitlines():
                 if line:
                     logger.emit("tool-output", message=line)
+        if not result.success and result.reason:
+            logger.emit("tool-output", status="error", message=result.reason)
         return 0 if result.success else EXIT_EXECUTION_FAILED
 
 

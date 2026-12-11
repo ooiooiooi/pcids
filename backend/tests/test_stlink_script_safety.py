@@ -135,16 +135,17 @@ class StlinkScriptSafetyTests(unittest.TestCase):
         self.assertNotIn("list --targets", content)
         self.assertNotIn('list --probes --json', content)
 
-    def test_other_debuggers_keep_their_existing_flash_reset_options(self):
-        for script_name, burner_name in (
-            ("stlink_stm32_mcu_flash", "ST-LINK"),
-            ("jlink_v4_arm_mcu_flash", "J-LINK"),
-            ("gdlink_arm_mcu_flash", "GDLINK"),
-            ("swd_downloader_arm_mcu_flash", "SWD Downloader"),
-        ):
-            with self.subTest(script=script_name):
-                content = build_system_script_content(script_name, burner_name)
-                self.assertNotIn("PYOCD_FLASH_RESET_OPTION=--no-reset -O resume_on_disconnect=false", content)
+    def test_verified_pyocd_paths_hold_target_until_readback_and_native_paths_keep_their_own_flow(self):
+        guard = 'if "%WRITE_VERIFY%"=="1" set "PYOCD_FLASH_RESET_OPTION=--no-reset -O resume_on_disconnect=false"'
+        stlink = build_system_script_content("stlink_stm32_mcu_flash", "ST-LINK")
+        jlink = build_system_script_content("jlink_v4_arm_mcu_flash", "J-LINK")
+        jlink_fallback, jlink_native = jlink.split(":PCIDS_JLINK_OFFICIAL\n", 1)
+        self.assertNotIn(guard, stlink)
+        self.assertNotIn(guard, jlink_native)
+        for runner in (jlink_fallback, build_system_script_content("swd_downloader_arm_mcu_flash", "SWD Downloader")):
+            self.assertLess(runner.index(guard), runner.index("-m pyocd flash"))
+            self.assertLess(runner.index('if not "!PCIDS_VERIFY_EXIT!"=="0" exit /b'), runner.index("-m pyocd commander"))
+            self.assertIn('if /I "%COMPLETION_ACTION%"=="reset" set "COMPLETION_ACTION=reset-halt"', runner)
 
     def test_strict_scripts_do_not_emit_standalone_backslash_lines(self):
         for script_name, burner_name in [
@@ -240,7 +241,7 @@ class StlinkScriptSafetyTests(unittest.TestCase):
         self.assertIn("{probe}", content)
         self.assertIn('if /I "%TARGET_CHIP:~0,4%"=="GD32"', content)
         self.assertIn("GDLink_CLI", content)
-        self.assertIn("pcids_gdlink_%TASK_ID%.gdlink", content)
+        self.assertIn(r"%PCIDS_BURNER_JOB_DIR%\commands.gdlink", content)
         self.assertIn("echo c %BURNER_SN%", content)
         self.assertIn("echo si 1", content)
         self.assertIn("echo si 0", content)
@@ -251,6 +252,13 @@ class StlinkScriptSafetyTests(unittest.TestCase):
         self.assertIn("echo r", content)
         self.assertIn("echo g", content)
         self.assertIn('-speed %WRITE_SPEED_KHZ% -commandfile -e', content)
+        native, fallback = content.split('falling back to pyOCD CMSIS-DAP.')
+        guard = 'if "%WRITE_VERIFY%"=="1" set "PYOCD_FLASH_RESET_OPTION=--no-reset -O resume_on_disconnect=false"'
+        self.assertNotIn(guard, native)
+        self.assertIn(r"pyocd-runtime\Scripts\python.exe", native)
+        self.assertLess(native.index('set "PCIDS_VERIFY_EXIT=!ERRORLEVEL!"'), native.index('echo r'))
+        self.assertLess(fallback.index(guard), fallback.index('-m pyocd flash'))
+        self.assertLess(fallback.index('set "PCIDS_VERIFY_EXIT=!ERRORLEVEL!"'), fallback.index('-m pyocd commander'))
         self.assertIn("target is not GD32; falling back to pyOCD CMSIS-DAP", content)
         self.assertIn("PYOCD_HELPER", content)
         self.assertIn("preflight --target-chip", content)

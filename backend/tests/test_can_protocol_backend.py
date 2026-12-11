@@ -901,21 +901,46 @@ class CanProtocolBackendTests(unittest.TestCase):
                 protocol_tests._send_can_protocol_frame(
                     db=self.db,
                     session=session,
-                    payload=protocol_tests.SendRequest(frame_id="0x123", dlc=12, data="01 02 03 04 05 06 07 08 09 0A 0B 0C"),
+                    payload=protocol_tests.SendRequest(frame_id="0x123", dlc=9, data="01 2\r\n"),
                     protocol="canfd",
                     merged_config=json.loads(session.config_json),
-                    payload_data="01 02 03 04 05 06 07 08 09 0A 0B 0C",
+                    payload_data="01 2\r\n",
                 )
             )
 
-        self.assertIn("按发送成功判定本次验证通过", result["message"])
+        self.assertEqual(result["message"], "发送成功，50ms 内未收到符合条件的回复帧")
+        frame, = backend.transmitted_frames
+        self.assertEqual(frame.declared_data_length, 12)
+        self.assertEqual(frame.data, b"\x01\x02" + bytes(10))
         logs = self.db.query(ProtocolLog).filter(ProtocolLog.session_id == session.id).order_by(ProtocolLog.id.asc()).all()
         self.assertEqual([item.direction for item in logs], ["Tx", "System", "System"])
+        self.assertIn("payload=01 02 " + " ".join(["00"] * 10), logs[0].data)
         self.assertNotIn("ACK", " ".join(str(item.data or "") for item in logs))
         self.assertEqual(session.tx_count, 1)
         self.assertEqual(session.rx_count, 0)
         self.assertEqual(json.loads(session.config_json).get("validation_result"), "passed")
         self.assertEqual(json.loads(session.config_json).get("validation_code"), "canfd_tx_only_passed")
+
+    def test_text_payload_uses_bytes_before_padding_or_rejecting(self):
+        prepare = protocol_tests._prepare_can_payload_for_send
+        self.assertEqual(prepare("canfd", " AB ", 8, "ASCII", is_remote_frame=False), (b" AB " + bytes(4), 8, 4))
+        self.assertEqual(prepare("canfd", None, 0, "HEX", is_remote_frame=False), (b"", 0, 0))
+        with self.assertRaisesRegex(ValueError, "输入 4 字节，配置 3 字节"):
+            prepare("canfd", " AB ", 3, "ASCII", is_remote_frame=False)
+        with self.assertRaisesRegex(ValueError, "HEX 数据格式不正确"):
+            prepare("canfd", "ZZ", 8, "HEX", is_remote_frame=False)
+        with self.assertRaisesRegex(ValueError, "数据长度必须是整数"):
+            prepare("canfd", "01", 8.5, "HEX", is_remote_frame=False)
+
+    def test_legacy_tx_only_report_uses_plain_send_result(self):
+        session = self._create_session(protocol="canfd", config={})
+        config = {"validation_result": "passed", "validation_code": "canfd_tx_only_passed"}
+        for detail, expected in [
+            ("CAN FD 帧发送成功，未配置接收验证条件，按发送成功判定本次验证通过", "发送成功"),
+            ("发送成功，50ms 内未收到符合条件的回复帧，按发送成功判定本次验证通过", "发送成功，50ms 内未收到符合条件的回复帧"),
+        ]:
+            result = protocol_tests._evaluate_protocol_validation("canfd", session, {**config, "validation_detail": detail}, [])
+            self.assertEqual(result, (True, "发送成功", expected))
 
     def test_sdk_failure_does_not_write_success_record(self):
         backend = FakeCanBackend(
@@ -1944,7 +1969,7 @@ class CanProtocolBackendTests(unittest.TestCase):
                 )
             )
 
-        self.assertIn("按发送成功判定本次验证通过", result["message"])
+        self.assertEqual(result["message"], "发送成功，80ms 内未收到符合条件的回复帧")
         self.assertEqual(json.loads(session.config_json).get("validation_result"), "passed")
         self.assertEqual(json.loads(session.config_json).get("validation_code"), "can_tx_only_passed")
 
@@ -2000,11 +2025,11 @@ class CanProtocolBackendTests(unittest.TestCase):
                     break
                 time.sleep(0.02)
 
-        self.assertEqual(result["message"], "CAN 帧发送成功，未配置接收验证条件，按发送成功判定本次验证通过")
+        self.assertEqual(result["message"], "发送成功")
         logs = self.db.query(ProtocolLog).filter(ProtocolLog.session_id == session.id).order_by(ProtocolLog.id.asc()).all()
         self.assertTrue(any(item.direction == "Tx" for item in logs))
         self.assertTrue(any(item.direction == "Rx" for item in logs))
-        self.assertTrue(any("未配置接收验证条件" in str(item.data or "") for item in logs if item.direction == "System"))
+        self.assertTrue(any(item.data == "发送成功" for item in logs if item.direction == "System"))
         self.db.refresh(session)
         session_config = json.loads(session.config_json)
         self.assertEqual(session_config.get("validation_result"), "passed")

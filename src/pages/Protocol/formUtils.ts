@@ -256,8 +256,7 @@ export const parseProtocolPayloadLength = (value: unknown, dataType: 'HEX' | 'AS
   const text = String(value || '').trim()
   if (!text) return 0
   if (dataType === 'ASCII') return new TextEncoder().encode(text).length
-  const normalized = text.replaceAll(',', ' ').replaceAll('\n', ' ').replaceAll('\t', ' ')
-  const tokens = normalized.split(' ').filter(Boolean)
+  const tokens = text.split(/[\s,]+/).filter(Boolean)
   if (!tokens.length) return 0
   for (const token of tokens) {
     const item = token.toLowerCase().startsWith('0x') ? token.slice(2) : token
@@ -289,21 +288,23 @@ export const validateCanPayloadConsistency = ({
   isRemoteFrame: boolean
 }) => {
   const normalizedLength = validateCanPayloadLength(protocol, declaredLength)
-  const actualLength = parseProtocolPayloadLength(payload, dataType)
+  const actualLength = dataType === 'ASCII'
+    ? new TextEncoder().encode(String(payload ?? '')).length
+    : parseProtocolPayloadLength(payload, dataType)
   if (isRemoteFrame) {
     if (actualLength > 0) throw new Error('远程帧不能填写发送数据，DLC 将使用你配置的数据长度(Bytes)')
     return { declaredLength: normalizedLength, actualLength: 0 }
   }
-  if (protocol === 'can') {
-    if (actualLength > normalizedLength) {
-      throw new Error('输入数据长度不能超过配置的数据长度(DLC)')
-    }
-    return { declaredLength: normalizedLength, actualLength }
-  }
-  if (actualLength !== normalizedLength) {
-    throw new Error('普通数据帧要求输入数据长度与配置长度严格一致，系统不会自动补零')
+  if (actualLength > normalizedLength) {
+    throw new Error(`输入数据长度不能超过配置的数据长度（输入 ${actualLength} 字节，配置 ${normalizedLength} 字节）`)
   }
   return { declaredLength: normalizedLength, actualLength }
+}
+
+export const formatProtocolSendMessage = (value: unknown) => {
+  const message = String(value ?? '').trim()
+  if (/未配置(?:接收)?验证条件/.test(message) && message.includes('按发送成功判定')) return '发送成功'
+  return message.replace(/[，,]\s*按发送成功判定(?:本次)?(?:验证)?通过[。.]?$/, '') || '发送成功'
 }
 
 export const canFdLengthToDlc = (length: number) => {

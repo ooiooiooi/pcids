@@ -129,6 +129,7 @@ issuer_ledger.json
 release-win7-private/
 tools/*
 !tools/build-backend.mjs
+!tools/generate_burner_scripts.py
 !tools/codearts_release_debugger/
 tools/codearts_release_debugger/*
 !tools/codearts_release_debugger/browser_runtime/

@@ -103,6 +103,9 @@ function main() {
     throw new Error('缺少 backend/config/repository_download.intranet.json，无法构建内网版后端。')
   }
   const pythonBin = resolvePython()
+  if (isWindows && !run(pythonBin, ['-m', 'tools.generate_burner_scripts', '--check'])) {
+    throw new Error('随包烧录脚本与系统脚本定义不一致。')
+  }
   ensurePyInstaller(pythonBin)
   for (const [name, sha256] of Object.entries(pyocdPacks)) ensurePyocdPack(name, sha256)
 
@@ -141,8 +144,10 @@ function main() {
     'backend',
     '--collect-submodules',
     'passlib.handlers',
-    '--add-data',
-    `${path.join(backendSourcePath, 'utils', 'flash_readback.py')}${addDataSeparator}backend/utils`,
+    ...['flash_readback.py', 'pyocd_preflight.py'].flatMap((name) => [
+      '--add-data',
+      `${path.join(backendSourcePath, 'utils', name)}${addDataSeparator}backend/utils`,
+    ]),
     '--exclude-module',
     'backend.tests',
     ...backendDataDirs.flatMap((name) => [
@@ -164,6 +169,19 @@ function main() {
   console.log('>>> 打包 Python 后端（CodeArts 内网配置）...')
   if (!run(pythonBin, pyinstallerArgs)) {
     throw new Error('Python 后端打包失败')
+  }
+
+  if (isWindows) {
+    const burnerScriptDirectory = path.join(distRoot, 'burner-scripts')
+    fs.mkdirSync(burnerScriptDirectory, { recursive: true })
+    fs.cpSync(
+      path.join(backendSourcePath, 'utils', 'burner_scripts'),
+      path.join(burnerScriptDirectory, 'burner_scripts'),
+      { recursive: true },
+    )
+    for (const name of ['pwlink_v2_arm_mcu_flash.bat', 'pyocd_preflight.py', 'flash_readback.py']) {
+      fs.copyFileSync(path.join(backendSourcePath, 'utils', name), path.join(burnerScriptDirectory, name))
+    }
   }
 
   console.log(`>>> 后端打包完成: backend/dist/${execName}`)

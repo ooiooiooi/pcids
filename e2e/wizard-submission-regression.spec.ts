@@ -57,6 +57,7 @@ for (const mismatch of [false, true]) {
     await finish.click()
     if (mismatch) {
       const dialog = page.getByRole('dialog', { name: '强制覆盖确认' })
+      await expect.poll(async () => (await dialog.boundingBox())?.width).toBe(600)
       await expect(dialog).toBeVisible()
       await expect(dialog.getByText('上次烧录版本：0.9', { exact: true })).toBeVisible()
       await expect(dialog.getByText(`当前版本：${repo.version}`, { exact: true })).toBeVisible()

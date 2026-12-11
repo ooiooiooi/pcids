@@ -218,7 +218,7 @@ class RepositoryAutoSyncTests(unittest.TestCase):
         self.db.add_all([setting, repo])
         self.db.commit()
 
-        asyncio.run(delete_project(project_key, self.db, self.user, None))
+        asyncio.run(delete_project(project_key, self.db, self.user))
         self.db.expire_all()
 
         self.assertEqual(self.db.query(Repository).filter_by(project_key=project_key).count(), 0)
@@ -248,7 +248,7 @@ class RepositoryAutoSyncTests(unittest.TestCase):
         )
         self.db.add_all([setting, repo])
         self.db.commit()
-        asyncio.run(delete_project(project_key, self.db, self.user, None))
+        asyncio.run(delete_project(project_key, self.db, self.user))
 
         job = RepositorySyncJob(
             project_key=project_key,
@@ -769,7 +769,6 @@ class RepositoryAutoSyncTests(unittest.TestCase):
                     "server",
                     self.db,
                     self.user,
-                    None,
                 )
             )
             self.assertEqual(delete_result["code"], 0)

@@ -23,7 +23,7 @@ for (const { target, destination, targetServer, savedPath } of downloads) {
       } else if (path === '/api/repositories/codearts/status') {
         data = { connected: true }
       } else if (path.endsWith('/permissions')) {
-        data = { _effective_permissions: { download_file: true, mark_flash_file: true } }
+        data = { _current_role: 'member', _effective_permissions: { download_file: true, mark_flash_file: true } }
       } else if (path === '/api/repositories/codearts/download/server') {
         const body = route.request().postDataJSON()
         expect(body.target).toBe(target)

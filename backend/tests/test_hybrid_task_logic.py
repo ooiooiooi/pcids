@@ -1,9 +1,10 @@
+import ftplib
 import socket
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
 
@@ -444,6 +445,37 @@ class HybridTaskLogicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(autostart_events[0].message, "开机自启写入完成")
         self.assertEqual(autostart_events[0].details["startup_file"], "/etc/startup.sh")
         self.assertEqual(autostart_events[0].details["command"], "/apps/test_hybrid_task_logic.py")
+
+    async def test_sylix_autostart_ftp_denial_reports_uploaded_artifact_without_active_retry(self):
+        task = BurningTask(id=19, target_ip="192.0.2.1", target_port=21)
+        config = {"install_dir": "/apps", "boot_autostart": True}
+
+        for read_denied in (True, False):
+            with self.subTest(read_denied=read_denied):
+                ftp = MagicMock()
+                ftp.pwd.return_value = "/apps"
+                denied = ftplib.error_perm("550 Read access denied" if read_denied else "550 Error creating file")
+                if read_denied:
+                    ftp.retrbinary.side_effect = denied
+                else:
+                    ftp.retrbinary.side_effect = lambda command, callback: callback(b"#!/bin/sh\n")
+                    ftp.storbinary.side_effect = [None, denied]
+
+                monitor = ExecutionMonitor(task_id=task.id)
+                with patch("backend.routers.tasks.ftplib.FTP", return_value=ftp) as ftp_factory:
+                    ok, log, reason = await _execute_os_task_via_sylix(task, config, __file__, 120, monitor=monitor)
+
+                self.assertFalse(ok)
+                self.assertIn("安装包已上传", reason)
+                self.assertIn("/etc/startup.sh", reason)
+                self.assertIn(str(denied), reason)
+                self.assertNotIn("PORT", log)
+                ftp_factory.assert_called_once()
+                ftp.set_pasv.assert_called_once_with(True)
+                self.assertEqual(ftp.storbinary.call_count, 1 if read_denied else 2)
+                self.assertEqual([(event.stage, event.status) for event in monitor.events[-2:]], [
+                    ("sylix-upload", "success"), ("sylix-autostart", "failed"),
+                ])
 
     async def test_sylix_os_connection_test_checks_ftp_username_and_password(self):
         login_calls = []

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 import tempfile
 import unittest
@@ -6,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backend.routers.tasks import (
+    TASK_RUNTIME_PROCESSES,
     _build_script_exec_command,
     _decorate_timeout_log,
     _build_local_script_execution_log,
@@ -20,10 +22,53 @@ from backend.routers.tasks import (
     _should_restore_burner_environment,
     _should_stream_local_script_output,
 )
-from backend.utils.burner_automation import build_system_script_content
+from backend.utils.burner_automation import (
+    PWLINK_SCRIPT_NAME, WINDOWS_BURNER_NAMES, build_system_script_content, bundled_burner_script_path,
+)
 
 
 class TaskSubprocessStreamingTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows batch behavior")
+    async def test_builtin_burners_run_bundled_batches_without_creating_executable_scripts(self):
+        for name, burner in WINDOWS_BURNER_NAMES.items():
+            with (
+                self.subTest(name=name),
+                patch("backend.routers.tasks.ensure_burner_environment", return_value=""),
+                patch("backend.routers.tasks._run_subprocess_command", return_value=(True, "", "", "")) as run,
+                patch("tempfile.NamedTemporaryFile", side_effect=AssertionError("unexpected temporary script")),
+            ):
+                ok, _, reason = await _execute_script_content_locally(
+                    build_system_script_content(name, burner), "bat",
+                    {"ERASE_MODE": "全片擦除", "COMPLETION_ACTION": "复位运行"}, 60, name,
+                )
+                self.assertTrue(ok, reason)
+                self.assertEqual(run.call_args.args[0][-1], str(bundled_burner_script_path(name)))
+                env = run.call_args.kwargs["extra_env"]
+                if name == PWLINK_SCRIPT_NAME:
+                    self.assertEqual(env["ERASE_MODE"], "chip")
+                    self.assertEqual(env["COMPLETION_ACTION"], "reset-run")
+                if name in {"jlink_v4_arm_mcu_flash", "gdlink_arm_mcu_flash"}:
+                    self.assertFalse(os.path.exists(env["PCIDS_BURNER_JOB_DIR"]))
+
+    async def test_stream_callback_error_stops_the_underlying_process(self):
+        task_id = 987654
+        started = []
+
+        async def on_output(_stream_name, _text):
+            started.append(TASK_RUNTIME_PROCESSES[task_id])
+            raise ValueError("test callback failure")
+
+        with self.assertRaisesRegex(ValueError, "test callback failure"):
+            await _run_subprocess_command(
+                [sys.executable, "-c", "import time; print('started', flush=True); time.sleep(30)"],
+                timeout_seconds=10,
+                task_id=task_id,
+                output_callback=on_output,
+            )
+
+        self.assertIsNotNone(started[0].returncode)
+        self.assertNotIn(task_id, TASK_RUNTIME_PROCESSES)
+
     @unittest.skipUnless(sys.platform == "win32", "Windows batch behavior")
     def test_windows_batch_compat_command_is_limited_to_three_debuggers(self):
         path = r"C:\Temp\pcids-test.bat"
