@@ -5,6 +5,7 @@ param(
   [Parameter(Mandatory = $true)][string]$FlashType,
   [string]$StartAddress = "0x0",
   [ValidateSet("0", "1")][string]$WriteVerify = "0",
+  [ValidateRange(0, 30000000)][int]$JtagFrequencyHz = 0,
   [string]$TargetId,
   [string]$TargetName,
   [string]$Url = "TCP:127.0.0.1:3121",
@@ -14,6 +15,7 @@ param(
 $ErrorActionPreference = "Stop"
 $originalWorkingDirectory = (Get-Location).Path
 $logWriter = $null
+$workDirectory = $null
 $exitCode = 1
 try {
   foreach ($path in @($ProgramFlashExe, $FirmwarePath, $FsblPath)) {
@@ -34,14 +36,18 @@ try {
   }
   $logWriter = New-Object System.IO.StreamWriter($LogPath, $false, (New-Object System.Text.UTF8Encoding($false)))
   $logWriter.AutoFlush = $true
-  # Vendor tools write scratch files into the working directory, not their install directory.
-  Set-Location -LiteralPath $logParent
-  $workingMessage = "[INFO] program_flash working directory: $logParent"
+  # Xicom uses fixed scratch filenames. Isolate each invocation, including the
+  # target-name fallback in the same task.
+  $workDirectory = Join-Path $logParent ("pcids-al321-" + [Guid]::NewGuid().ToString("N"))
+  [void][System.IO.Directory]::CreateDirectory($workDirectory)
+  Set-Location -LiteralPath $workDirectory
+  $workingMessage = "[INFO] program_flash working directory: $workDirectory"
   [Console]::Out.WriteLine($workingMessage)
   $logWriter.WriteLine($workingMessage)
   $programArgs = @("-f", $FirmwarePath, "-offset", $StartAddress,
     "-flash_type", $FlashType, "-fsbl", $FsblPath, "-url", $Url)
   if ($WriteVerify -eq "1") { $programArgs += "-verify" }
+  if ($JtagFrequencyHz -gt 0) { $programArgs += @("-frequency", [string]$JtagFrequencyHz) }
   if ($TargetId) { $programArgs += @("-target_id", $TargetId) }
   else { $programArgs += @("-target_name", $TargetName) }
   # Windows PowerShell treats redirected native stderr as ErrorRecord objects.
@@ -62,5 +68,8 @@ try {
 } finally {
   if ($null -ne $logWriter) { $logWriter.Dispose() }
   Set-Location -LiteralPath $originalWorkingDirectory
+  if ($workDirectory -and (Test-Path -LiteralPath $workDirectory -PathType Container)) {
+    Remove-Item -LiteralPath $workDirectory -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 exit $exitCode

@@ -578,6 +578,7 @@ async def lifespan(app: FastAPI):
     """应用生命周期管理"""
     startup_started_at = time.monotonic()
     logger.info("startup.core.begin")
+    app.state.repository_sync_center = await asyncio.to_thread(business_sync.validate_sync_center_startup)
     try:
         logger.info("artifact.master_key.ready | %s", json.dumps(describe_artifact_master_key_source(), ensure_ascii=False))
     except MasterKeyError:
@@ -707,6 +708,7 @@ UPLOAD_ROOT = get_upload_root()
 async def health_check():
     """健康检查接口"""
     license_status = get_license_status()
+    sync_center = getattr(app.state, "repository_sync_center", False)
     if not getattr(app.state, "startup_diagnostics_complete", False):
         return JSONResponse(
             status_code=503,
@@ -714,6 +716,7 @@ async def health_check():
                 "status": "starting",
                 "version": "1.0.0",
                 "service": "pcids-backend",
+                "repository_sync_center": sync_center,
                 "license": {"valid": license_status["valid"], "state": license_status["state"]},
             },
         )
@@ -721,6 +724,7 @@ async def health_check():
         "status": "ok",
         "version": "1.0.0",
         "service": "pcids-backend",
+        "repository_sync_center": sync_center,
         "license": {"valid": license_status["valid"], "state": license_status["state"]},
     }
 

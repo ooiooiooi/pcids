@@ -1,9 +1,11 @@
+import asyncio
 import json
 import unittest
 from datetime import datetime
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -12,6 +14,7 @@ from backend.models import (
     Burner,
     BurningTask,
     BusinessSyncChange,
+    BusinessSyncPeer,
     BusinessSyncState,
     Menu,
     Permission,
@@ -27,7 +30,9 @@ from backend.models import (
     Script,
     User,
 )
+from backend.routers import business_sync
 from backend.utils import business_data_sync as sync
+from backend.utils.db import generate_task_no
 from backend.utils.permission import replace_role_permissions
 
 
@@ -64,6 +69,106 @@ class BusinessDataSyncTests(unittest.TestCase):
             sync.state_wire_payload(row)
             for row in db.query(BusinessSyncState).order_by(BusinessSyncState.revision.asc()).all()
         ]
+
+    def _push(self, client, node_id, *, batch_size=100):
+        outcomes = []
+        while rows := sync.pending_business_batch(client, batch_size):
+            changes = [sync.change_wire_payload(row) for row in rows]
+            results = sync.apply_changes_to_authority(self.server, origin_node_id=node_id, changes=changes)
+            _, errors = sync.apply_canonical_states(self.server, [result["canonical"] for result in results])
+            self.assertEqual(errors, [])
+            self.server.commit()
+            sync.mark_push_results(client, results)
+            client.commit()
+            outcomes.extend(result["outcome"] for result in results)
+        return outcomes
+
+    def test_distinct_offline_tasks_with_the_same_local_number_are_preserved(self):
+        created_at = datetime(2026, 12, 11, 10)
+        for db in self.sessions:
+            db.execute(text("CREATE UNIQUE INDEX uq_tasks_task_no ON tasks (task_no)"))
+            db.commit()
+        for db, node_id in ((self.client_a, "client-a"), (self.client_b, "client-b")):
+            task_no = generate_task_no(db, created_at)
+            self.assertEqual(task_no, "20261211001")
+            db.add(BurningTask(task_no=task_no, software_name=f"{node_id}.hex", created_at=created_at))
+            db.commit()
+            with patch.object(sync, "get_repository_sync_node_id", return_value=node_id):
+                sync.capture_local_business_changes(db)
+            self.assertEqual(self._push(db, node_id), ["applied"])
+
+        expected = [("20261211001", "client-a.hex"), ("20261211002", "client-b.hex")]
+        for db in (self.client_a, self.client_b):
+            self.assertEqual(sync.apply_canonical_states(db, self._states(self.server))[1], [])
+            self.assertEqual(db.query(BurningTask.task_no, BurningTask.software_name).order_by(BurningTask.task_no).all(), expected)
+        self.assertEqual(self.server.query(BurningTask.task_no, BurningTask.software_name).order_by(BurningTask.task_no).all(), expected)
+
+        # A local edit after renumbering still updates its original task UUID.
+        self.client_b.query(BurningTask).filter_by(software_name="client-b.hex").one().result = "verified"
+        self.client_b.commit()
+        with patch.object(sync, "get_repository_sync_node_id", return_value="client-b"):
+            self.assertEqual(sync.capture_local_business_changes(self.client_b), 1)
+        self.assertEqual(self._push(self.client_b, "client-b"), ["applied"])
+        self.assertEqual(self.server.query(BurningTask).filter_by(task_no="20261211002").one().result, "verified")
+
+    def test_same_node_offline_edits_use_the_preceding_receipt(self):
+        self.server.add(Product(name="同步板卡", chip_type="ARM", chip_model="initial", serial_number="OFFLINE"))
+        self.server.commit()
+        sync.publish_authoritative_changes(self.server)
+        self.assertEqual(sync.apply_canonical_states(self.client_a, self._states(self.server))[1], [])
+        self.client_a.commit()
+        product = self.client_a.query(Product).one()
+        with patch.object(sync, "get_repository_sync_node_id", return_value="client-a"):
+            for minute, name in ((1, "first"), (2, "second"), (1, "first")):
+                product.chip_model = name
+                product.updated_at = datetime(2026, 12, 11, 10, minute)
+                self.client_a.commit()
+                self.assertEqual(sync.capture_local_business_changes(self.client_a), 1)
+        self.assertEqual(self._push(self.client_a, "client-a"), ["applied"] * 3)
+        self.assertEqual(self.server.query(Product).one().chip_model, "first")
+        self.assertEqual(self.client_a.query(Product).one().chip_model, "first")
+        self.assertEqual(sync.apply_canonical_states(self.client_b, self._states(self.server))[1], [])
+        self.assertEqual(self.client_b.query(Product).one().chip_model, "first")
+
+    def test_first_sync_pulls_newer_dependencies_across_pages(self):
+        role = Role(name="offline-operator", status=1, data_scope="self")
+        self.server.add(role)
+        self.server.flush()
+        self.server.add(User(username="sync-operator", password_hash="test-hash", role_id=role.id))
+        self.server.commit()
+        sync.publish_authoritative_changes(self.server)
+        role.description = "changed after the user was published"
+        self.server.commit()
+        sync.publish_authoritative_changes(self.server)
+        states = self._states(self.server)
+        self.assertEqual([item["entity_type"] for item in states], ["user", "role"])
+        config = {"enabled": True, "role": "client", "server_base_url": "http://test", "batch_size": 1}
+        pages = []
+
+        def request(_config, path, **_kwargs):
+            if path.endswith("/health"):
+                return {"protocol_version": 1, "node_id": "server-node", "server_instance_id": "server-epoch"}
+            after = int(parse_qs(urlsplit(path).query)["after_revision"][0])
+            response = asyncio.run(business_sync.peer_pull(None, after, 1, self.server))["data"]
+            pages.append(response)
+            return response
+
+        with (
+            patch.object(business_sync, "get_repository_sync_node_id", return_value="client-b"),
+            patch.object(business_sync, "SessionLocal", sessionmaker(bind=self.engines[2])),
+            patch.object(business_sync, "_get_repository_data_sync_config", return_value=config),
+            patch.object(business_sync, "_require_server", return_value={**config, "role": "server"}),
+            patch.object(business_sync, "require_repository_sync_request"),
+            patch.object(business_sync, "_get_repository_server_instance_id", return_value="server-epoch"),
+            patch.object(business_sync, "_repository_peer_request_json", side_effect=request),
+        ):
+            result = business_sync.run_sync_once()
+
+        self.assertEqual([page["next_revision"] for page in pages], [item["revision"] for item in states])
+        self.assertEqual([item["entity_type"] for item in pages[0]["states"]], ["user", "role"])
+        self.assertEqual(result["downloaded"], 2)
+        self.assertEqual(self.client_b.query(BusinessSyncPeer).one().pulled_revision, states[-1]["revision"])
+        self.assertEqual(self.client_b.query(User).one().role_id, self.client_b.query(Role).one().id)
 
     def _seed_full_business_graph(self):
         db = self.server

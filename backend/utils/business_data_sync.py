@@ -44,6 +44,7 @@ from backend.models import (
     Script,
     User,
 )
+from backend.utils.db import generate_task_no
 from backend.utils.repository_data_sync import get_repository_sync_node_id
 
 
@@ -112,7 +113,6 @@ ENTITY_POLICIES: tuple[EntityPolicy, ...] = (
     EntityPolicy(
         "task",
         BurningTask,
-        ("task_no",),
         excluded_fields=("agent_run_id", "agent_run_url", "agent_recovery_pending"),
         foreign_entities=(
             ("created_by_user_id", "user"),
@@ -260,7 +260,11 @@ def _ensure_entity_mappings(db: Session, context: _CaptureContext) -> int:
             if local_id in mappings:
                 continue
             identity_seed = _identity_seed(db, policy, row, context)
-            entity_uuid = uuid.uuid5(SYNC_NAMESPACE, identity_seed).hex
+            # Task numbers are generated independently by each workstation.
+            if policy.name == "task":
+                entity_uuid = uuid.uuid4().hex
+            else:
+                entity_uuid = uuid.uuid5(SYNC_NAMESPACE, identity_seed).hex
             existing_local_id = uuid_owners.get(entity_uuid)
             if existing_local_id is not None and existing_local_id != local_id:
                 if policy.name == "role_permission" and existing_local_id not in live_permission_ids:
@@ -335,13 +339,14 @@ def capture_local_business_changes(db: Session) -> int:
             BusinessSyncState.revision,
         ).all()
     }
-    pending_hashes = {
-        (str(entity_type), str(entity_uuid), str(payload_hash or ""))
-        for entity_type, entity_uuid, payload_hash in db.query(
+    latest_pending = {
+        (entity_type, entity_uuid): (operation, payload_hash)
+        for entity_type, entity_uuid, operation, payload_hash in db.query(
             BusinessSyncChange.entity_type,
             BusinessSyncChange.entity_uuid,
+            BusinessSyncChange.operation,
             BusinessSyncChange.payload_hash,
-        ).filter(BusinessSyncChange.status == "pending").all()
+        ).filter(BusinessSyncChange.status == "pending").order_by(BusinessSyncChange.id).all()
     }
     created = 0
     node_id = get_repository_sync_node_id()
@@ -360,10 +365,9 @@ def capture_local_business_changes(db: Session) -> int:
             snapshot = snapshots_by_key.get(key)
             if snapshot and not snapshot.deleted and snapshot.payload_hash == payload_hash:
                 continue
-            pending_key = (policy.name, str(entity.entity_uuid), payload_hash)
-            # For a role permission the snapshot already filters unchanged rows.
-            # Repeating a pending grant after a revoke is a new transition.
-            if policy.name == "role_permission" or pending_key not in pending_hashes:
+            # An edit can return to the same content as an earlier pending edit.
+            # Compare only with the latest transition for this row.
+            if latest_pending.get(key) != ("upsert", payload_hash):
                 db.add(
                     BusinessSyncChange(
                         entity_type=policy.name,
@@ -377,7 +381,6 @@ def capture_local_business_changes(db: Session) -> int:
                     )
                 )
                 created += 1
-                pending_hashes.add(pending_key)
             if not snapshot:
                 snapshot = BusinessSyncSnapshot(entity_type=policy.name, entity_uuid=entity.entity_uuid)
                 snapshots_by_key[key] = snapshot
@@ -445,13 +448,13 @@ def pending_business_batch(db: Session, batch_size: int) -> list[BusinessSyncCha
         db.query(BusinessSyncChange).filter_by(status="pending")
         .order_by(BusinessSyncChange.id.asc()).limit(batch_size).all()
     )
-    role_permissions: set[str] = set()
+    entities: set[tuple[str, str]] = set()
     for index, row in enumerate(rows):
-        if row.entity_type == "role_permission":
-            if row.entity_uuid in role_permissions:
-                # Send the follow-up only after its predecessor receives a revision.
-                return rows[:index]
-            role_permissions.add(row.entity_uuid)
+        key = (row.entity_type, row.entity_uuid)
+        if key in entities:
+            # Send the follow-up only after its predecessor receives a revision.
+            return rows[:index]
+        entities.add(key)
     return rows
 
 
@@ -468,6 +471,64 @@ def state_wire_payload(state: BusinessSyncState) -> dict[str, Any]:
     }
 
 
+def pull_page_states(
+    db: Session, page: Iterable[BusinessSyncState], after_revision: int
+) -> list[dict[str, Any]]:
+    """Include referenced rows whose current revision occurs on a later page."""
+    states = [state_wire_payload(row) for row in page]
+    seen = {(item["entity_type"], item["entity_uuid"]) for item in states}
+    frontier = states
+    while frontier:
+        references: dict[str, set[str]] = {}
+        for item in frontier:
+            if item["deleted"]:
+                continue
+            refs = item["payload"].get("refs") or {}
+            for field, target_type in POLICY_BY_NAME[item["entity_type"]].foreign_entities:
+                if target_type not in POLICY_BY_NAME:
+                    continue
+                target_uuid = (refs.get(field) or {}).get("entity_uuid")
+                if target_uuid and (target_type, target_uuid) not in seen:
+                    seen.add((target_type, target_uuid))
+                    references.setdefault(target_type, set()).add(target_uuid)
+        frontier = []
+        for target_type, target_uuids in references.items():
+            rows = db.query(BusinessSyncState).filter(
+                BusinessSyncState.entity_type == target_type,
+                BusinessSyncState.entity_uuid.in_(target_uuids),
+                BusinessSyncState.revision > after_revision,
+                BusinessSyncState.deleted.is_(False),
+            )
+            frontier.extend(state_wire_payload(row) for row in rows)
+        states.extend(frontier)
+    return states
+
+
+def _canonical_task_payload(
+    db: Session,
+    entity_uuid: str,
+    state: BusinessSyncState | None,
+    payload: dict[str, Any],
+    task_numbers_in_batch: set[str],
+) -> dict[str, Any]:
+    fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
+    old_payload = json.loads(state.payload_json or "{}") if state else {}
+    canonical_number = (old_payload.get("fields") or {}).get("task_no")
+    task_no = canonical_number or str(fields.get("task_no") or "")
+    if not canonical_number:
+        mapping = _mapping_by_uuid(db, "task", entity_uuid)
+        other_task = db.query(BurningTask.id).filter_by(task_no=task_no)
+        if mapping:
+            other_task = other_task.filter(BurningTask.id != mapping.local_id)
+        if not task_no or task_no in task_numbers_in_batch or other_task.first():
+            created_at = _parse_column_value(POLICY_BY_NAME["task"], "created_at", fields.get("created_at"))
+            task_no = generate_task_no(db, created_at)
+            while task_no in task_numbers_in_batch:
+                task_no = generate_task_no(db, created_at)
+    task_numbers_in_batch.add(task_no)
+    return {**payload, "fields": {**fields, "task_no": task_no}}
+
+
 def apply_changes_to_authority(
     db: Session,
     *,
@@ -475,6 +536,7 @@ def apply_changes_to_authority(
     changes: Iterable[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
+    task_numbers_in_batch: set[str] = set()
     order = {policy.name: index for index, policy in enumerate(ENTITY_POLICIES)}
     prepared_changes = [raw for raw in changes if isinstance(raw, dict)]
     prepared_changes.sort(
@@ -522,14 +584,16 @@ def apply_changes_to_authority(
             .first()
         )
         current_revision = int(getattr(state, "revision", 0) or 0)
+        can_apply = (state is None and int(raw.get("base_revision") or 0) == 0) or (
+            state is not None and int(raw.get("base_revision") or 0) == current_revision
+        )
+        if entity_type == "task" and operation == "upsert" and (can_apply or (state and not state.deleted)):
+            payload = _canonical_task_payload(db, entity_uuid, state, payload, task_numbers_in_batch)
         incoming_hash = _payload_hash(payload)
         same = bool(
             state
             and bool(state.deleted) == (operation == "delete")
             and str(state.payload_hash or "") == incoming_hash
-        )
-        can_apply = (state is None and int(raw.get("base_revision") or 0) == 0) or (
-            state is not None and int(raw.get("base_revision") or 0) == current_revision
         )
         if same:
             outcome = "no_op"
@@ -610,11 +674,9 @@ def _find_natural_row(db: Session, policy: EntityPolicy, fields: dict[str, Any],
     return db.query(policy.model).filter(*filters).first() if filters else None
 
 
-def apply_canonical_states(db: Session, states: Iterable[dict[str, Any]]) -> tuple[int, list[str]]:
-    """Apply canonical states in dependency order; return count and unresolved errors."""
-
-    incoming = [item for item in states if isinstance(item, dict) and item.get("entity_type") in POLICY_BY_NAME]
+def _ordered_canonical_states(states: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     order = {policy.name: index for index, policy in enumerate(ENTITY_POLICIES)}
+    incoming = [item for item in states if isinstance(item, dict) and item.get("entity_type") in order]
     incoming.sort(
         key=lambda item: (
             1 if bool(item.get("deleted")) else 0,
@@ -622,12 +684,50 @@ def apply_canonical_states(db: Session, states: Iterable[dict[str, Any]]) -> tup
             int(item.get("revision") or 0),
         )
     )
+    # Menus reference other menus. A parent edited later can have a higher
+    # revision than its child even though it still needs to be applied first.
+    menus = {
+        item["entity_uuid"]: item
+        for item in incoming
+        if item["entity_type"] == "menu" and not item.get("deleted")
+    }
+    ordered = []
+    seen_menus = set()
+
+    def add_menu(item: dict[str, Any]) -> None:
+        key = item["entity_uuid"]
+        if key in seen_menus:
+            return
+        seen_menus.add(key)
+        refs = (item.get("payload") or {}).get("refs") or {}
+        ref = refs.get("parent_id") or {}
+        parent = menus.get(ref.get("entity_uuid"))
+        if parent:
+            add_menu(parent)
+        ordered.append(item)
+
+    for item in incoming:
+        if item["entity_type"] == "menu" and not item.get("deleted"):
+            add_menu(item)
+        else:
+            ordered.append(item)
+    return ordered
+
+
+def apply_canonical_states(
+    db: Session, states: Iterable[dict[str, Any]], *, skip_applied: bool = False
+) -> tuple[int, list[str]]:
+    """Apply canonical states in dependency order; return count and unresolved errors."""
     applied = 0
     errors: list[str] = []
-    for item in incoming:
+    for item in _ordered_canonical_states(states):
         entity_type = str(item["entity_type"])
         entity_uuid = str(item.get("entity_uuid") or "")
         policy = POLICY_BY_NAME[entity_type]
+        state = db.query(BusinessSyncState).filter_by(entity_type=entity_type, entity_uuid=entity_uuid).first()
+        revision = int(item.get("revision") or 0)
+        if state and (state.revision > revision or (skip_applied and state.revision == revision)):
+            continue
         pending = (
             db.query(BusinessSyncChange.id)
             .filter(
@@ -681,6 +781,13 @@ def apply_canonical_states(db: Session, states: Iterable[dict[str, Any]]) -> tup
                 row = _find_natural_row(db, policy, fields, refs)
             if not row:
                 row = policy.model()
+            if entity_type == "task" and values.get("task_no"):
+                existing_task = db.query(BurningTask).filter(BurningTask.task_no == values["task_no"]).first()
+                if existing_task and existing_task is not row:
+                    # A task created locally while the peer was offline can
+                    # already have this number. Keep both rows on this node.
+                    existing_task.task_no = generate_task_no(db, existing_task.created_at)
+                    db.flush()
             for name, value in values.items():
                 setattr(row, name, value)
             db.add(row)
@@ -711,15 +818,8 @@ def apply_canonical_states(db: Session, states: Iterable[dict[str, Any]]) -> tup
             snapshot.payload_hash = _payload_hash(_serialize_row(db, policy, row))
             db.add(snapshot)
             applied += 1
-        state = (
-            db.query(BusinessSyncState)
-            .filter(
-                BusinessSyncState.entity_type == entity_type,
-                BusinessSyncState.entity_uuid == entity_uuid,
-            )
-            .first()
-        ) or BusinessSyncState(entity_type=entity_type, entity_uuid=entity_uuid, revision=0)
-        state.revision = int(item.get("revision") or 0)
+        state = state or BusinessSyncState(entity_type=entity_type, entity_uuid=entity_uuid, revision=0)
+        state.revision = revision
         state.deleted = bool(item.get("deleted"))
         state.payload_json = json.dumps(item.get("payload") or {}, ensure_ascii=False)
         state.payload_hash = str(item.get("payload_hash") or _payload_hash(item.get("payload") or {}))
@@ -741,14 +841,13 @@ def mark_push_results(db: Session, results: Iterable[dict[str, Any]]) -> tuple[i
         if outcome in {"applied", "already_applied", "no_op"}:
             change.status = "synced"
             uploaded += 1
-            if change.entity_type == "role_permission":
-                db.query(BusinessSyncChange).filter_by(
-                    status="pending", entity_type=change.entity_type, entity_uuid=change.entity_uuid,
-                    base_revision=change.base_revision,
-                ).filter(BusinessSyncChange.id > change.id).update(
-                    {BusinessSyncChange.base_revision: int(result.get("server_revision") or 0)},
-                    synchronize_session="fetch",
-                )
+            db.query(BusinessSyncChange).filter_by(
+                status="pending", entity_type=change.entity_type, entity_uuid=change.entity_uuid,
+                base_revision=change.base_revision,
+            ).filter(BusinessSyncChange.id > change.id).update(
+                {BusinessSyncChange.base_revision: int(result.get("server_revision") or 0)},
+                synchronize_session="fetch",
+            )
         elif outcome == "conflict_server_wins":
             change.status = "resolved_server"
             conflicts += 1

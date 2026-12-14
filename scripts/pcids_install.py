@@ -256,7 +256,8 @@ def _run_remote_script(
     is_image = env.get("PCIDS_ARTIFACT_NAME", "").lower().endswith(".img")
     transfer_id = uuid.uuid4().hex if is_image else args.run_id
     remote_name = f"pcids-image-{transfer_id}.img" if is_image else artifact.name
-    remote_artifact = f"{install_dir.rstrip('/')}/{remote_name}"
+    remote_directory = "/tmp" if is_image else install_dir
+    remote_artifact = f"{remote_directory.rstrip('/')}/{remote_name}"
     remote_script = f"/tmp/pcids-install-{transfer_id}.sh"
     remote_env = {
         **env,
@@ -272,7 +273,8 @@ def _run_remote_script(
         )
 
     with connect() as session:
-        prepare = session.run(remote_shell_command(f"mkdir -p {shlex.quote(install_dir)} /tmp"), timeout=30)
+        prepare_paths = "/tmp" if is_image else f"{shlex.quote(install_dir)} /tmp"
+        prepare = session.run(remote_shell_command(f"mkdir -p {prepare_paths}"), timeout=30)
         if not prepare.success:
             logger.emit("tool-output", status="error", message=prepare.reason)
             return EXIT_EXECUTION_FAILED

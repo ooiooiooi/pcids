@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from backend.models.burner import Burner
 from backend.models.script import Script
 from backend.models.task import BurningTask
+from backend.utils.burner_automation import SYSTEM_SCRIPT_CATALOG
 from backend.utils.task_execution import build_execution_plan, get_task_timeout_seconds, validate_script_execution_config
 
 
@@ -369,6 +370,37 @@ class TaskExecutionRuleTests(unittest.TestCase):
         self.assertEqual(flash_plan.runtime_env["TIMEOUT_SECONDS"], "1200")
         self.assertEqual(sram_plan.timeout_seconds, 600)
         self.assertEqual(other_plan.timeout_seconds, 600)
+
+    def test_al321_jtag_frequency_is_optional_and_only_applies_to_flash(self):
+        name = "al321_fpga_mcu_flash"
+        defaults = next(item["default_config"] for item in SYSTEM_SCRIPT_CATALOG if item["name"] == name)
+        script = build_script(defaults, name=name)
+        burner = build_burner(sn="210512180081", burner_type="AL321")
+        for operation, artifact, frequency, expected in (
+            ("Flash固化", "BOOT.bin", None, "0"),
+            ("Flash固化", "BOOT.bin", "15 MHz", "15000000"),
+            ("SRAM下载", "design.bit", "15 MHz", "0"),
+        ):
+            with self.subTest(operation=operation, frequency=frequency):
+                config = validate_script_execution_config(
+                    {"execution_operation": operation, "target_config_file": "fsbl.elf", "tck_frequency": frequency},
+                    script,
+                    artifact_name=artifact,
+                )
+                plan = build_execution_plan(build_task(), config, None, burner, script, used_file_path=artifact)
+                self.assertEqual(plan.runtime_env["AL321_JTAG_FREQUENCY_HZ"], expected)
+
+    def test_al321_verified_flash_uses_a_longer_timeout_only_when_unspecified(self):
+        name = "al321_fpga_mcu_flash"
+        defaults = next(item["default_config"] for item in SYSTEM_SCRIPT_CATALOG if item["name"] == name)
+        script = build_script(defaults, name=name)
+        burner = build_burner(sn="210512180081", burner_type="AL321")
+        for verify, timeout, expected in ((True, None, 3600), (False, None, 1200), (True, 5400, 5400), (True, 1200, 1200)):
+            with self.subTest(verify=verify, timeout=timeout):
+                config = {"execution_operation": "Flash固化", "write_verify": verify, "timeout_seconds": timeout}
+                plan = build_execution_plan(build_task(), config, None, burner, script, used_file_path="BOOT.bin")
+                self.assertEqual(plan.timeout_seconds, expected)
+                self.assertEqual(plan.runtime_env["TIMEOUT_SECONDS"], str(expected))
 
     def test_build_execution_plan_rejects_al321_flash_without_stable_serial(self):
         script = build_script({}, name="al321_fpga_mcu_flash")

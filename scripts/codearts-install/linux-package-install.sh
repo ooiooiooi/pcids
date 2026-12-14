@@ -34,6 +34,7 @@ install_image() (
     *[!0123456789abcdefABCDEF]*) fail 'A valid repository SHA-256 is required for .img.' ;;
   esac
   [ "${#expected_sha}" -eq 64 ] || fail 'A valid repository SHA-256 is required for .img.'
+  export PATH="$PATH:/usr/sbin:/sbin"
   for tool in debugfs blkid sha256sum dpkg dpkg-deb dpkg-query; do
     command -v "$tool" >/dev/null 2>&1 || fail "$tool is missing on the target."
   done
@@ -57,6 +58,7 @@ install_image() (
     [ -f "$file" ] && [ -s "$file" ] || fail "Missing /$file in raw ext4 image."
   done
   inner_sha=$(LC_ALL=C awk '
+    NR == 1 { sub(/^\357\273\277/, ""); sub(/\r$/, "") }
     NR == 1 && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ &&
       (NF == 1 || (NF == 2 && ($2 == "application.deb" || $2 == "*application.deb"))) {
       hash = tolower($1)

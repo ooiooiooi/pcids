@@ -15,6 +15,18 @@ STLINK_SPEED_OPTIONS = [125, 240, 480, 900, 1800, 4000]
 JLINK_SPEED_OPTIONS = [50, 100, 125, 200, 400, 500, 1000, 2000, 4000]
 GDLINK_SPEED_OPTIONS = [50, 100, 125, 250, 500, 1000, 2000, 4000]
 HDSC_BAUD_OPTIONS = [115200, 128000, 230400, 256000, 1000000]
+AL321_FLASH_VERIFY_TIMEOUT_SECONDS = 3600
+AL321_JTAG_FREQUENCIES_HZ = {
+    "设备默认": 0,
+    "1 MHz": 1_000_000,
+    "3 MHz": 3_000_000,
+    "6 MHz": 6_000_000,
+    "10 MHz": 10_000_000,
+    "15 MHz": 15_000_000,
+    "30 MHz": 30_000_000,
+}
+
+
 def arm_config(
     ide_name: str,
     interface_options: list[str] | None = None,
@@ -90,6 +102,9 @@ SYSTEM_SCRIPT_CATALOG = [
             "execution_operation": "SRAM下载",
             "execution_operation_label": "执行操作",
             "execution_operation_options": ["SRAM下载", "Flash固化"],
+            "tck_frequency": "设备默认",
+            "tck_frequency_label": "JTAG 频率",
+            "tck_frequency_options": list(AL321_JTAG_FREQUENCIES_HZ),
             "qspi_flash_model": "qspi-x8-dual_parallel",
             "qspi_flash_model_label": "QSPI连接方式",
             "qspi_flash_model_options": [
@@ -114,6 +129,7 @@ SYSTEM_SCRIPT_CATALOG = [
             "options": ["local", "integrity", "writeVerify"],
             "retry_count": 1,
             "timeout_seconds": 1200,
+            "flash_verify_timeout_seconds": AL321_FLASH_VERIFY_TIMEOUT_SECONDS,
         },
     },
     {
@@ -1119,7 +1135,17 @@ def _al321_openfpgaloader_runner() -> str:
             echo [INFO] 已兼容映射 QSPI flash_type: !AL321_PROGRAM_FLASH_TYPE!
           )
           if "%START_ADDRESS%"=="" set "START_ADDRESS=0x0"
-          for %%I in ("%AL321_DRIVER_SWITCH_SCRIPT%") do set "AL321_PROGRAM_FLASH_STREAM_SCRIPT=%%~dpI..\run-program-flash-stream.ps1"
+          set "AL321_PROGRAM_FLASH_STREAM_SCRIPT=%PCIDS_BURNER_SCRIPTS_DIR%\burner_scripts\run-program-flash-stream.ps1"
+          if not exist "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" for %%I in ("%AL321_DRIVER_SWITCH_SCRIPT%") do set "AL321_PROGRAM_FLASH_STREAM_SCRIPT=%%~dpI..\run-program-flash-stream.ps1"
+          if not defined PCIDS_AL321_FLASH_URL (
+            set "AL321_FLASH_SESSION_SCRIPT=%PCIDS_BURNER_SCRIPTS_DIR%\burner_scripts\al321_flash_session.ps1"
+            if not exist "!AL321_FLASH_SESSION_SCRIPT!" (
+              echo [ERROR] Bundled AL321 Flash session helper not found: !AL321_FLASH_SESSION_SCRIPT!
+              exit /b 127
+            )
+            powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_FLASH_SESSION_SCRIPT!" -HardwareServer "%HW_SERVER_EXE%" -BatchPath "%~f0"
+            exit /b !ERRORLEVEL!
+          )
           set "AL321_PROGRAM_FLASH_HELP_LOG=%TEMP%\pcids_al321_program_flash_help_%TASK_ID%.log"
           if "%TASK_ID%"=="" set "AL321_PROGRAM_FLASH_HELP_LOG=%TEMP%\pcids_al321_program_flash_help.log"
           if not exist "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" (
@@ -1143,38 +1169,12 @@ def _al321_openfpgaloader_runner() -> str:
           __PCIDS_AL321_XSDB_SETUP__
           set "AL321_XSDB_LOG=%TEMP%\pcids_al321_xsdb_%TASK_ID%.log"
           if "%TASK_ID%"=="" set "AL321_XSDB_LOG=%TEMP%\pcids_al321_xsdb.log"
-          set "AL321_STARTED_HW_SERVER=0"
-          set "AL321_HW_SERVER_PID="
-          for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "$client=New-Object System.Net.Sockets.TcpClient; try { $client.Connect('127.0.0.1',3121); '1' } catch { '0' } finally { $client.Dispose() }"`) do set "AL321_HW_SERVER_READY=%%I"
-          if "!AL321_HW_SERVER_READY!"=="1" (
-            echo [INFO] 已确认 hw_server 正在监听 TCP:127.0.0.1:3121
-          ) else (
-            echo [INFO] hw_server 未运行，正在启动并等待就绪。
-            for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "$proc=Start-Process -FilePath $env:HW_SERVER_EXE -PassThru -WindowStyle Hidden; [Console]::Out.WriteLine([string]$proc.Id)"`) do set "AL321_HW_SERVER_PID=%%I"
-            if "!AL321_HW_SERVER_PID!"=="" (
-              echo [ERROR] 启动 hw_server 失败，未获得进程 ID。
-              exit /b 2
-            )
-            set "AL321_STARTED_HW_SERVER=1"
-            set "AL321_HW_SERVER_READY=0"
-            for /L %%S in (1,1,20) do if "!AL321_HW_SERVER_READY!"=="0" (
-              timeout /t 1 >nul
-              for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "$client=New-Object System.Net.Sockets.TcpClient; try { $client.Connect('127.0.0.1',3121); '1' } catch { '0' } finally { $client.Dispose() }"`) do set "AL321_HW_SERVER_READY=%%I"
-            )
-            if not "!AL321_HW_SERVER_READY!"=="1" (
-              echo [ERROR] hw_server 启动后仍未在 TCP:127.0.0.1:3121 就绪。
-              if "!AL321_STARTED_HW_SERVER!"=="1" powershell -NoProfile -Command "Stop-Process -Id !AL321_HW_SERVER_PID! -Force -ErrorAction SilentlyContinue; Get-Process hw_server -ErrorAction SilentlyContinue | Stop-Process -Force"
-              exit /b 2
-            )
-            echo [INFO] 已启动并确认 hw_server 就绪: PID=!AL321_HW_SERVER_PID!
-          )
           echo [EXEC] "%XSDB_EXE%" "!AL321_XSDB_SCRIPT!"
           call "%XSDB_EXE%" "!AL321_XSDB_SCRIPT!" >"!AL321_XSDB_LOG!" 2>&1
           set "AL321_XSDB_EXIT=!ERRORLEVEL!"
           if not "!AL321_XSDB_EXIT!"=="0" (
             type "!AL321_XSDB_LOG!"
             echo [ERROR] xsdb 只读枚举失败，禁止执行 program_flash。
-            if "!AL321_STARTED_HW_SERVER!"=="1" powershell -NoProfile -Command "Stop-Process -Id !AL321_HW_SERVER_PID! -Force -ErrorAction SilentlyContinue; Get-Process hw_server -ErrorAction SilentlyContinue | Stop-Process -Force"
             exit /b !AL321_XSDB_EXIT!
           )
           set "AL321_ALL_CABLE_COUNT="
@@ -1185,26 +1185,23 @@ def _al321_openfpgaloader_runner() -> str:
           if not "!AL321_XSDB_PARSE_EXIT!"=="0" (
             type "!AL321_XSDB_LOG!"
             echo [ERROR] xsdb 只读枚举输出解析失败，禁止执行 program_flash。
-            if "!AL321_STARTED_HW_SERVER!"=="1" powershell -NoProfile -Command "Stop-Process -Id !AL321_HW_SERVER_PID! -Force -ErrorAction SilentlyContinue; Get-Process hw_server -ErrorAction SilentlyContinue | Stop-Process -Force"
             exit /b !AL321_XSDB_PARSE_EXIT!
           )
           if not "!AL321_CABLE_MATCH_COUNT!"=="1" (
             echo [ERROR] AMD 官方工具只读枚举结果中，BURNER_SN=%BURNER_SN% 的 cable 精确匹配数量为 !AL321_CABLE_MATCH_COUNT!，已拒绝执行。
-            if "!AL321_STARTED_HW_SERVER!"=="1" powershell -NoProfile -Command "Stop-Process -Id !AL321_HW_SERVER_PID! -Force -ErrorAction SilentlyContinue; Get-Process hw_server -ErrorAction SilentlyContinue | Stop-Process -Force"
             exit /b 2
           )
           if not "!AL321_ALL_CABLE_COUNT!"=="1" (
             echo [ERROR] 当前 hw_server 下检测到 !AL321_ALL_CABLE_COUNT! 条 cable。由于当前 program_flash 命令未验证支持按序列号精确传参，已拒绝执行。
-            if "!AL321_STARTED_HW_SERVER!"=="1" powershell -NoProfile -Command "Stop-Process -Id !AL321_HW_SERVER_PID! -Force -ErrorAction SilentlyContinue; Get-Process hw_server -ErrorAction SilentlyContinue | Stop-Process -Force"
             exit /b 2
           )
           set "AL321_JTAGTARGETS_LOG=%TEMP%\pcids_al321_jtagtargets_%TASK_ID%.log"
           if "%TASK_ID%"=="" set "AL321_JTAGTARGETS_LOG=%TEMP%\pcids_al321_jtagtargets.log"
           set "AL321_JTAGTARGETS_READY=0"
           for /L %%R in (1,1,3) do if "!AL321_JTAGTARGETS_READY!"=="0" (
-            echo [EXEC] "%PROGRAM_FLASH_EXE%" -jtagtargets -url TCP:127.0.0.1:3121
-            call "%PROGRAM_FLASH_EXE%" -jtagtargets -url TCP:127.0.0.1:3121 >"!AL321_JTAGTARGETS_LOG!" 2>&1
-            findstr /R /I /C:"(name [^ ][^ ]* idcode [^ ][^ ]*)" "!AL321_JTAGTARGETS_LOG!" >nul
+            echo [EXEC] "%PROGRAM_FLASH_EXE%" -jtagtargets -url !PCIDS_AL321_FLASH_URL!
+            call "%PROGRAM_FLASH_EXE%" -jtagtargets -url !PCIDS_AL321_FLASH_URL! >"!AL321_JTAGTARGETS_LOG!" 2>&1
+            findstr /I /C:" idcode " "!AL321_JTAGTARGETS_LOG!" >nul
             if errorlevel 1 (
               echo [WARN] program_flash 暂未枚举到带 IDCODE 的 JTAG 器件，等待链路稳定后重试 ^(%%R/3^)。
               powershell -NoProfile -Command "Start-Sleep -Seconds 2"
@@ -1212,12 +1209,10 @@ def _al321_openfpgaloader_runner() -> str:
               set "AL321_JTAGTARGETS_READY=1"
             )
           )
-          set "AL321_JTAGTARGETS_EXIT=!ERRORLEVEL!"
-          if not "!AL321_JTAGTARGETS_EXIT!"=="0" (
+          if not "!AL321_JTAGTARGETS_READY!"=="1" (
             type "!AL321_JTAGTARGETS_LOG!"
             echo [ERROR] program_flash 官方只读枚举失败，禁止执行 Flash固化。
-            if "!AL321_STARTED_HW_SERVER!"=="1" powershell -NoProfile -Command "Stop-Process -Id !AL321_HW_SERVER_PID! -Force -ErrorAction SilentlyContinue; Get-Process hw_server -ErrorAction SilentlyContinue | Stop-Process -Force"
-            exit /b !AL321_JTAGTARGETS_EXIT!
+            exit /b 2
           )
           set "AL321_PROGRAM_TARGET_COUNT="
           set "AL321_PROGRAM_TARGET_NAME="
@@ -1228,13 +1223,11 @@ def _al321_openfpgaloader_runner() -> str:
           if not "!AL321_JTAGTARGETS_PARSE_EXIT!"=="0" (
             type "!AL321_JTAGTARGETS_LOG!"
             echo [ERROR] program_flash 官方只读枚举输出解析失败，禁止执行 Flash固化。
-            if "!AL321_STARTED_HW_SERVER!"=="1" powershell -NoProfile -Command "Stop-Process -Id !AL321_HW_SERVER_PID! -Force -ErrorAction SilentlyContinue; Get-Process hw_server -ErrorAction SilentlyContinue | Stop-Process -Force"
             exit /b !AL321_JTAGTARGETS_PARSE_EXIT!
           )
           if not "!AL321_PROGRAM_TARGET_COUNT!"=="1" (
             type "!AL321_JTAGTARGETS_LOG!"
             echo [ERROR] program_flash 官方只读枚举结果中，期望 ZynqMP arm_dap 目标精确匹配数量为 !AL321_PROGRAM_TARGET_COUNT!，已拒绝执行。
-            if "!AL321_STARTED_HW_SERVER!"=="1" powershell -NoProfile -Command "Stop-Process -Id !AL321_HW_SERVER_PID! -Force -ErrorAction SilentlyContinue; Get-Process hw_server -ErrorAction SilentlyContinue | Stop-Process -Force"
             exit /b 2
           )
           echo [INFO] 已通过 AMD 官方工具只读枚举精确选择 cable: !AL321_MATCHED_CABLE_NAME!
@@ -1244,27 +1237,33 @@ def _al321_openfpgaloader_runner() -> str:
           echo [INFO] 使用 ZynqMP PSU/FSBL 路径烧写 QSPI Flash。
           set "AL321_PROGRAM_VERIFY="
           if "%WRITE_VERIFY%"=="1" set "AL321_PROGRAM_VERIFY=-verify"
+          set "AL321_PROGRAM_FREQUENCY="
+          if not defined AL321_JTAG_FREQUENCY_HZ set "AL321_JTAG_FREQUENCY_HZ=0"
+          if not "!AL321_JTAG_FREQUENCY_HZ!"=="0" (
+            findstr /I /C:"-frequency " "!AL321_PROGRAM_FLASH_HELP_LOG!" >nul
+            if errorlevel 1 (
+              echo [ERROR] 当前 Vitis program_flash 不支持设置 JTAG 频率，请选择设备默认或使用支持 -frequency 的版本。
+              exit /b 2
+            )
+            set "AL321_PROGRAM_FREQUENCY=-frequency !AL321_JTAG_FREQUENCY_HZ!"
+          )
           set "AL321_PROGRAM_FLASH_LOG=%TEMP%\pcids_al321_program_flash_%TASK_ID%.log"
           if "%TASK_ID%"=="" set "AL321_PROGRAM_FLASH_LOG=%TEMP%\pcids_al321_program_flash.log"
-          echo [EXEC] "%PROGRAM_FLASH_EXE%" !AL321_PROGRAM_VERIFY! -f "%FIRMWARE_PATH%" -offset "%START_ADDRESS%" -flash_type "!AL321_PROGRAM_FLASH_TYPE!" -fsbl "%TARGET_CONFIG_FILE%" -target_id "!AL321_PROGRAM_TARGET_ID!" -url TCP:127.0.0.1:3121
-          powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" -ProgramFlashExe "%PROGRAM_FLASH_EXE%" -WriteVerify "%WRITE_VERIFY%" -FirmwarePath "%FIRMWARE_PATH%" -StartAddress "%START_ADDRESS%" -FlashType "!AL321_PROGRAM_FLASH_TYPE!" -FsblPath "%TARGET_CONFIG_FILE%" -TargetId "!AL321_PROGRAM_TARGET_ID!" -Url "TCP:127.0.0.1:3121" -LogPath "!AL321_PROGRAM_FLASH_LOG!"
+          echo [EXEC] "%PROGRAM_FLASH_EXE%" !AL321_PROGRAM_VERIFY! !AL321_PROGRAM_FREQUENCY! -f "%FIRMWARE_PATH%" -offset "%START_ADDRESS%" -flash_type "!AL321_PROGRAM_FLASH_TYPE!" -fsbl "%TARGET_CONFIG_FILE%" -target_id "!AL321_PROGRAM_TARGET_ID!" -url !PCIDS_AL321_FLASH_URL!
+          powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" -ProgramFlashExe "%PROGRAM_FLASH_EXE%" -WriteVerify "%WRITE_VERIFY%" -FirmwarePath "%FIRMWARE_PATH%" -StartAddress "%START_ADDRESS%" -FlashType "!AL321_PROGRAM_FLASH_TYPE!" -FsblPath "%TARGET_CONFIG_FILE%" -TargetId "!AL321_PROGRAM_TARGET_ID!" -Url "!PCIDS_AL321_FLASH_URL!" -LogPath "!AL321_PROGRAM_FLASH_LOG!" -JtagFrequencyHz "!AL321_JTAG_FREQUENCY_HZ!"
           set "AL321_PROGRAM_FLASH_EXIT=!ERRORLEVEL!"
           if not "!AL321_PROGRAM_FLASH_EXIT!"=="0" (
             findstr /I /C:"Given target do not exist" "!AL321_PROGRAM_FLASH_LOG!" >nul
             if not errorlevel 1 if not "!AL321_PROGRAM_TARGET_NAME!"=="" (
               echo [WARN] program_flash 拒绝了 target_id，正在回退为 target_name=!AL321_PROGRAM_TARGET_NAME! 重试一次。
-              echo [EXEC] "%PROGRAM_FLASH_EXE%" !AL321_PROGRAM_VERIFY! -f "%FIRMWARE_PATH%" -offset "%START_ADDRESS%" -flash_type "!AL321_PROGRAM_FLASH_TYPE!" -fsbl "%TARGET_CONFIG_FILE%" -target_name "!AL321_PROGRAM_TARGET_NAME!" -url TCP:127.0.0.1:3121
-              powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" -ProgramFlashExe "%PROGRAM_FLASH_EXE%" -WriteVerify "%WRITE_VERIFY%" -FirmwarePath "%FIRMWARE_PATH%" -StartAddress "%START_ADDRESS%" -FlashType "!AL321_PROGRAM_FLASH_TYPE!" -FsblPath "%TARGET_CONFIG_FILE%" -TargetName "!AL321_PROGRAM_TARGET_NAME!" -Url "TCP:127.0.0.1:3121" -LogPath "!AL321_PROGRAM_FLASH_LOG!"
+              echo [EXEC] "%PROGRAM_FLASH_EXE%" !AL321_PROGRAM_VERIFY! !AL321_PROGRAM_FREQUENCY! -f "%FIRMWARE_PATH%" -offset "%START_ADDRESS%" -flash_type "!AL321_PROGRAM_FLASH_TYPE!" -fsbl "%TARGET_CONFIG_FILE%" -target_name "!AL321_PROGRAM_TARGET_NAME!" -url !PCIDS_AL321_FLASH_URL!
+              powershell -NoProfile -ExecutionPolicy Bypass -File "!AL321_PROGRAM_FLASH_STREAM_SCRIPT!" -ProgramFlashExe "%PROGRAM_FLASH_EXE%" -WriteVerify "%WRITE_VERIFY%" -FirmwarePath "%FIRMWARE_PATH%" -StartAddress "%START_ADDRESS%" -FlashType "!AL321_PROGRAM_FLASH_TYPE!" -FsblPath "%TARGET_CONFIG_FILE%" -TargetName "!AL321_PROGRAM_TARGET_NAME!" -Url "!PCIDS_AL321_FLASH_URL!" -LogPath "!AL321_PROGRAM_FLASH_LOG!" -JtagFrequencyHz "!AL321_JTAG_FREQUENCY_HZ!"
               set "AL321_PROGRAM_FLASH_EXIT=!ERRORLEVEL!"
             )
           )
           findstr /I /C:"ERROR:" /C:"Flash Operation Failed" /C:"Failed to" /C:"Wrong flash_type specified" "!AL321_PROGRAM_FLASH_LOG!" >nul
           if not errorlevel 1 (
             if "!AL321_PROGRAM_FLASH_EXIT!"=="0" set "AL321_PROGRAM_FLASH_EXIT=1"
-          )
-          if "!AL321_STARTED_HW_SERVER!"=="1" (
-            echo [INFO] 正在停止本次启动的 hw_server ^(PID=!AL321_HW_SERVER_PID!^)
-            powershell -NoProfile -Command "Stop-Process -Id !AL321_HW_SERVER_PID! -Force -ErrorAction SilentlyContinue; Get-Process hw_server -ErrorAction SilentlyContinue | Stop-Process -Force"
           )
           if not "!AL321_PROGRAM_FLASH_EXIT!"=="0" (
             findstr /I /C:"Wrong flash_type specified" "!AL321_PROGRAM_FLASH_LOG!" >nul
@@ -1300,6 +1299,7 @@ def _al321_openfpgaloader_runner() -> str:
             if "%WRITE_VERIFY%"=="1" echo [WRITE_VERIFY] PASS
             echo [INFO] ZynqMP QSPI Flash固化完成，请切换为 QSPI Boot 模式后重新上电。
           )
+          echo [INFO] AL321 Vitis program_flash exit code: !AL321_PROGRAM_FLASH_EXIT!
           exit /b !AL321_PROGRAM_FLASH_EXIT!
         )
         :PCIDS_AL321_SRAM_RUNNER

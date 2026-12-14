@@ -6100,8 +6100,9 @@ async def _execute_remote_transfer_with_project_ssh(
             if monitor:
                 monitor.record("ssh-connect", "running", "正在建立项目内置 SSH 连接", host=host, port=port)
             with connect() as session:
+                prepare_paths = "/tmp" if remote_directory == "/tmp" else f"{shlex.quote(remote_directory)} /tmp"
                 prepare = session.run(
-                    remote_shell_command(f"mkdir -p {shlex.quote(remote_directory)} /tmp"),
+                    remote_shell_command(f"mkdir -p {prepare_paths}"),
                     timeout=min(timeout_seconds or 30, 30),
                 )
                 if not prepare.success:
@@ -6205,7 +6206,7 @@ async def _execute_os_task_via_ssh(
         if not bundled_install_script:
             return False, "", "内置 Linux 镜像安装脚本为空"
         run_name = f"pcids_img_{task.id}_{uuid.uuid4().hex}"
-        remote_artifact_path = posixpath.join(install_dir, f"{run_name}.img")
+        remote_artifact_path = posixpath.join("/tmp", f"{run_name}.img")
         remote_script_path = posixpath.join("/tmp", f"{run_name}.sh")
         remote_env.update({
             "FIRMWARE_PATH": remote_artifact_path,
@@ -6223,7 +6224,7 @@ async def _execute_os_task_via_ssh(
         private_key_path=private_key_path,
         local_artifact_path=used_file_path,
         remote_artifact_path=remote_artifact_path,
-        remote_directory=install_dir,
+        remote_directory="/tmp" if bundled_install_script else install_dir,
         resolved_script=resolved_script,
         remote_script_path=remote_script_path,
         remote_env=remote_env,

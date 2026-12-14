@@ -534,14 +534,6 @@ const Repository: React.FC = () => {
   const canInstallProjectArtifact = projectAllows('mark_flash_file')
   const canDownloadProjectArtifact = projectAllows('download_file')
   const canDeleteProjectArtifact = projectAllows('delete_file')
-  const blockedProjectActions = currentAccess && isProjectMember ? [
-    !canInviteProjectMembers && '邀请成员',
-    !canDeleteProjectMembers && '移除成员',
-    !canDeleteCurrentProject && '删除项目',
-    !canInstallProjectArtifact && '烧录/安装文件',
-    !canDownloadProjectArtifact && '下载文件',
-    !canDeleteProjectArtifact && '删除文件',
-  ].filter(Boolean) : []
 
   const refreshTree = async (background = false) => {
     if (!background) setTreeLoading(true)
@@ -2121,13 +2113,9 @@ const Repository: React.FC = () => {
               )}
             </div>
             <p className="client-page-subtitle">同步 CodeArts 项目、管理制品文件与成员权限</p>
-            {blockedProjectActions.length > 0 ? (
-              <p className="client-page-subtitle">
-                当前项目{currentAccess?.role === 'admin' ? '管理员组' : '成员组'}未授权：{blockedProjectActions.join('、')}。请联系项目管理员。
-              </p>
-            ) : currentAccess && !isProjectMember ? (
+            {currentAccess && !isProjectMember && (
               <p className="client-page-subtitle">你不是当前项目的成员，仅可查看，不能执行项目操作。</p>
-            ) : null}
+            )}
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>

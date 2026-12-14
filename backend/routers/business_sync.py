@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import logging
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from backend.models import BusinessSyncChange, BusinessSyncPeer, BusinessSyncSnapshot, BusinessSyncState, User
+from backend.routers.burners import _get_lan_agent_scan_networks, _get_service_node_addresses
 from backend.routers.repositories import (
     _get_repository_data_sync_config,
     _get_repository_server_instance_id,
@@ -29,12 +32,13 @@ from backend.utils.business_data_sync import (
     current_server_revision,
     mark_push_results,
     pending_business_batch,
+    pull_page_states,
     publish_authoritative_changes,
-    state_wire_payload,
 )
 from backend.utils.db import SessionLocal, get_db
 from backend.utils.license_manager import get_license_status
 from backend.utils.repository_data_sync import (
+    build_repository_sync_headers,
     get_repository_sync_node_id,
     require_repository_sync_request,
 )
@@ -47,6 +51,89 @@ _wake_event: asyncio.Event | None = None
 _sync_lock = asyncio.Lock()
 _server_lock = threading.RLock()
 _last_server_capture_at = 0.0
+
+
+def _read_sync_center_probe(
+    base_url: str, path: str, timeout: float, headers: dict[str, str] | None = None
+) -> dict:
+    target = urllib.parse.urlsplit(base_url)
+    connection_type = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+    try:
+        connection = connection_type(target.hostname, port=target.port, timeout=timeout)
+        try:
+            connection.request("GET", path, headers=headers or {})
+            response = connection.getresponse()
+            # The desktop health endpoint reports 503 while tools initialize.
+            if response.status in (200, 503):
+                payload = json.loads(response.read(8192))
+                if isinstance(payload, dict):
+                    return payload
+        finally:
+            connection.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return {}
+
+
+def _is_sync_center(base_url: str, *, configured_target: bool = False) -> bool:
+    timeout = 2.0 if configured_target else 0.5
+    health = _read_sync_center_probe(base_url, "/health", timeout)
+    if health.get("service") != "pcids-backend":
+        return False
+    if "repository_sync_center" in health:
+        return health["repository_sync_center"] is True
+    if not configured_target:
+        return False
+    # An older server can be checked with the existing peer API. Send the
+    # shared token only to the explicitly configured sync target.
+    response = _read_sync_center_probe(
+        base_url,
+        "/api/repositories/peer-sync/v1/health",
+        timeout,
+        headers=build_repository_sync_headers(),
+    )
+    data = response.get("data")
+    return isinstance(data, dict) and data.get("service") == "pcids-repository-peer-sync"
+
+
+def _find_active_sync_center(config: dict) -> str | None:
+    configured_url = str(config.get("server_base_url") or "")
+    if configured_url and not config.get("is_self_target") and _is_sync_center(configured_url, configured_target=True):
+        return configured_url
+
+    ports = {int(config.get("server_port") or 8000), 8000}
+    local_addresses = _get_service_node_addresses()
+    targets = {
+        f"http://{address}:{port}"
+        for network in _get_lan_agent_scan_networks()
+        for address in network.hosts()
+        if str(address) not in local_addresses
+        for port in ports
+    }
+    targets.discard(configured_url)
+    if not targets:
+        return None
+    with ThreadPoolExecutor(max_workers=min(64, len(targets))) as executor:
+        probes = {executor.submit(_is_sync_center, target): target for target in targets}
+        for probe in as_completed(probes):
+            if probe.result():
+                for pending in probes:
+                    pending.cancel()
+                return probes[probe]
+    return None
+
+
+def validate_sync_center_startup() -> bool:
+    config = _get_repository_data_sync_config()
+    if not config.get("enabled") or config.get("role") != "server":
+        return False
+    active_center = _find_active_sync_center(config)
+    if active_center:
+        raise RuntimeError(
+            f"PCIDS_SYNC_CENTER_CONFLICT: {active_center} "
+            "已检测到正在运行的中心服务器。请将本机设置为下位机后重新启动。"
+        )
+    return True
 
 
 def _business_batch_size(config: dict) -> int:
@@ -157,6 +244,7 @@ async def peer_pull(
             .all()
         )
         page = rows[:effective_limit]
+        states = pull_page_states(db, page, after_revision)
     return {
         "code": 0,
         "message": "success",
@@ -167,7 +255,7 @@ async def peer_pull(
             "server_revision": current_server_revision(db),
             "next_revision": max([int(row.revision) for row in page] or [after_revision]),
             "has_more": len(rows) > effective_limit,
-            "states": [state_wire_payload(row) for row in page],
+            "states": states,
         },
     }
 
@@ -254,7 +342,7 @@ def run_sync_once() -> dict:
             if str(response.get("server_instance_id") or "") != server_instance_id:
                 raise RuntimeError("拉取期间业务同步服务器实例发生变化")
             states = response.get("states") if isinstance(response.get("states"), list) else []
-            count, errors = apply_canonical_states(db, states)
+            count, errors = apply_canonical_states(db, states, skip_applied=True)
             if errors:
                 raise RuntimeError("；".join(errors))
             downloaded += count
@@ -295,7 +383,6 @@ async def get_status(
 ):
     del current_user
     config = _get_repository_data_sync_config()
-    capture_local_business_changes(db)
     return {
         "code": 0,
         "message": "success",
@@ -312,7 +399,8 @@ async def get_status(
 async def trigger_sync(current_user: User = Depends(get_current_user)):
     del current_user
     try:
-        result = await asyncio.to_thread(run_sync_once)
+        async with _sync_lock:
+            result = await asyncio.to_thread(run_sync_once)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"code": 0, "message": "同步完成", "data": result}

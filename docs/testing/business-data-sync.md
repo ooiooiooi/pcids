@@ -19,7 +19,7 @@
 
 ## Windows 配置
 
-中心服务器的 `%APPDATA%\PCIDS\repository_download.yaml`：
+中心服务器的 `<安装目录>\data\repository_download.yaml`：
 
 ```yaml
 repository_data_sync_enabled: true
@@ -42,7 +42,7 @@ repository_data_sync_interval_seconds: 30
 repository_data_sync_batch_size: 100
 ```
 
-所有节点必须在 `%APPDATA%\PCIDS\agent.json` 中配置相同的高强度共享令牌：
+所有节点必须在 `<安装目录>\data\agent.json` 中配置相同的高强度共享令牌：
 
 ```json
 {
@@ -51,6 +51,12 @@ repository_data_sync_batch_size: 100
 ```
 
 CodeArts 配置包含账号凭据。正式网络必须通过 HTTPS 或受保护的反向代理访问同步接口，不应在不可信网络使用明文 HTTP。
+
+Windows 安装版默认在安装目录的 `data` 下读取 `repository_download.yaml` 和
+`agent.json`。修改同步角色后重启应用。拟作为中心服务器的节点启动时，会检查配置地址及
+`agent-discovery.yaml` 发现网段内可达的 PCIDS 服务。发现已有中心时，桌面会显示
+「中心服务器配置冲突」及现有中心的地址，并停止本机启动。跨网段部署时通过
+`server_ip` 和 `server_port` 指定中心地址。检查旧版中心也需要使用已配置的地址。
 
 ## 三节点模拟
 

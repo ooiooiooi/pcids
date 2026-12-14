@@ -12,6 +12,12 @@ import UserIdentity from '../../components/UserIdentity'
 import ActionConfirm from '../../components/ActionConfirm'
 import EllipsisText from '../../components/EllipsisText'
 
+function storageTargetPercent(config: { size?: unknown; custom_size?: unknown }) {
+  const raw = config.size === 'custom' ? config.custom_size : config.size
+  const percent = Number(String(raw ?? '').trim().replace(/%$/, ''))
+  return Number.isInteger(percent) && percent >= 1 && percent <= 99 ? percent : undefined
+}
+
 function InjectionPasswordInput({ scenarioId, value, onChange, ...props }: InputProps & { scenarioId?: number }) {
   const { message } = AntdApp.useApp()
   const [visible, setVisible] = useState(false)
@@ -60,7 +66,7 @@ function InjectionPasswordInput({ scenarioId, value, onChange, ...props }: Input
     onChange={onChange}
     readOnly={loading}
     suffix={<Button type="text" size="small" aria-label={visible ? '隐藏密码' : '查看密码'}
-      title={visible ? '隐藏密码' : '查看密码'} icon={visible ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+      title={visible ? '隐藏密码' : '查看密码'} icon={visible ? <EyeOutlined /> : <EyeInvisibleOutlined />}
       loading={loading} onClick={toggleVisibility} />}
   />
 }
@@ -271,6 +277,8 @@ const Injection: React.FC = () => {
     const config = parseConfig(scenario.config || scenario.config_json)
     const durationValue = Number(config.duration_seconds || config.duration || 5)
     const durationPreset = [5, 10, 30].includes(durationValue) ? durationValue : 'custom'
+    const targetPercent = storageTargetPercent(config)
+    const presetPercent = targetPercent === 50 || targetPercent === 80
     setSelectedScenario(scenario)
     setSelectedRecord(null)
     setInjectionType(normalizedType)
@@ -288,8 +296,8 @@ const Injection: React.FC = () => {
       storage_method: config.method || 'single',
       storage_location: config.location || '/tmp',
       storage_custom_location: config.custom_location,
-      storage_size: [50, 80].includes(Number(config.size)) ? Number(config.size) : 'custom',
-      storage_custom_size: [50, 80].includes(Number(config.size)) ? undefined : (Number(config.size) > 0 ? Number(config.size) : undefined),
+      storage_size: presetPercent ? targetPercent : 'custom',
+      storage_custom_size: presetPercent ? undefined : targetPercent,
       storage_strategy: config.strategy || 'auto',
       storage_target_ip: config.target_ip || '',
       storage_ssh_port: Number(config.ssh_port || 22),
@@ -577,12 +585,13 @@ const Injection: React.FC = () => {
       if (normalizedType === 'storage_full') {
         const method = c.method || (c.fill === 'large_file' ? 'single' : 'multi')
         const location = c.location === 'custom' ? c.custom_location : (c.location || c.custom_location || '/tmp')
-        const size = c.size === 'custom' ? `${c.custom_size}%` : (typeof c.size === 'number' ? `${c.size}%` : c.size)
+        const targetPercent = storageTargetPercent(c)
         const recovery = c.strategy || c.recovery || 'auto'
         return (
           <>
             <div style={{ color: '#666', fontSize: 12 }}>填充方式&nbsp;&nbsp;&nbsp;&nbsp;<span style={{ color: '#333' }}>{method === 'single' ? '创建单个大文件' : '创建多个小文件'}</span></div>
-            <div style={{ color: '#666', fontSize: 12 }}>填充位置及大小&nbsp;&nbsp;&nbsp;&nbsp;<span style={{ color: '#333' }}>{location}, {size}</span></div>
+            <div style={{ color: '#666', fontSize: 12 }}>填充位置&nbsp;&nbsp;&nbsp;&nbsp;<span style={{ color: '#333' }}>{location}</span></div>
+            <div style={{ color: '#666', fontSize: 12 }}>目标占用率&nbsp;&nbsp;&nbsp;&nbsp;<span style={{ color: '#333' }}>{targetPercent ? `${targetPercent}%` : '-'}</span></div>
             <div style={{ color: '#666', fontSize: 12 }}>恢复策略&nbsp;&nbsp;&nbsp;&nbsp;<span style={{ color: '#333' }}>{recovery === 'auto' ? '测试完成后自动清理' : '手动清理'}</span></div>
           </>
         )
@@ -948,7 +957,7 @@ const Injection: React.FC = () => {
     if (values.storage_location === 'custom' && !String(values.storage_custom_location || '').trim()) return false
     if (values.storage_size === 'custom') {
       const customSize = Number(values.storage_custom_size)
-      if (!Number.isFinite(customSize) || customSize < 1 || customSize > 99) return false
+      if (!Number.isInteger(customSize) || customSize < 1 || customSize > 99) return false
     } else if (![50, 80].includes(Number(values.storage_size))) {
       return false
     }
@@ -1130,12 +1139,12 @@ const Injection: React.FC = () => {
       const storageLocation = detailConfig.location === 'custom'
         ? (detailConfig.custom_location || '/tmp')
         : (detailConfig.location || '/tmp')
-      const storageSize = Number(detailConfig.size || 0) > 0 ? `${detailConfig.size}%` : '-'
+      const targetPercent = storageTargetPercent(detailConfig)
       title = '存储注入实时监控台'
       cards = [
         { label: '目标IP', value: detailConfig.target_ip || monitorDetail?.target || '-' },
         { label: '填充位置', value: storageLocation },
-        { label: '填充大小', value: storageSize },
+        { label: '目标占用率', value: targetPercent ? `${targetPercent}%` : '-' },
         { label: '恢复策略', value: detailConfig.strategy === 'manual' ? '测试完成后手动清理' : '测试完成后自动清理' },
       ]
     } else if (normalizedType === 'permission_error') {
@@ -1624,38 +1633,28 @@ const Injection: React.FC = () => {
               <Form.Item noStyle shouldUpdate>
                 {() => actionForm.getFieldValue('storage_location') === 'custom' ? (
                   <Form.Item name="storage_custom_location" style={{ marginTop: -6, marginBottom: 16 }} rules={[{ required: true, message: '请输入自定义路径' }]}>
-                    <Input placeholder="/path/to/dir" />
+                    <Input placeholder="/path/to/dir" style={{ width: 300, maxWidth: '100%' }} />
                   </Form.Item>
                 ) : null}
               </Form.Item>
-              <Form.Item label="填充大小（占分区总容量）" name="storage_size" style={{ marginBottom: 24 }} rules={[{ required: true, message: '请选择填充大小' }]}>
-                <Radio.Group>
-                  <Radio value={50}>分区总容量的 50%</Radio>
-                  <Radio value={80}>分区总容量的 80%</Radio>
-                  <Radio value="custom">自定义</Radio>
-                </Radio.Group>
-              </Form.Item>
-              <Form.Item noStyle shouldUpdate>
-                {() => actionForm.getFieldValue('storage_size') === 'custom' ? (
-                  <Form.Item
-                    name="storage_custom_size"
-                    style={{ marginTop: -12, marginBottom: 16 }}
-                    rules={[
-                      { required: true, message: '请输入填充大小' },
-                      {
-                        validator: (_, value) => {
-                          const size = Number(value)
-                          if (!Number.isInteger(size) || size < 1 || size > 99) {
-                            return Promise.reject(new Error('请输入 1 到 99 的整数百分比'))
-                          }
-                          return Promise.resolve()
-                        },
-                      },
-                    ]}
-                  >
-                    <InputNumber min={1} max={99} precision={0} suffix="%" style={{ width: '100%' }} />
+              <Form.Item label="目标占用率" extra="按填充位置所在分区的总容量计算，仅补足差额。已达到目标时无需填充。">
+                <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <Form.Item name="storage_size" noStyle rules={[{ required: true, message: '请选择目标占用率' }]}>
+                    <Radio.Group>
+                      <Radio value={50}>50%</Radio>
+                      <Radio value={80}>80%</Radio>
+                      <Radio value="custom">自定义</Radio>
+                    </Radio.Group>
                   </Form.Item>
-                ) : null}
+                  {selectedStorageSize === 'custom' && (
+                    <Form.Item name="storage_custom_size" noStyle rules={[
+                      { required: true, message: '请输入目标占用率' },
+                      { type: 'integer', min: 1, max: 99, message: '请输入 1 到 99 的整数百分比' },
+                    ]}>
+                      <InputNumber aria-label="自定义目标占用率" min={1} max={99} precision={0} suffix="%" style={{ width: 110 }} />
+                    </Form.Item>
+                  )}
+                </div>
               </Form.Item>
               <div style={{ fontWeight: 'bold', marginBottom: 16 }}>恢复策略</div>
               <Form.Item name="storage_strategy">

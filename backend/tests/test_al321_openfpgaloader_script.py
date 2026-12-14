@@ -1,5 +1,11 @@
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
 import unittest
-from pathlib import Path
 from pathlib import Path
 
 from backend.utils.burner_automation import (
@@ -107,7 +113,7 @@ class Al321OpenFPGALoaderScriptTests(unittest.TestCase):
         self.assertLess(source.index("targets $selectedId"), source.index("fpga -file $firmwarePath"))
 
     def test_flash_readiness_does_not_require_an_xczu_model_name(self):
-        self.assertIn('findstr /R /I /C:"(name [^ ][^ ]* idcode [^ ][^ ]*)"', self.content)
+        self.assertIn('findstr /I /C:" idcode "', self.content)
         self.assertIn("带 IDCODE 的 JTAG 器件", self.content)
         self.assertNotIn('findstr /I /C:"name xczu"', self.content)
 
@@ -133,7 +139,7 @@ class Al321OpenFPGALoaderScriptTests(unittest.TestCase):
         self.assertIn("{fsbl}", self.content)
         self.assertIn("{flash_type}", self.content)
         self.assertIn('"%PROGRAM_FLASH_EXE%" -help', self.content)
-        self.assertIn('"%PROGRAM_FLASH_EXE%" -jtagtargets -url TCP:127.0.0.1:3121', self.content)
+        self.assertIn('"%PROGRAM_FLASH_EXE%" -jtagtargets -url !PCIDS_AL321_FLASH_URL!', self.content)
         self.assertIn("AL321_PROGRAM_FLASH_STREAM_SCRIPT", self.content)
         self.assertIn("run-program-flash-stream.ps1", self.content)
         self.assertNotIn('type "!AL321_PROGRAM_FLASH_LOG!"', self.content)
@@ -160,11 +166,11 @@ class Al321OpenFPGALoaderScriptTests(unittest.TestCase):
         wrapper = wrapper_path.read_text(encoding="utf-8")
 
         self.assertIn("$originalWorkingDirectory = (Get-Location).Path", wrapper)
-        self.assertIn("Set-Location -LiteralPath $logParent", wrapper)
+        self.assertIn("Set-Location -LiteralPath $workDirectory", wrapper)
         self.assertIn("[INFO] program_flash working directory:", wrapper)
         self.assertIn("Set-Location -LiteralPath $originalWorkingDirectory", wrapper)
         self.assertLess(
-            wrapper.index("Set-Location -LiteralPath $logParent"),
+            wrapper.index("Set-Location -LiteralPath $workDirectory"),
             wrapper.index("& $ProgramFlashExe @programArgs"),
         )
 
@@ -181,6 +187,31 @@ class Al321OpenFPGALoaderScriptTests(unittest.TestCase):
         self.assertIn("System.IO.StreamWriter", wrapper)
         self.assertIn("$logWriter.AutoFlush = $true", wrapper)
         self.assertNotIn("Add-Content", wrapper)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell"), "requires Windows PowerShell")
+    def test_program_flash_wrapper_passes_frequency_alongside_verify(self):
+        wrapper = Path(__file__).resolve().parents[2] / "tools/burners/AL321/run-program-flash-stream.ps1"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_tool = root / "program_flash.ps1"
+            fake_tool.write_text('Write-Output ($args -join " ")\nexit 0\n', encoding="ascii")
+            firmware, fsbl = root / "BOOT.bin", root / "fsbl.elf"
+            firmware.touch()
+            fsbl.touch()
+            for frequency, target_flag, target in (("0", "-TargetId", "1"), ("15000000", "-TargetName", "arm_dap")):
+                with self.subTest(frequency=frequency):
+                    completed = subprocess.run(
+                        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper),
+                         "-ProgramFlashExe", str(fake_tool), "-FirmwarePath", str(firmware), "-FsblPath", str(fsbl),
+                         "-FlashType", "qspi-x8-dual_parallel", "-WriteVerify", "1", target_flag, target,
+                         "-JtagFrequencyHz", frequency, "-LogPath", str(root / "flash.log")],
+                        capture_output=True, text=True, check=True, timeout=15,
+                    )
+                    self.assertIn("-verify", completed.stdout)
+                    if frequency == "0":
+                        self.assertNotIn("-frequency", completed.stdout)
+                    else:
+                        self.assertIn("-frequency 15000000", completed.stdout)
 
     def test_reports_zynqmp_psu_side_flash_limitation(self):
         self.assertIn("SPI Flash access is only available from PSU side", self.content)
@@ -238,9 +269,11 @@ class Al321OpenFPGALoaderScriptTests(unittest.TestCase):
         self.assertIn("arm_dap", self.content)
 
     def test_flash_mode_manages_hw_server_lifecycle_without_driver_switching(self):
-        self.assertIn("TCP:127.0.0.1:3121", self.content)
-        self.assertIn("hw_server 未运行，正在启动并等待就绪", self.content)
-        self.assertIn("正在停止本次启动的 hw_server", self.content)
+        flash = self.content.split("\n:PCIDS_AL321_SRAM_RUNNER", 1)[0]
+        self.assertIn('al321_flash_session.ps1', flash)
+        self.assertIn('!PCIDS_AL321_FLASH_URL!', flash)
+        self.assertNotIn("TCP:127.0.0.1:3121", flash)
+        self.assertNotIn("Get-Process hw_server", flash)
         self.assertNotIn("AL321_DRIVER_SWITCHED", self.content)
         self.assertNotIn("AL321_DRIVER_STATE_FILE", self.content)
         self.assertNotIn("-Mode recover-pending", self.content)
@@ -266,8 +299,8 @@ class Al321OpenFPGALoaderScriptTests(unittest.TestCase):
     def test_flash_mode_rejects_multi_cable_multi_target_and_program_flash_failures(self):
         self.assertIn('echo [ERROR] 当前 hw_server 下检测到 !AL321_ALL_CABLE_COUNT! 条 cable。由于当前 program_flash 命令未验证支持按序列号精确传参，已拒绝执行。', self.content)
         self.assertIn('echo [ERROR] program_flash 官方只读枚举结果中，期望 ZynqMP arm_dap 目标精确匹配数量为 !AL321_PROGRAM_TARGET_COUNT!，已拒绝执行。', self.content)
-        self.assertIn('-target_id "!AL321_PROGRAM_TARGET_ID!" -url TCP:127.0.0.1:3121', self.content)
-        self.assertIn('-target_name "!AL321_PROGRAM_TARGET_NAME!" -url TCP:127.0.0.1:3121', self.content)
+        self.assertIn('-target_id "!AL321_PROGRAM_TARGET_ID!" -url !PCIDS_AL321_FLASH_URL!', self.content)
+        self.assertIn('-target_name "!AL321_PROGRAM_TARGET_NAME!" -url !PCIDS_AL321_FLASH_URL!', self.content)
         self.assertIn('run-program-flash-stream.ps1', self.content)
         self.assertIn('-TargetId "!AL321_PROGRAM_TARGET_ID!"', self.content)
         self.assertIn('-TargetName "!AL321_PROGRAM_TARGET_NAME!"', self.content)
@@ -289,6 +322,107 @@ class Al321OpenFPGALoaderScriptTests(unittest.TestCase):
         self.assertIn('如果 qspi-x4-single 和 qspi-x8-dual_parallel 都已在同一块板上失败', self.content)
         self.assertIn('set "AL321_PROGRAM_FLASH_EXIT=!ERRORLEVEL!"', self.content)
         self.assertIn('echo [ERROR] ZynqMP QSPI Flash固化失败。请按上方具体错误类型处理', self.content)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell"), "requires Windows PowerShell")
+    def test_two_flash_verification_runs_release_their_server_and_isolate_scratch_files(self):
+        repo = Path(__file__).resolve().parents[2]
+        tools = repo / "tools" / "burners" / "AL321"
+        with tempfile.TemporaryDirectory(prefix="pcids al321 repeat ") as tmp:
+            root = Path(tmp)
+            task_script = root / "verify_flash.bat"
+            shutil.copyfile(repo / "backend" / "utils" / "burner_scripts" / "al321_fpga_mcu_flash.bat", task_script)
+            (root / "firmware.bin").touch()
+            (root / "fsbl.elf").touch()
+            stub = root / "vendor.py"
+            stub.write_text(
+                '''import os
+import socket
+import sys
+from pathlib import Path
+
+mode, *args = sys.argv[1:]
+if mode == "server":
+    port = int(args[0].rsplit(":", 1)[1])
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
+        listener.settimeout(12)
+        while True:
+            try:
+                connection, _ = listener.accept()
+                connection.close()
+            except TimeoutError:
+                break
+elif mode == "flash" and "-help" in args:
+    print("-cable -fsbl -flash_type -offset")
+else:
+    url = os.environ["PCIDS_AL321_FLASH_URL"]
+    with socket.create_connection(("127.0.0.1", int(url.rsplit(":", 1)[1])), timeout=2):
+        pass
+    if mode == "xsdb":
+        print("__PCIDS_TARGET__serial=PCIDSAL321|cable_name=Probe|target_name=PS|device_name=arm_dap")
+    elif "-jtagtargets" in args:
+        assert args[args.index("-url") + 1] == url
+        print("1 Probe PCIDSAL321")
+        print("2 PS  (name arm_dap  idcode 5ba00477)")
+    else:
+        assert args[args.index("-url") + 1] == url
+        assert "-verify" in args
+        Path("xicom-fixed.tmp").touch(exist_ok=False)
+        if os.environ.get("PCIDS_TEST_AL321_FAILURE"):
+            print("Flash Operation Failed")
+            sys.exit(9)
+        print("Verify Operation successful.")
+        print("Flash Operation Successful")
+''',
+                encoding="utf-8",
+            )
+            for tool in ("server", "xsdb", "flash"):
+                (root / f"{tool}.bat").write_text(
+                    f'@echo off\n"{sys.executable}" "{stub}" {tool} %*\nexit /b %ERRORLEVEL%\n',
+                    encoding="utf-8",
+                )
+            env = {
+                **os.environ,
+                "TEMP": str(root),
+                "TASK_ID": "42",
+                "EXECUTION_OPERATION_MODE": "flash",
+                "FIRMWARE_PATH": str(root / "firmware.bin"),
+                "TARGET_CONFIG_FILE": str(root / "fsbl.elf"),
+                "BURNER_SN": "PCIDSAL321",
+                "PROGRAM_FLASH_EXE": str(root / "flash.bat"),
+                "XSDB_EXE": str(root / "xsdb.bat"),
+                "HW_SERVER_EXE": str(root / "server.bat"),
+                "PCIDS_BURNER_SCRIPTS_DIR": str(repo / "backend" / "utils"),
+                "AL321_DRIVER_SWITCH_SCRIPT": str(tools / "drivers" / "switch-al321-driver.ps1"),
+                "WRITE_VERIFY": "1",
+                "AL321_CMD_TEMPLATE": "",
+            }
+            env.pop("PCIDS_AL321_FLASH_URL", None)
+            directories = []
+            for _ in range(2):
+                result = subprocess.run(
+                    ["cmd.exe", "/d", "/s", "/c", "call", str(task_script)], env=env, cwd=root,
+                    capture_output=True, encoding="gbk", errors="replace", timeout=35,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("[WRITE_VERIFY] PASS", result.stdout)
+                self.assertIn("AL321 Flash hw_server stopped.", result.stdout)
+                port = int(re.search(r"own hw_server at TCP:127\.0\.0\.1:(\d+)", result.stdout).group(1))
+                with self.assertRaises(OSError):
+                    socket.create_connection(("127.0.0.1", port), timeout=0.5)
+                log = (root / "pcids_al321_program_flash_42.log").read_text(encoding="utf-8")
+                directories.append(re.search(r"working directory: (.*)", log).group(1))
+                self.assertIn("Verify Operation successful.", log)
+            self.assertNotEqual(*directories)
+            env["PCIDS_TEST_AL321_FAILURE"] = "1"
+            result = subprocess.run(
+                ["cmd.exe", "/d", "/s", "/c", "call", str(task_script)], env=env, cwd=root,
+                capture_output=True, encoding="gbk", errors="replace", timeout=35,
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("[WRITE_VERIFY] PASS", result.stdout)
+            self.assertIn("AL321 Flash hw_server stopped.", result.stdout)
 
 
 if __name__ == "__main__":

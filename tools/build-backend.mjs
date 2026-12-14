@@ -179,6 +179,10 @@ function main() {
       path.join(burnerScriptDirectory, 'burner_scripts'),
       { recursive: true },
     )
+    fs.copyFileSync(
+      path.join(projectRoot, 'tools', 'burners', 'AL321', 'run-program-flash-stream.ps1'),
+      path.join(burnerScriptDirectory, 'burner_scripts', 'run-program-flash-stream.ps1'),
+    )
     for (const name of ['pwlink_v2_arm_mcu_flash.bat', 'pyocd_preflight.py', 'flash_readback.py']) {
       fs.copyFileSync(path.join(backendSourcePath, 'utils', name), path.join(burnerScriptDirectory, name))
     }

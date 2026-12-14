@@ -62,6 +62,8 @@ def test_desktop_ssh_image_does_not_use_upload_only_or_custom_script(monkeypatch
     assert request["bundled_install_script"] == SCRIPT.read_text(encoding="utf-8").strip()
     assert request["remote_env"]["PCIDS_ARTIFACT_NAME"] == "release.IMG"
     assert request["remote_env"]["PCIDS_ARTIFACT_SHA256"] == SHA
+    assert request["remote_directory"] == "/tmp"
+    assert request["remote_artifact_path"].startswith("/tmp/")
     assert request["remote_artifact_path"].endswith(".img")
 
 
@@ -127,8 +129,10 @@ def test_desktop_and_cli_require_installed_package_verification(monkeypatch, tmp
 
         def upload(self, local_path, remote_path):
             assert Path(local_path).is_file()
+            assert remote_path.startswith("/tmp/"), remote_path
 
         def run(self, command, timeout):
+            assert "mkdir -p /opt/" not in command, command
             return SimpleNamespace(success=True, stdout=output if "trap " in command else "", stderr="", reason="")
 
     monkeypatch.setattr(tasks, "SSHClientSession", Session)
@@ -194,6 +198,8 @@ def test_image_upload_cleans_partial_files_after_reconnecting(failed_upload):
 @pytest.mark.skipif(not Path(BASH).is_file(), reason="requires a POSIX shell")
 @pytest.mark.parametrize(("scenario", "diagnostic"), [
     ("ok", "verified sample-app 1.2.3"),
+    ("windows-manifest", "verified sample-app 1.2.3"),
+    ("sudo-ok", "verified sample-app 1.2.3"),
     ("all", "verified sample-app 1.2.3"),
     ("foreign", "verified sample-app 1.2.3"),
     ("outer", "Image SHA-256 does not match"),
@@ -212,13 +218,20 @@ def test_shared_script_image_contract(tmp_path, scenario, diagnostic):
     (tmp_path / "download.tmp").write_bytes(image)
     (tmp_path / "application.deb").write_bytes(payload)
     inner_hash = "0" * 64 if scenario == "inner" else hashlib.sha256(payload).hexdigest()
-    (tmp_path / "application.sha256").write_bytes(f"{inner_hash}  application.deb\n".encode())
+    manifest = f"{inner_hash}  application.deb\n".encode()
+    if scenario == "windows-manifest":
+        manifest = b"\xef\xbb\xbf" + manifest.replace(b"\n", b"\r\n")
+    (tmp_path / "application.sha256").write_bytes(manifest)
     (tmp_path / "installer.sh").write_bytes(SCRIPT.read_bytes().replace(b"\r\n", b"\n"))
     tools = tmp_path / "tools"
     tools.mkdir()
     commands = {
-        "id": 'if [ "$SCENARIO" = sudo ]; then echo 1000; else echo 0; fi',
-        "sudo": 'test "$1" = -n && test "$2" = -- || exit 7; echo "sudo: a password is required" >&2; exit 1',
+        "id": 'case "$SCENARIO" in sudo|sudo-ok) echo 1000;; *) echo 0;; esac',
+        "sudo": (
+            'test "$1" = -n && test "$2" = -- || exit 7; '
+            'if [ "$SCENARIO" = sudo-ok ]; then shift 2; exec "$@"; fi; '
+            'echo "sudo: a password is required" >&2; exit 1'
+        ),
         "blkid": 'case "$3" in TYPE) echo ext4;; PTTYPE) [ "$SCENARIO" != partitioned ] || echo gpt;; esac',
         "debugfs": (
             'test "$1" = -R || exit 7; printf "%s\\n" "$2" >> "$FIXTURE/debugfs.log"; '
@@ -256,8 +269,9 @@ def test_shared_script_image_contract(tmp_path, scenario, diagnostic):
         },
     )
     assert diagnostic in result.stdout + result.stderr
-    assert (result.returncode == 0) is (scenario in {"ok", "all", "foreign"})
-    assert (tmp_path / "dpkg.log").exists() is (scenario in {"ok", "all", "foreign", "dpkg", "query"})
+    successful_scenarios = {"ok", "windows-manifest", "sudo-ok", "all", "foreign"}
+    assert (result.returncode == 0) is (scenario in successful_scenarios)
+    assert (tmp_path / "dpkg.log").exists() is (scenario in successful_scenarios | {"dpkg", "query"})
     assert (tmp_path / "debugfs.log").exists() is (scenario not in {"outer", "partitioned"})
     assert (tmp_path / "download.tmp").read_bytes() == image
     assert list(tmp_path.glob("tmp.*")) == []

@@ -13,6 +13,7 @@ from backend.models.burner import Burner
 from backend.models.repository import Repository
 from backend.models.script import Script
 from backend.models.task import BurningTask
+from backend.utils.burner_automation import AL321_FLASH_VERIFY_TIMEOUT_SECONDS, AL321_JTAG_FREQUENCIES_HZ
 from backend.utils.runtime_dependencies import configure_bundled_tools, get_bundled_tools_dir, refresh_bundled_tools
 from backend.utils.text_normalization import normalize_text, normalize_text_payload
 
@@ -687,6 +688,10 @@ def build_runtime_env(
     # Chinese value for display, but provide vendor scripts an ASCII operation
     # token so their control flow never depends on console encoding.
     execution_operation_mode = "flash" if "flash" in execution_operation.lower() or "固化" in execution_operation else "sram"
+    tck_frequency = str(config.get("tck_frequency") or "").strip()
+    al321_jtag_frequency_hz = 0
+    if getattr(script, "name", None) == "al321_fpga_mcu_flash" and execution_operation_mode == "flash":
+        al321_jtag_frequency_hz = AL321_JTAG_FREQUENCIES_HZ.get(tck_frequency, 0)
     if str(getattr(script, "name", None) or "").strip() == "xds510plus_dsp_flash" and not target_config_file:
         bundled_root = get_bundled_tools_dir()
         if bundled_root:
@@ -795,6 +800,7 @@ def build_runtime_env(
         "BLANK_CHECK": blank_check,
         "EXECUTE_PROGRAM": execute_program,
         "TCK_FREQUENCY": str(config.get("tck_frequency") or ""),
+        "AL321_JTAG_FREQUENCY_HZ": str(al321_jtag_frequency_hz),
         "CABLE_INDEX": str(config.get("cable_index") or ""),
         "SD_TARGET_PATH": str(config.get("sd_target_path") or ""),
         "FORMAT_SD_CARD": str(config.get("format_sd_card") or ""),
@@ -871,11 +877,11 @@ def build_execution_plan(
     if script_name == "al321_fpga_mcu_flash" and _is_al321_flash_operation(
         str(normalized_config.get("execution_operation") or normalized_config.get("execution_operation_mode") or "")
     ):
-        # Older saved AL321 tasks can still carry the former 600-second
-        # timeout.  A verified ~12 MB ZynqMP QSPI run takes about 8-10 minutes,
-        # so that value can abort a healthy write at the finish line and start
-        # an unnecessary retry.  Keep this floor local to AL321 Flash only.
-        if get_task_timeout_seconds(normalized_config, default=120) < 1200:
+        configured_timeout = get_task_timeout_seconds(normalized_config, default=0)
+        if not configured_timeout and normalized_config.get("write_verify"):
+            normalized_config["timeout_seconds"] = AL321_FLASH_VERIFY_TIMEOUT_SECONDS
+        elif configured_timeout < 1200:
+            # Keep the existing floor for legacy AL321 Flash tasks.
             normalized_config["timeout_seconds"] = 1200
     _validate_strict_swd_runtime_requirements(
         normalized_config,

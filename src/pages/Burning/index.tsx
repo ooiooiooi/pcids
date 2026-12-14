@@ -425,7 +425,7 @@ const createInitialWizardData = (initialState?: any) => ({
   completionAction: '复位运行',
   options: ['local', 'integrity'],
   retryCount: 1,
-  timeoutMinutes: 120,
+  timeoutMinutes: undefined,
   targetIp: '',
   targetPort: '',
   connectionProtocol: 'SSH',
@@ -1096,8 +1096,9 @@ const Burning: React.FC = () => {
 
   const adjustWizardNumber = (key: 'retryCount' | 'timeoutMinutes', step: number, min: number, max: number) => {
     setWizardData((prev: any) => {
-      const current = Number.isFinite(Number(prev[key])) ? Number(prev[key]) : min
-      const next = Math.min(max, Math.max(min, current + step))
+      const fallback = key === 'timeoutMinutes' ? wizardDefaultTimeoutSeconds : min
+      const current = Number(prev[key] ?? fallback)
+      const next = Math.min(max, Math.max(min, (Number.isFinite(current) ? current : fallback) + step))
       return { ...prev, [key]: next }
     })
   }
@@ -1199,7 +1200,7 @@ const Burning: React.FC = () => {
         login_password: wizardData.authType === 'password' && !wizardData.loginPasswordless ? String(wizardData.loginPassword || '') : '',
         auth_type: wizardData.authType,
         private_key_path: wizardData.authType === 'key' ? String(wizardData.privateKeyPath || '').trim() : '',
-        install_dir: String(wizardData.installDir || '').trim(),
+        install_dir: isLinuxImageInstall ? '/tmp' : String(wizardData.installDir || '').trim(),
       })
       const result = res?.data || null
       setOsConnectionResult(result)
@@ -1239,6 +1240,7 @@ const Burning: React.FC = () => {
   const isHarmonyOs = selectedOsType === 'harmony'
   const isSylixOs = selectedOsType === 'yinghui'
   const isSshOnlyOs = selectedOsType === 'kylin' || selectedOsType === 'uos'
+  const isLinuxImageInstall = isSshOnlyOs && /\.img$/i.test(String(selectedRepository?.name || '').trim())
   const selectedBurner = burners.find((item) => item.id === wizardData.burnerId)
   const selectedBoard = boards.find((item) => item.id === wizardData.boardId)
   const selectedScript = scriptDetailsMap[wizardData.scriptId] || scripts.find((item) => item.id === wizardData.scriptId)
@@ -1441,6 +1443,11 @@ const Burning: React.FC = () => {
     if (versionCheckDisabled) options = options.filter((item: string) => item !== 'version')
     return options
   }, [keepLocalDisabled, supportsWriteVerify, writeVerifyFixed, versionCheckDisabled, wizardData.options])
+  const scriptTimeoutSeconds = resolveTaskTimeoutSeconds(selectedScriptDefaultConfig)
+  const wizardDefaultTimeoutSeconds = isAl321FlashOperation && effectiveWizardOptions.includes('writeVerify')
+    ? Number(selectedScriptDefaultConfig?.flash_verify_timeout_seconds) || scriptTimeoutSeconds
+    : scriptTimeoutSeconds
+  const wizardTimeoutSeconds = Number(wizardData.timeoutMinutes ?? wizardDefaultTimeoutSeconds)
   const getRepositoryVersionText = (repo?: any) =>
     firstFilledText(
       repo?.version,
@@ -1502,7 +1509,7 @@ const Burning: React.FC = () => {
       message.warning('烧录失败重试次数需在0-5之间')
       return false
     }
-    const timeoutSeconds = Number(wizardData.timeoutMinutes ?? 120)
+    const timeoutSeconds = wizardTimeoutSeconds
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > MAX_TASK_TIMEOUT_SECONDS) {
       message.warning(`任务超时时间需在1-${MAX_TASK_TIMEOUT_SECONDS}秒之间`)
       return false
@@ -1998,7 +2005,9 @@ const Burning: React.FC = () => {
             addBoardParam('preErase', resolveScriptConfigDisplayText(taskScriptDefaults?.pre_erase_label, '编程前擦除'), taskConfig?.pre_erase)
             addBoardParam('blankCheck', resolveScriptConfigDisplayText(taskScriptDefaults?.blank_check_label, '空白检查'), taskConfig?.blank_check)
             addBoardParam('executeProgram', resolveScriptConfigDisplayText(taskScriptDefaults?.execute_program_label, '执行编程'), taskConfig?.execute_program)
-            addBoardParam('tckFrequency', resolveScriptConfigDisplayText(taskScriptDefaults?.tck_frequency_label, 'TCK 频率'), taskConfig?.tck_frequency)
+            if (task?.script_name !== 'al321_fpga_mcu_flash' || sidebarShowField('tckFrequency')) {
+              addBoardParam('tckFrequency', resolveScriptConfigDisplayText(taskScriptDefaults?.tck_frequency_label, 'TCK 频率'), taskConfig?.tck_frequency)
+            }
             addBoardParam('cableIndex', resolveScriptConfigDisplayText(taskScriptDefaults?.cable_index_label, 'Cable Index'), taskConfig?.cable_index)
             addBoardParam('sdTargetPath', resolveScriptConfigDisplayText(taskScriptDefaults?.sd_target_path_label, '目标SD卡位置'), taskConfig?.sd_target_path, { block: true })
             addBoardParam('formatSdCard', resolveScriptConfigDisplayText(taskScriptDefaults?.format_sd_card_label, '拷贝前格式化 SD 卡'), taskConfig?.format_sd_card)
@@ -2107,7 +2116,12 @@ const Burning: React.FC = () => {
     defaultConfig: selectedScriptDefaultConfig,
     currentValues: wizardData,
     enabled: Boolean(selectedScript?.id),
-  }).filter((item) => (item.field !== 'qspiFlashModel' || !isAl321Script || isAl321FlashOperation) && (item.field !== 'eraseMode' || !['al321_fpga_mcu_flash', 'gowin_usb_cable_fpga_flash'].includes(String(selectedScript?.name)) || String(wizardData.executionOperation).includes('Flash')))
+  }).filter((item) => {
+    if (isAl321Script && (item.field === 'qspiFlashModel' || item.field === 'tckFrequency')) {
+      return isAl321FlashOperation
+    }
+    return item.field !== 'eraseMode' || !(isAl321Script || selectedScript?.name === 'gowin_usb_cable_fpga_flash') || String(wizardData.executionOperation).includes('Flash')
+  })
   const xds510plusFieldOrder = ['interfaceType', 'eraseMode', 'targetConfigFile', 'completionAction']
   const scriptParameterDescriptors = [
     ...scriptSelectParameterDescriptors.map((item) => ({ ...item, control: 'select' as const })),
@@ -2286,19 +2300,14 @@ const Burning: React.FC = () => {
         selectedScriptDefaultConfig.retry_count !== undefined && selectedScriptDefaultConfig.retry_count !== null
           ? Number(selectedScriptDefaultConfig.retry_count)
           : prev.retryCount,
-      timeoutMinutes:
-        selectedScriptDefaultConfig.timeout_seconds !== undefined && selectedScriptDefaultConfig.timeout_seconds !== null
-          ? Number(selectedScriptDefaultConfig.timeout_seconds)
-          : selectedScriptDefaultConfig.timeout_minutes !== undefined && selectedScriptDefaultConfig.timeout_minutes !== null
-          ? Number(selectedScriptDefaultConfig.timeout_minutes)
-          : prev.timeoutMinutes,
+      timeoutMinutes: undefined,
     }))
   }, [platform, selectedScript?.id, selectedScript?.default_config_json, supportedScriptConfigFieldsKey])
 
   useEffect(() => {
     if ((platform !== 'board' && platform !== 'hybrid') || selectedScript?.id) return
     setWizardData((prev: any) => (
-      Number(prev.timeoutMinutes) === 120 ? prev : { ...prev, timeoutMinutes: 120 }
+      prev.timeoutMinutes === undefined ? prev : { ...prev, timeoutMinutes: undefined }
     ))
   }, [platform, selectedScript?.id])
 
@@ -2494,7 +2503,9 @@ const Burning: React.FC = () => {
         pre_erase: includeBoardConfigKey('pre_erase') ? String(wizardData.preErase || '').trim() || undefined : undefined,
         blank_check: includeBoardConfigKey('blank_check') ? String(wizardData.blankCheck || '').trim() || undefined : undefined,
         execute_program: includeBoardConfigKey('execute_program') ? String(wizardData.executeProgram || '').trim() || undefined : undefined,
-        tck_frequency: includeBoardConfigKey('tck_frequency') ? String(wizardData.tckFrequency || '').trim() || undefined : undefined,
+        tck_frequency: includeBoardConfigKey('tck_frequency') && (!isAl321Script || isAl321FlashOperation)
+          ? String(wizardData.tckFrequency || '').trim() || undefined
+          : undefined,
         cable_index: includeBoardConfigKey('cable_index') ? Number(wizardData.cableIndex || 0) : undefined,
         sd_target_path: includeBoardConfigKey('sd_target_path') ? String(wizardData.sdTargetPath || '').trim() || undefined : undefined,
         format_sd_card: includeBoardConfigKey('format_sd_card') ? String(wizardData.formatSdCard || '').trim() || undefined : undefined,
@@ -2516,7 +2527,7 @@ const Burning: React.FC = () => {
         board_target_address: platform === 'hybrid' ? String(wizardData.boardTargetAddress || '').trim() || undefined : undefined,
         local_ip: platform === 'hybrid' ? String(wizardData.localIp || '').trim() || undefined : undefined,
         target_path: platform === 'hybrid' ? String(wizardData.targetPath || '').trim() || undefined : undefined,
-        timeout_seconds: Number(wizardData.timeoutMinutes || 120),
+        timeout_seconds: wizardTimeoutSeconds,
         remark: String(wizardData.remark || '').trim() || undefined,
         extra_config: wizardData.config || undefined,
       }
@@ -3140,7 +3151,7 @@ const Burning: React.FC = () => {
             min={min}
             max={max}
             precision={0}
-            value={Number(wizardData[key] ?? min)}
+            value={key === 'timeoutMinutes' ? wizardTimeoutSeconds : Number(wizardData[key] ?? min)}
             onChange={(value) => updateWizardNumber(key, value, min, max)}
             style={counterValueInputStyle}
           />

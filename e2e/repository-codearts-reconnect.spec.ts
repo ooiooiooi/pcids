@@ -171,13 +171,13 @@ test('project actions are controlled only by project group permissions', async (
   await artifact.click()
   await expect(artifactDelete).toHaveCount(0)
   await expect(more).toHaveCount(0)
-  await expect(page.getByText(/当前项目成员组未授权：/)).toBeVisible()
 
   // 账号角色已授权，但项目组未授权时仍不展示项目操作
   roleGrant = true
   await refresh()
   await expect(artifactDelete).toHaveCount(0)
   await expect(more).toHaveCount(0)
+  await expect(page.getByText(/当前项目成员组未授权：/)).toHaveCount(0)
 
   groupGrant = true
   await refresh()

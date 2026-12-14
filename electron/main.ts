@@ -470,6 +470,12 @@ function getErrorPageUrl(detail: string): string {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
 }
 
+class SyncCenterConflictError extends Error {
+  constructor(address: string) {
+    super(`已检测到中心服务器 ${address}。请将本机 data\\repository_download.yaml 中的 repository_data_sync_role 改为 client，并填写中心服务器地址后重新启动。`)
+  }
+}
+
 // Fully equipped burner workstations can spend several minutes probing legacy
 // vendor runtimes during backend startup. Keep the startup page visible while
 // that work completes instead of turning a healthy-but-slow initialization
@@ -488,14 +494,19 @@ function waitForBackend(
     const finish = (error?: Error) => {
       if (settled) return
       settled = true
-      backendProcess.off('exit', onExit)
+      backendProcess.off('close', onClose)
       backendProcess.off('error', onError)
       if (error) reject(error)
       else resolve()
     }
 
-    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
       const tail = backendOutputTail.slice(-20).join('\n')
+      const syncCenter = tail.match(/PCIDS_SYNC_CENTER_CONFLICT: (https?:\/\/\S+)/)?.[1]
+      if (syncCenter) {
+        finish(new SyncCenterConflictError(syncCenter))
+        return
+      }
       finish(
         new Error(
           `后端进程在健康检查通过前退出（exit=${code ?? '-'}, signal=${signal ?? '-'}）` +
@@ -542,7 +553,7 @@ function waitForBackend(
       setTimeout(check, 250)
     }
 
-    backendProcess.once('exit', onExit)
+    backendProcess.once('close', onClose)
     backendProcess.once('error', onError)
     check()
   })
@@ -655,6 +666,7 @@ async function startBackendWithRetry(): Promise<{ port: number; baseUrl: string 
       if (backendProcess.exitCode === null && backendProcess.signalCode === null) {
         backendProcess.kill()
       }
+      if (lastError instanceof SyncCenterConflictError) throw lastError
       if (attempt < BACKEND_START_ATTEMPTS) {
         await delay(attempt * 1000)
       }
@@ -693,6 +705,10 @@ async function restartBackendAfterUnexpectedExit(port: number): Promise<void> {
         recordBackendOutput(`[desktop] backend recovery failed: ${error}`)
         if (backendProcess.exitCode === null && backendProcess.signalCode === null) {
           backendProcess.kill()
+        }
+        if (error instanceof SyncCenterConflictError) {
+          dialog.showErrorBox('中心服务器配置冲突', error.message)
+          return
         }
       }
     }
@@ -793,7 +809,11 @@ async function createWindow() {
     }
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
-    dialog.showErrorBox('桌面应用启动失败', `本地后端未能正常启动。\n\n${detail}`)
+    if (error instanceof SyncCenterConflictError) {
+      dialog.showErrorBox('中心服务器配置冲突', detail)
+    } else {
+      dialog.showErrorBox('桌面应用启动失败', `本地后端未能正常启动。\n\n${detail}`)
+    }
     await mainWindow.loadURL(getErrorPageUrl(detail))
   }
 

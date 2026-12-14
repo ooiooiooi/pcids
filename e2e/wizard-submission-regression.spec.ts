@@ -9,6 +9,44 @@ const board = { id: 1, name: '回归板卡', chip_type: 'ARM', chip_model: 'STM3
 const burner = { id: 1, name: '回归设备', type: 'ST-LINK', status: 0, is_enabled: true, sn: 'PROBE123', config_json: '{"device_category":"burner","supported_chips":["ARM"],"supported_interfaces":["SWD"]}' }
 const script = { id: 1, name: '回归脚本', type: 'shell', is_system: 0, task_type: 'board', associated_board: '回归板卡', associated_burner: 'ST-LINK', content: 'echo test' }
 
+test('AL321 Flash verification raises the default timeout and preserves a manual override', async ({ page }) => {
+  const flashRepo = { ...repo, name: 'BOOT.bin', local_path: 'C:/BOOT.bin' }
+  const fpgaBoard = { ...board, chip_type: 'FPGA', chip_model: 'XCZU9', burn_interface: '["JTAG"]' }
+  const al321 = { ...burner, type: 'AL321', config_json: '{"device_category":"burner","supported_chips":["FPGA"],"supported_interfaces":["JTAG"]}' }
+  const al321Script = { ...script, name: 'al321_fpga_mcu_flash', associated_burner: 'AL321', is_system: 1, default_config_json: JSON.stringify({
+    execution_operation: 'SRAM下载', execution_operation_options: ['SRAM下载', 'Flash固化'],
+    options: ['integrity', 'writeVerify'], timeout_seconds: 1200, flash_verify_timeout_seconds: 3600,
+  }) }
+  await page.route('**/api/**', async route => {
+    const path = new URL(route.request().url()).pathname
+    const responses: Record<string, unknown> = {
+      '/api/repositories': [flashRepo], '/api/products': [fpgaBoard], '/api/burners': [al321],
+      '/api/scripts': [al321Script], '/api/scripts/1': al321Script,
+    }
+    await route.fulfill({ json: { code: 0, data: responses[path] ?? [] } })
+  })
+  await page.goto('/e2e/fixtures/burning-regression.html')
+  await page.getByRole('button', { name: '创建任务' }).click()
+  await expect(page.getByRole('cell', { name: flashRepo.name, exact: true })).toBeVisible()
+  await page.getByRole('button', { name: /下一步/ }).click()
+  await page.getByRole('row').filter({ hasText: fpgaBoard.name }).getByRole('radio').check()
+  await page.getByRole('button', { name: /下一步/ }).click()
+  const timeout = page.getByText('任务超时时间(S)', { exact: true }).locator('..').getByRole('spinbutton')
+  await expect(timeout).toHaveValue('1200')
+  await page.getByText('执行操作', { exact: true }).locator('..').locator('.ant-select').click()
+  await page.locator('.ant-select-item-option-content').getByText('Flash固化', { exact: true }).click()
+  const verify = page.getByRole('checkbox', { name: '写入后校验' })
+  await expect(verify).toBeChecked()
+  await expect(timeout).toHaveValue('3600')
+  await verify.uncheck()
+  await expect(timeout).toHaveValue('1200')
+  await verify.check()
+  await timeout.fill('5400')
+  await timeout.press('Tab')
+  await verify.uncheck()
+  await expect(timeout).toHaveValue('5400')
+})
+
 for (const mismatch of [false, true]) {
   test(`wizard submits direct repository responses, mismatch=${mismatch}`, async ({ page }) => {
     const submissions: any[] = []

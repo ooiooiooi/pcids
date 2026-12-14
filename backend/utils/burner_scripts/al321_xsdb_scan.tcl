@@ -23,7 +23,7 @@ puts "__PCIDS_HELP_CONNECT_BEGIN__"
 puts $connectHelp
 puts "__PCIDS_HELP_CONNECT_END__"
 
-connect -url TCP:127.0.0.1:3121
+connect -url $::env(PCIDS_AL321_FLASH_URL)
 set targetList [targets -target-properties]
 foreach item $targetList {
   puts "__PCIDS_TARGET__serial=[pcids_escape [pcids_value $item jtag_cable_serial]]|cable_name=[pcids_escape [pcids_value $item jtag_cable_name]]|target_name=[pcids_escape [pcids_value $item name]]|device_name=[pcids_escape [pcids_value $item jtag_device_name]]|target_ctx=[pcids_escape [pcids_value $item target_ctx]]|target_id=[pcids_escape [pcids_value $item target_id]]"
