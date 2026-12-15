@@ -453,6 +453,8 @@ async def create_record(
     db.add(record)
     db.commit()
     db.refresh(record)
+    from backend.routers.business_sync import wake_business_sync_coordinator
+    wake_business_sync_coordinator()
 
     return {
         "code": 0,

@@ -16,6 +16,9 @@ from backend.models import (
     BusinessSyncChange,
     BusinessSyncPeer,
     BusinessSyncState,
+    LoginLog,
+    OperationLog,
+    Repository,
     Menu,
     Permission,
     Product,
@@ -34,6 +37,7 @@ from backend.routers import business_sync
 from backend.utils import business_data_sync as sync
 from backend.utils.db import generate_task_no
 from backend.utils.permission import replace_role_permissions
+from backend.utils.station_audit import AuditBatch, receive_audit_logs, upload_audit_logs
 
 
 class BusinessDataSyncTests(unittest.TestCase):
@@ -70,11 +74,11 @@ class BusinessDataSyncTests(unittest.TestCase):
             for row in db.query(BusinessSyncState).order_by(BusinessSyncState.revision.asc()).all()
         ]
 
-    def _push(self, client, node_id, *, batch_size=100):
+    def _push(self, client, node_id, *, batch_size=100, peer_ip=None):
         outcomes = []
         while rows := sync.pending_business_batch(client, batch_size):
             changes = [sync.change_wire_payload(row) for row in rows]
-            results = sync.apply_changes_to_authority(self.server, origin_node_id=node_id, changes=changes)
+            results = sync.apply_changes_to_authority(self.server, origin_node_id=node_id, changes=changes, peer_ip=peer_ip)
             _, errors = sync.apply_canonical_states(self.server, [result["canonical"] for result in results])
             self.assertEqual(errors, [])
             self.server.commit()
@@ -82,6 +86,57 @@ class BusinessDataSyncTests(unittest.TestCase):
             client.commit()
             outcomes.extend(result["outcome"] for result in results)
         return outcomes
+
+    def test_two_stations_first_burn_same_user_and_artifact(self):
+        for db in self.sessions:
+            db.add(Repository(sync_uuid="firmware", project_key="proj_demo", name="demo.bin"))
+            db.commit()
+        self.server.add(User(username="operator", password_hash="unused"))
+        self.server.commit()
+        sync.publish_authoritative_changes(self.server)
+        for client in (self.client_a, self.client_b):
+            sync.apply_canonical_states(client, self._states(self.server))
+            client.commit()
+        for station, client in (("A", self.client_a), ("B", self.client_b)):
+            client.add(Record(created_by_user_id=1, repository_id=1, software_name="demo.bin",
+                              type="burn", log_data=station, operation_time=datetime(2026, 12, 15)))
+            client.commit()
+            sync.capture_local_business_changes(client)
+            ip = "192.0.2.3" if station == "A" else "192.0.2.4"
+            self.assertEqual(self._push(client, station, peer_ip=ip), ["applied"])
+        for db in self.sessions:
+            if db is not self.server:
+                sync.apply_canonical_states(db, self._states(self.server))
+                db.commit()
+            self.assertEqual(sorted((r.ip_address, r.log_data) for r in db.query(Record)),
+                             [("192.0.2.3", "A"), ("192.0.2.4", "B")])
+            self.assertEqual(sync.capture_local_business_changes(db), 0)
+
+    def test_audit_retries_after_lost_ack_without_broadcasting(self):
+        now = datetime(2026, 12, 15)
+        client = self.client_a
+        client.add_all([LoginLog(login_time=now, log_type="login"),
+                        OperationLog(operation_time=now, action="test")])
+        client.commit()
+
+        def send(config, path, payload):
+            self.assertTrue(path.endswith("/audit"))
+            accepted = receive_audit_logs(self.server, AuditBatch(**payload), "A", "192.0.2.3")
+            self.server.commit()
+            return {"accepted": accepted}
+
+        def lost_ack(*args, **kwargs):
+            send(*args, **kwargs)
+            raise TimeoutError()
+
+        with self.assertRaises(TimeoutError):
+            upload_audit_logs(client, {}, lost_ack)
+        self.assertEqual(upload_audit_logs(client, {}, send), 2)
+        self.assertEqual(upload_audit_logs(client, {}, send), 0)
+        for model in (LoginLog, OperationLog):
+            self.assertEqual(self.server.query(model).one().ip_address, "192.0.2.3")
+        self.assertEqual(sync.capture_local_business_changes(self.server), 0)
+        self.assertEqual(self._states(self.server), [])
 
     def test_distinct_offline_tasks_with_the_same_local_number_are_preserved(self):
         created_at = datetime(2026, 12, 11, 10)

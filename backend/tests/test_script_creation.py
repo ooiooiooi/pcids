@@ -63,3 +63,27 @@ def test_create_script_then_edit_content_and_basic_information(script_context, c
         script = db.get(Script, script_id)
         assert script.name == "修改基本信息"
         assert script.content == "echo updated"
+
+
+def test_system_script_never_returns_source_content(script_context):
+    with script_context.sessions() as db:
+        script = Script(
+            name="内置脚本", type="shell", task_type="board",
+            associated_board="STM32", associated_burner="STLINK",
+            content="echo secret", is_system=1,
+        )
+        db.add(script)
+        db.commit()
+        script_id = script.id
+
+    detail = script_context.client.get(f"/api/scripts/{script_id}").json()["data"]
+    assert detail["is_system"] == 1
+    assert "content" not in detail
+
+    listed = script_context.client.get("/api/scripts").json()["data"]
+    item = next(entry for entry in listed if entry["id"] == script_id)
+    assert item["is_system"] == 1
+    assert "content" not in item
+
+    content_response = script_context.client.get(f"/api/scripts/{script_id}/content")
+    assert content_response.status_code == 403

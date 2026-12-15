@@ -3229,6 +3229,14 @@ def _get_repository_image_metadata(repo: Optional[Repository]) -> tuple[str, str
     return name, digest if re.fullmatch(r"[0-9a-f]{64}", digest) else ""
 
 
+PACKAGE_MANAGER_ARTIFACT_SUFFIXES = {".deb", ".rpm", ".img"}
+
+
+def _os_install_uses_package_manager(artifact_name: Optional[str]) -> bool:
+    """DEB/RPM/IMG 制品由目标机系统包管理器/镜像写入流程决定安装位置，无需用户指定安装目录。"""
+    return os.path.splitext(str(artifact_name or "").strip())[1].lower() in PACKAGE_MANAGER_ARTIFACT_SUFFIXES
+
+
 def _linux_install_script_path() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent.parent / "install-adapter" / "examples" / "linux-package-install.sh"
@@ -3330,7 +3338,8 @@ def _validate_task_creation_payload(
                 raise HTTPException(status_code=400, detail="请输入登录用户名")
             if str(config.get("auth_type") or "").strip().lower() == "password" and not str(config.get("login_password") or ""):
                 raise HTTPException(status_code=400, detail="请输入登录密码")
-            if not str(config.get("install_dir") or "").strip():
+            os_artifact_name = str(getattr(repo, "name", None) or getattr(task, "software_name", None) or "")
+            if not _os_install_uses_package_manager(os_artifact_name) and not str(config.get("install_dir") or "").strip():
                 raise HTTPException(status_code=400, detail="请输入安装目录")
 
     if task_type == "hybrid":
@@ -3617,7 +3626,10 @@ async def test_os_connection(
     login_password = str(payload.get("login_password") or "")
     auth_type = str(payload.get("auth_type") or "key").strip().lower()
     private_key_path = str(payload.get("private_key_path") or "").strip()
+    package_managed_install = _safe_bool(payload.get("package_managed_install"))
     install_dir = str(payload.get("install_dir") or "/opt/control-app").strip() or "/opt/control-app"
+    probe_dir = "/tmp" if package_managed_install else install_dir
+    probe_label = "临时上传目录" if package_managed_install else "安装目录"
 
     if not target_ip:
         raise HTTPException(status_code=400, detail="请输入目标地址")
@@ -3633,10 +3645,10 @@ async def test_os_connection(
         private_key_path = ""
 
     probe_name = f".pcids_write_probe_{uuid.uuid4().hex[:8]}"
-    probe_path = posixpath.join(install_dir.rstrip("/") or "/", probe_name)
+    probe_path = posixpath.join(probe_dir.rstrip("/") or "/", probe_name)
     probe_command = " && ".join(
         [
-            f"mkdir -p {shlex.quote(install_dir)}",
+            f"mkdir -p {shlex.quote(probe_dir)}",
             f": > {shlex.quote(probe_path)}",
             f"rm -f {shlex.quote(probe_path)}",
             "printf 'PCIDS_OS_CONNECTION_OK'",
@@ -3663,7 +3675,7 @@ async def test_os_connection(
                 "success": False,
                 "message": (
                     f"SSH 连接测试失败：{login_username}@{target_ip}:{target_port}；"
-                    f"安装目录：{install_dir}；原因：{str(exc) or exc.__class__.__name__}"
+                    f"{probe_label}：{probe_dir}；原因：{str(exc) or exc.__class__.__name__}"
                 ),
             },
         }
@@ -3674,8 +3686,8 @@ async def test_os_connection(
         "data": {
             "success": True,
             "message": (
-                f"SSH 连接及安装目录写入测试通过：{login_username}@{target_ip}:{target_port}；"
-                f"安装目录：{install_dir}"
+                f"SSH 连接及{probe_label}写入测试通过：{login_username}@{target_ip}:{target_port}；"
+                f"{probe_label}：{probe_dir}"
             ),
         },
     }
@@ -6238,7 +6250,8 @@ async def _execute_os_task_via_ssh(
         timeout_seconds=timeout_seconds,
         log_parts=[
             f"目标主机：{login_username}@{target_ip}:{target_port}",
-            f"安装目录：{install_dir}",
+            "安装位置：由系统包管理器自动确定" if bundled_install_script else f"安装目录：{install_dir}",
+            *(["临时上传目录：/tmp"] if bundled_install_script else []),
         ],
         monitor=monitor,
         bundled_install_script=bundled_install_script,
@@ -7136,12 +7149,19 @@ async def simulate_burning_process(
                     )
                 )
             else:
-                execution_monitor.record("prepare", "success", "安装环境准备完成", install_dir=(config.get('target_path') or install_dir or ""))
-                _set_task_result(
-                    f"混合协同环境准备完成，开始下发安装包到 {config.get('target_path') or '/'}..."
-                    if is_hybrid_task
-                    else f"安装环境准备完成，开始下发安装包到 {install_dir or '/'}..."
+                package_managed_install = not is_hybrid_task and _os_install_uses_package_manager(
+                    str(getattr(repo, "name", None) or getattr(task, "software_name", None) or "")
                 )
+                if package_managed_install:
+                    execution_monitor.record("prepare", "success", "安装环境准备完成", install_dir="由系统包管理器自动确定")
+                    _set_task_result("安装环境准备完成，安装位置由系统包管理器自动确定，制品将先上传至临时上传目录 /tmp 后再安装...")
+                else:
+                    execution_monitor.record("prepare", "success", "安装环境准备完成", install_dir=(config.get('target_path') or install_dir or ""))
+                    _set_task_result(
+                        f"混合协同环境准备完成，开始下发安装包到 {config.get('target_path') or '/'}..."
+                        if is_hybrid_task
+                        else f"安装环境准备完成，开始下发安装包到 {install_dir or '/'}..."
+                    )
             await asyncio.to_thread(_commit_execution_result, db, task_id)
 
             if task_type == "os" and os_type == "yinghui":
@@ -7680,6 +7700,8 @@ async def simulate_burning_process(
                 )
                 db.add(record)
                 await asyncio.to_thread(db.commit)
+                from backend.routers.business_sync import wake_business_sync_coordinator
+                wake_business_sync_coordinator()
                 _create_task_message(
                     db,
                     task,

@@ -1200,7 +1200,8 @@ const Burning: React.FC = () => {
         login_password: wizardData.authType === 'password' && !wizardData.loginPasswordless ? String(wizardData.loginPassword || '') : '',
         auth_type: wizardData.authType,
         private_key_path: wizardData.authType === 'key' ? String(wizardData.privateKeyPath || '').trim() : '',
-        install_dir: isLinuxImageInstall ? '/tmp' : String(wizardData.installDir || '').trim(),
+        package_managed_install: isPackageManagedInstall,
+        install_dir: isPackageManagedInstall ? '/tmp' : String(wizardData.installDir || '').trim(),
       })
       const result = res?.data || null
       setOsConnectionResult(result)
@@ -1240,7 +1241,14 @@ const Burning: React.FC = () => {
   const isHarmonyOs = selectedOsType === 'harmony'
   const isSylixOs = selectedOsType === 'yinghui'
   const isSshOnlyOs = selectedOsType === 'kylin' || selectedOsType === 'uos'
-  const isLinuxImageInstall = isSshOnlyOs && /\.img$/i.test(String(selectedRepository?.name || '').trim())
+  const isPackageManagedInstall = isSshOnlyOs && ['deb', 'rpm', 'img'].includes(
+    extractArtifactExtension(
+      selectedRepository?.name,
+      selectedRepository?.file_url,
+      selectedRepository?.server_saved_path,
+      selectedRepository?.download_url,
+    ),
+  )
   const selectedBurner = burners.find((item) => item.id === wizardData.burnerId)
   const selectedBoard = boards.find((item) => item.id === wizardData.boardId)
   const selectedScript = scriptDetailsMap[wizardData.scriptId] || scripts.find((item) => item.id === wizardData.scriptId)
@@ -1317,7 +1325,7 @@ const Burning: React.FC = () => {
       if (!String(wizardData.authType || '').trim()) errors.authType = '请选择认证方式'
       if (!String(wizardData.loginUsername || '').trim()) errors.loginUsername = '请输入登录用户名'
       if (wizardData.authType === 'password' && !String(wizardData.loginPassword || '').trim()) errors.loginPassword = '请输入登录密码'
-      if (!String(wizardData.installDir || '').trim()) errors.installDir = '请输入安装目录'
+      if (!isPackageManagedInstall && !String(wizardData.installDir || '').trim()) errors.installDir = '请输入安装目录'
     }
     if (requireConnectionTest && !osConnectionResult?.success) {
       errors.connectionTest = '请先完成连接测试并确保通过'
@@ -1898,6 +1906,8 @@ const Burning: React.FC = () => {
     }
     
     if (taskType === 'os') {
+      const taskPackageManaged = ['kylin', 'uos'].includes(String(taskConfig?.os_type || '').toLowerCase())
+        && ['deb', 'rpm', 'img'].includes(extractArtifactExtension(task?.software_name, taskConfig?.software_name))
       return (
         <div>
           <div style={detailSubSectionTitleStyle}>连接信息</div>
@@ -1912,7 +1922,10 @@ const Burning: React.FC = () => {
 
           <div style={{ ...detailSubSectionTitleStyle, marginTop: 24 }}>安装参数</div>
           <div style={detailFieldGridStyle}>
-            {renderParamBlockField('安装目录', taskConfig?.install_dir)}
+            {taskPackageManaged
+              ? renderParamBlockField('安装目录', '由系统包管理器自动确定')
+              : renderParamBlockField('安装目录', taskConfig?.install_dir)}
+            {taskPackageManaged ? renderParamField('临时上传目录', '/tmp') : null}
             {renderParamField('开机自启', Boolean(taskConfig?.boot_autostart) ? '已开启' : '未开启')}
             {renderParamField('可执行文件留存', Boolean(taskConfig?.keep_local ?? task?.keep_local) ? '已开启' : '未开启')}
             {renderParamField('版本一致性校验', Boolean(taskConfig?.version_check ?? task?.version_check) ? '已开启' : '未开启')}
@@ -2482,7 +2495,7 @@ const Burning: React.FC = () => {
         login_passwordless: platform === 'os' && isSylixOs ? Boolean(wizardData.loginPasswordless) : undefined,
         login_password: platform === 'os' && (wizardData.authType === 'password' || isSylixOs) && !wizardData.loginPasswordless ? String(wizardData.loginPassword || '') : undefined,
         private_key_path: platform === 'os' && !isSylixOs && wizardData.authType === 'key' ? String(wizardData.privateKeyPath || '').trim() || undefined : undefined,
-        install_dir: platform === 'os' ? String(wizardData.installDir || '').trim() : undefined,
+        install_dir: platform === 'os' && !isPackageManagedInstall ? String(wizardData.installDir || '').trim() : undefined,
         ide_name: platform === 'board' ? String(wizardData.ide || '').trim() || undefined : undefined,
         burner_name: platform === 'board' ? String(selectedBurner?.name || '').trim() || undefined : undefined,
         burner_type: platform === 'board' ? String(selectedBurner?.type || '').trim() || undefined : undefined,
@@ -3553,9 +3566,18 @@ const Burning: React.FC = () => {
                     </div>
                     <div style={{ marginBottom: 18 }}>
                       <div style={sectionTitleStyle}>安装参数</div>
-                      <div style={fieldLabelStyle}>{requiredLabel('安装目录')}</div>
-                      <Input status={osFieldStatus('installDir')} placeholder="请输入安装目录" value={wizardData.installDir} onChange={(e) => updateWizardField('installDir', e.target.value)} style={{ width: 'calc(50% - 8px)' }} />
-                      <div style={{ width: 'calc(50% - 8px)' }}>{renderOsFieldError('installDir')}</div>
+                      <div style={fieldLabelStyle}>{isPackageManagedInstall ? '安装目录' : requiredLabel('安装目录')}</div>
+                      <Input
+                        status={isPackageManagedInstall ? undefined : osFieldStatus('installDir')}
+                        disabled={isPackageManagedInstall}
+                        placeholder={isPackageManagedInstall ? '安装位置由系统包管理器自动确定' : '请输入安装目录'}
+                        value={isPackageManagedInstall ? '' : wizardData.installDir}
+                        onChange={(e) => updateWizardField('installDir', e.target.value)}
+                        style={{ width: 'calc(50% - 8px)' }}
+                      />
+                      {isPackageManagedInstall
+                        ? <div style={{ ...helperTextStyle, width: 'calc(50% - 8px)' }}>安装位置由系统包管理器自动确定，制品将先上传至目标机 /tmp 临时目录后再安装。</div>
+                        : <div style={{ width: 'calc(50% - 8px)' }}>{renderOsFieldError('installDir')}</div>}
                     </div>
                   </>
                 )}

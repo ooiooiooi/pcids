@@ -782,13 +782,8 @@ const Script: React.FC = () => {
               </Permission>
             </>
           ) : (
-            <Permission code="script:view">
-              <ActionLinkButton onClick={() => openContentModal(record)}>
-                脚本详情
-              </ActionLinkButton>
-            </Permission>
+            <span style={{ color: 'rgba(0,0,0,0.35)' }}>-</span>
           )}
-          {!canViewScript && record.is_system ? <span style={{ color: 'rgba(0,0,0,0.35)' }}>-</span> : null}
         </ActionButtonGroup>
       ),
     },

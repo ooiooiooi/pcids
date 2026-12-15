@@ -37,6 +37,7 @@ from backend.utils.business_data_sync import (
 )
 from backend.utils.db import SessionLocal, get_db
 from backend.utils.license_manager import get_license_status
+from backend.utils.station_audit import AuditBatch, receive_audit_logs, upload_audit_logs
 from backend.utils.repository_data_sync import (
     build_repository_sync_headers,
     get_repository_sync_node_id,
@@ -174,11 +175,27 @@ async def peer_health(request: Request, db: Session = Depends(get_db)):
         "message": "success",
         "data": {
             "protocol_version": _PROTOCOL_VERSION,
+            "audit_upload": True,
             "node_id": get_repository_sync_node_id(),
             "server_instance_id": instance_id,
             "server_revision": current_server_revision(db),
         },
     }
+
+
+@router.post("/v1/audit")
+def peer_audit(request: Request, payload: AuditBatch, db: Session = Depends(get_db)):
+    context = require_repository_sync_request(request)
+    _require_server()
+    with _server_lock:
+        try:
+            ids = receive_audit_logs(db, payload, context["origin_node_id"],
+                                     request.client.host if request.client else None)
+            db.commit()
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"code": 0, "message": "success", "data": {"accepted": ids}}
 
 
 @router.post("/v1/push")
@@ -201,6 +218,7 @@ async def peer_push(request: Request, payload: dict = Body(...), db: Session = D
                 db,
                 origin_node_id=str(context["origin_node_id"]),
                 changes=changes,
+                peer_ip=request.client.host if request.client else None,
             )
             canonical = [item["canonical"] for item in results if isinstance(item.get("canonical"), dict)]
             _, errors = apply_canonical_states(db, canonical)
@@ -334,6 +352,13 @@ def run_sync_once() -> dict:
             totals = [a + b for a, b in zip(totals, counts)]
             db.commit()
 
+        audit_uploaded = 0
+        if health.get("audit_upload"):
+            try:
+                audit_uploaded = upload_audit_logs(db, config, _repository_peer_request_json)
+            except Exception:
+                db.rollback()
+                logger.exception("business_sync.audit_upload_failed")
         downloaded = 0
         while True:
             after_revision = int(peer.pulled_revision or 0)
@@ -360,6 +385,7 @@ def run_sync_once() -> dict:
             "conflicts": totals[1],
             "failed": totals[2],
             "downloaded": downloaded,
+            "audit_uploaded": audit_uploaded,
             "server_revision": int(health.get("server_revision") or 0),
         }
     except Exception as exc:
@@ -412,6 +438,7 @@ async def run_business_sync_coordinator() -> None:
     _wake_event = wake
     try:
         while True:
+            wake.clear()
             license_status = await asyncio.to_thread(get_license_status)
             if not license_status["valid"]:
                 wake.clear()
@@ -430,7 +457,6 @@ async def run_business_sync_coordinator() -> None:
             except Exception as exc:
                 # Expected while a client is offline; avoid creating failed jobs.
                 logger.warning("business_sync.cycle_unavailable | %s", json.dumps({"error": str(exc)}, ensure_ascii=False))
-            wake.clear()
             try:
                 await asyncio.wait_for(wake.wait(), timeout=interval)
             except asyncio.TimeoutError:

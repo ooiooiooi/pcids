@@ -229,9 +229,11 @@ def script_to_dict(s, *, catalog=False):
         "created_at": database_time_to_local(s.created_at),
         "updated_at": database_time_to_local(s.updated_at),
     }
+    if int(getattr(s, "is_system", 0) or 0) == 1:
+        data.pop("content", None)
     if catalog:
         for field in ("content", "result", "modified_by"):
-            data.pop(field)
+            data.pop(field, None)
     return data
 
 
@@ -423,6 +425,8 @@ async def get_script_content(
     script = db.query(Script).filter(Script.id == script_id).first()
     if not script:
         raise HTTPException(status_code=404, detail="脚本不存在")
+    if int(getattr(script, "is_system", 0) or 0) == 1:
+        raise HTTPException(status_code=403, detail="内置脚本由系统统一维护，不支持查看脚本内容")
 
     return {
         "code": 0,

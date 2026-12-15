@@ -713,6 +713,70 @@ class HybridTaskLogicTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/opt/control-app", response["data"]["message"])
         self.assertIn("Permission denied", response["data"]["message"])
 
+    async def test_kylin_connection_test_verifies_tmp_write_for_package_manager_artifacts(self):
+        commands = []
+
+        class WritableSsh:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def run(self, command, timeout=None):
+                commands.append(command)
+                return SSHCommandResult(True, "PCIDS_OS_CONNECTION_OK", "", "")
+
+        payload = {
+            "os_type": "kylin",
+            "target_ip": "192.168.137.162",
+            "target_port": 22,
+            "login_username": "user",
+            "login_password": "secret",
+            "auth_type": "password",
+            "install_dir": "/opt/control-app",
+            "package_managed_install": True,
+        }
+
+        with patch("backend.routers.tasks.SSHClientSession", WritableSsh):
+            response = await _test_os_connection(payload)
+
+        self.assertTrue(response["data"]["success"])
+        self.assertIn("SSH 连接及临时上传目录写入测试通过", response["data"]["message"])
+        self.assertIn("/tmp", response["data"]["message"])
+        self.assertEqual(len(commands), 1)
+        self.assertIn("mkdir -p /tmp", commands[0])
+        self.assertNotIn("/opt/control-app", commands[0])
+
+    def test_create_os_task_skips_install_directory_for_package_manager_artifacts(self):
+        config = {
+            "os_type": "kylin",
+            "connection_protocol": "SSH",
+            "auth_type": "password",
+            "login_username": "root",
+            "login_password": "secret",
+        }
+        task = BurningTask(
+            id=1,
+            repository_id=1,
+            task_type="os",
+            software_name="app.deb",
+            target_ip="192.168.1.10",
+            target_port=22,
+        )
+
+        fake_db = _FakeDb()
+        fake_db.repo.name = "app.deb"
+        _validate_task_creation_payload(fake_db, task, dict(config), selected_burner=None, resolved_script=None)
+
+        fake_db.repo.name = "demo.bin"
+        with self.assertRaises(HTTPException) as ctx:
+            _validate_task_creation_payload(fake_db, task, dict(config), selected_burner=None, resolved_script=None)
+        self.assertIn("安装目录", str(ctx.exception.detail))
+
     async def test_tftp_mode_stages_artifact_and_runs_pmon_serial_flow(self):
         task = BurningTask(
             id=8,

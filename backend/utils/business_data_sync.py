@@ -260,8 +260,8 @@ def _ensure_entity_mappings(db: Session, context: _CaptureContext) -> int:
             if local_id in mappings:
                 continue
             identity_seed = _identity_seed(db, policy, row, context)
-            # Task numbers are generated independently by each workstation.
-            if policy.name == "task":
+            # Multiple stations can burn the same artifact with the same user.
+            if policy.name in {"task", "record"}:
                 entity_uuid = uuid.uuid4().hex
             else:
                 entity_uuid = uuid.uuid5(SYNC_NAMESPACE, identity_seed).hex
@@ -534,6 +534,7 @@ def apply_changes_to_authority(
     *,
     origin_node_id: str,
     changes: Iterable[dict[str, Any]],
+    peer_ip: str | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     task_numbers_in_batch: set[str] = set()
@@ -589,6 +590,13 @@ def apply_changes_to_authority(
         )
         if entity_type == "task" and operation == "upsert" and (can_apply or (state and not state.deleted)):
             payload = _canonical_task_payload(db, entity_uuid, state, payload, task_numbers_in_batch)
+        if entity_type == "record" and operation == "upsert" and peer_ip:
+            fields = payload.get("fields") or {}
+            if fields.get("type") == "burn":
+                # Do not replace the origin when another station edits a remark.
+                previous = json.loads(state.payload_json or "{}") if state else {}
+                address = (previous.get("fields") or {}).get("ip_address") if state else peer_ip
+                payload = {**payload, "fields": {**fields, "ip_address": address}}
         incoming_hash = _payload_hash(payload)
         same = bool(
             state
