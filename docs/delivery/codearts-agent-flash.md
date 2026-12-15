@@ -503,6 +503,10 @@ exit $LASTEXITCODE
 
 默认 Linux 脚本支持 `.deb`、`.rpm`、`.tar.gz`、`.tgz`、`.tar`、`.zip` 和 `.sh`。安装系统包需要目标登录用户为 root 或具备免交互 `sudo` 权限。
 
+银河麒麟和统信 UOS 使用内置脚本安装 `.deb` 时，目标机需具备 `dpkg-deb`、`dpkg` 和 `dpkg-query`。脚本执行 `dpkg -i` 后会查询软件包状态和版本。只有安装命令成功、包状态为 `install ok installed` 且版本与安装包一致时，任务才会成功。`.rpm` 安装以 `rpm` 命令的退出状态为准。
+
+PCIDS 桌面端使用内置脚本时，系统包和脚本会临时上传到目标机的 `/tmp`，执行结束后清理。对于没有适配安装命令且未指定自定义脚本的文件，桌面端保留文件在指定目录，推送成功后在执行日志中显示“文件推送成功，未执行安装”。
+
 ### Linux `.img` 应用安装
 
 银河麒麟和统信 UOS 的 SSH 安装支持无分区表的 ext4 镜像。镜像根目录须有 `application.deb` 和 `application.sha256`。内层摘要文件只接受一条 SHA-256，可使用 `sha256sum application.deb` 的输出格式。目标机需具备 `blkid`、`debugfs`、`sha256sum` 和 Debian 软件包工具。

@@ -27,7 +27,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.utils.app_paths import get_app_data_root
 from backend.utils.runtime_dependencies import configure_bundled_tools
 from backend.utils.ssh_client import (
-    SSHClientSession, remote_shell_command, require_linux_image_install_result, upload_ssh_install_files,
+    SSHClientSession, remote_shell_command, require_linux_package_install_result, upload_ssh_install_files,
 )
 
 
@@ -253,7 +253,8 @@ def _run_remote_script(
     logger: EventLogger,
 ) -> int:
     install_dir = str(args.install_dir or "/opt/pcids-app").strip() or "/opt/pcids-app"
-    is_image = env.get("PCIDS_ARTIFACT_NAME", "").lower().endswith(".img")
+    suffix = Path(env.get("PCIDS_ARTIFACT_NAME") or artifact.name).suffix.lower()
+    is_image = suffix == ".img"
     transfer_id = uuid.uuid4().hex if is_image else args.run_id
     remote_name = f"pcids-image-{transfer_id}.img" if is_image else artifact.name
     remote_directory = "/tmp" if is_image else install_dir
@@ -295,8 +296,8 @@ def _run_remote_script(
             ]
         )
         result = session.run(remote_shell_command(command), timeout=args.timeout_seconds)
-        if is_image:
-            result = require_linux_image_install_result(result)
+        if not getattr(args, "install_script", ""):
+            result = require_linux_package_install_result(result, suffix)
         for text in (result.stdout, result.stderr):
             for line in str(text or "").splitlines():
                 if line:
@@ -441,7 +442,7 @@ def _run(args: argparse.Namespace) -> int:
         logger.emit("failed", status="error", code="INSTALLER_EXCEPTION", message=str(exc))
         return EXIT_EXECUTION_FAILED
     if return_code == 0:
-        logger.emit("completed", status="success", message="installation completed", exit_code=0)
+        logger.emit("completed", status="success", message="task completed", exit_code=0)
         return 0
     logger.emit("failed", status="error", code="INSTALL_FAILED", message="install script returned non-zero", exit_code=return_code)
     return return_code if 0 < return_code < 256 else EXIT_EXECUTION_FAILED

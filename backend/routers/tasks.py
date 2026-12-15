@@ -110,7 +110,7 @@ from backend.utils.permission import require_permission
 from backend.utils.task_scope import apply_task_scope as _apply_task_scope
 from backend.utils.ssh_client import (
     SSHClientSession, SSHCommandResult, remote_shell_command,
-    require_linux_image_install_result, upload_ssh_install_files,
+    require_linux_package_install_result, upload_ssh_install_files,
 )
 from backend.utils.verification_result import parse_write_verification_result, execution_success_message
 from backend.utils.task_execution import (
@@ -848,7 +848,7 @@ def _build_default_remote_install_command(remote_artifact_path: str, install_dir
         return f'chmod +x {quoted_artifact} && {quoted_artifact}'
     if artifact_lower.endswith(".run") or artifact_lower.endswith(".bin"):
         return f'chmod +x {quoted_artifact} && {quoted_artifact}'
-    return f'echo "安装包已上传至 {quoted_artifact}"'
+    return ""
 
 
 def _get_burner_runtime_issue(
@@ -6132,12 +6132,15 @@ async def _execute_remote_transfer_with_project_ssh(
                         ]
                     )
                 if not remote_command:
+                    log_parts.append("文件推送成功，未执行安装")
+                    if monitor:
+                        monitor.record("ssh-upload-only", "success", "仅推送文件", path=remote_artifact_path)
                     operation_succeeded = True
                     return True, "\n".join(log_parts), ""
 
                 result = session.run(remote_shell_command(remote_command), timeout=timeout_seconds)
                 if bundled_install_script:
-                    result = require_linux_image_install_result(result)
+                    result = require_linux_package_install_result(result, posixpath.splitext(remote_artifact_path)[1])
                 if result.stdout:
                     log_parts.extend(["=== 远程输出 ===", result.stdout])
                 if result.stderr:
@@ -6196,22 +6199,25 @@ async def _execute_os_task_via_ssh(
     remote_env["LOGIN_USERNAME"] = login_username
     bundled_install_script = None
     image_name, image_sha256 = image_metadata
-    if image_name:
-        if not image_sha256:
+    artifact_name = image_name or os.path.basename(used_file_path)
+    suffix = os.path.splitext(artifact_name)[1].lower()
+    has_custom_script = bool(str(getattr(resolved_script, "content", "") or "").strip())
+    if suffix == ".img" or (suffix in {".deb", ".rpm"} and not has_custom_script):
+        if suffix == ".img" and not image_sha256:
             return False, "", "制品仓库缺少有效的镜像参考 SHA-256，无法安装 .img"
         try:
             bundled_install_script = _linux_install_script_path().read_text(encoding="utf-8").strip()
         except (OSError, UnicodeError):
-            return False, "", "缺少或无法读取内置 Linux 镜像安装脚本"
+            return False, "", "缺少或无法读取内置 Linux 安装脚本"
         if not bundled_install_script:
-            return False, "", "内置 Linux 镜像安装脚本为空"
-        run_name = f"pcids_img_{task.id}_{uuid.uuid4().hex}"
-        remote_artifact_path = posixpath.join("/tmp", f"{run_name}.img")
+            return False, "", "内置 Linux 安装脚本为空"
+        run_name = f"pcids_{suffix[1:]}_{task.id}_{uuid.uuid4().hex}"
+        remote_artifact_path = posixpath.join("/tmp", f"{run_name}{suffix}")
         remote_script_path = posixpath.join("/tmp", f"{run_name}.sh")
         remote_env.update({
             "FIRMWARE_PATH": remote_artifact_path,
             "PCIDS_ARTIFACT_PATH": remote_artifact_path,
-            "PCIDS_ARTIFACT_NAME": image_name,
+            "PCIDS_ARTIFACT_NAME": artifact_name,
             "PCIDS_ARTIFACT_SHA256": image_sha256,
             "PCIDS_OS_TYPE": str(config.get("os_type") or "").strip().lower(),
         })
@@ -7469,6 +7475,8 @@ async def simulate_burning_process(
                 task.finished_at = datetime.utcnow()
                 task.last_error = None
                 success_prefix = execution_success_message(task_type, config.get("_write_verify_result"))
+                if any(event.stage == "ssh-upload-only" for event in execution_monitor.events):
+                    success_prefix = "文件推送完成。"
                 execution_monitor.record("task", "success", "任务执行完成", attempt=task.attempt_count)
                 task.result = _compose_execution_result(f"{success_prefix}总耗时 {_task_duration_seconds(task)} 秒。", "\n\n".join(script_execution_logs))
                 await asyncio.to_thread(_commit_execution_result, db, task_id)

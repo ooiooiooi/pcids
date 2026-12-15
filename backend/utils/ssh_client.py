@@ -18,11 +18,13 @@ class SSHCommandResult:
     reason: str
 
 
-def require_linux_image_install_result(result: SSHCommandResult) -> SSHCommandResult:
-    if result.success and not any(line.startswith("[INSTALL] verified ") for line in result.stdout.splitlines()):
+def require_linux_package_install_result(result: SSHCommandResult, suffix: str) -> SSHCommandResult:
+    if not result.success or suffix not in {".img", ".deb"}:
+        return result
+    if not any(line.startswith("[INSTALL] verified ") for line in result.stdout.splitlines()):
         return SSHCommandResult(
             False, result.stdout, result.stderr,
-            "未取得目标机的 .img 应用安装校验结果，请检查执行日志中的 dpkg 安装及版本校验。",
+            f"未取得目标机的 {suffix} 应用安装校验结果，请检查执行日志中的 dpkg 安装及版本校验。",
         )
     return result
 
